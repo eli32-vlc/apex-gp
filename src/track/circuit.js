@@ -1,0 +1,1564 @@
+/**
+ * APEX GP — circuit geometry and the track sampling API.
+ *
+ * "Vallonde International" is an original 5.7 km Grand Prix layout with the
+ * character of Spa / Silverstone / Suzuka: a long pit straight, a plunge into a
+ * compression followed by a steep uphill sweep, a 700 m back straight, a banked
+ * right-hander and a slow-corner sector.
+ *
+ * The layout is authored as a closed polygon of named corner vertices, each
+ * rounded with a tangent circular fillet — exactly how a real layout is drawn —
+ * so the loop always closes and every corner has a plausible radius. That
+ * polyline is resampled at a fixed arc-length step into `samples[]`, which is
+ * THE source of truth for physics, AI, cameras, HUD and environment placement.
+ *
+ * COORDINATES: metres, +Y up, right-handed. For a sample, `tangent` is the
+ * direction of travel, `right` = tangent x up (the driver's right hand), `s` is
+ * arc length in metres from the start/finish line, and `curvature` is positive
+ * when the track turns right.
+ *
+ * CROSS-SLOPE. The surface height at a lateral offset is
+ *     dy = -|lateral| / halfWidth * CROWN + banking * lateral * 0.5
+ * `banking` is NEGATIVE in a right-hand corner, so the outside edge rises.
+ * `environment.js` duplicates this expression for the run-off apron and the
+ * carved terrain — keep the two in step.
+ *
+ * PUBLIC API — see CONTRACT.md §3. Everything the old API promised still holds;
+ * `widthAt`, `surfaceAt`, `corners`, `cornerAt`, `brakingAt`, `speedAt`,
+ * `elevationAt` and `gradientAt` are additions.
+ */
+
+import * as THREE from 'three';
+import { assets } from '../core/assets.js';
+import {
+  asphalt, kerbStripe, paintedLine, concrete,
+  mapsToMaterial, setRepeat, cloneMaps,
+} from '../textures/procedural.js';
+import { clamp, lerp, smoothstep, makeRng, hashSeed } from '../core/rng.js';
+
+const UP = new THREE.Vector3(0, 1, 0);
+
+/** Track crown: the drop from the centreline to the edge, in metres. */
+const CROWN = 0.10;
+
+/**
+ * The layout. Order = direction of travel; the loop closes from the last entry
+ * back to the first, and that closing leg is the pit straight.
+ *
+ *   r        fillet radius, metres (the corner's geometric radius)
+ *   y        elevation of the corner, metres
+ *   width    FULL racing-surface width through the corner, metres (12 - 15.2)
+ *   bank     banking in degrees, positive = banked into the corner
+ *   kerb     'none' | 'standard' | 'apex' | 'negative'
+ *   sausage  add sausage kerbs on the exit
+ */
+const LAYOUT = [
+  { name: 'Ascari',       x: 1080, z:   24, y:  6, r:  72, width: 14.6, kerb: 'standard' },
+  { name: 'Grand Courbe', x: 1296, z:  240, y: 17, r: 228, width: 15.2, bank: 2.4, kerb: 'apex', negative: true },
+  { name: 'Le Sommet',    x: 1344, z:  516, y: 27, r: 108, width: 14.0, bank: 1.8, kerb: 'standard' },
+  { name: 'Belvedere',    x: 1176, z:  708, y: 29, r: 240, width: 15.2, bank: 2.2, kerb: 'apex' },
+  { name: 'Epingle',      x: 1224, z:  948, y: 26, r:  50, width: 12.6, kerb: 'standard', sausage: true },
+  { name: 'La Cuvette',   x: 1020, z: 1032, y:  0, r: 360, width: 15.2, kerb: 'apex' },
+  { name: 'Raidillon',    x:  912, z: 1236, y: 22, r: 132, width: 13.6, bank: 3.0, kerb: 'standard' },
+  { name: 'Le Toit',      x:  996, z: 1452, y: 34, r: 130, width: 13.8, bank: 2.0, kerb: 'standard' },
+  { name: 'Renault',      x:  300, z: 1596, y: 27, r:  45, width: 12.4, kerb: 'standard', sausage: true },
+  { name: 'Bosquet',      x:  120, z: 1300, y: 22, r: 144, width: 13.8, bank: 1.6, kerb: 'standard' },
+  { name: 'Le Bol',       x: -168, z: 1236, y: 15, r: 130, width: 14.4, bank: 5.0, kerb: 'standard' },
+  { name: 'Farine',       x: -120, z:  996, y: 11, r: 150, width: 14.6, bank: 1.6, kerb: 'apex' },
+  { name: 'Chicane Nord', x: -330, z:  900, y: 13, r:  32, width: 12.4, kerb: 'standard' },
+  { name: 'Chicane Sud',  x: -300, z:  760, y: 14, r:  38, width: 12.6, kerb: 'standard', sausage: true },
+  { name: 'Les Combes',   x: -480, z:  576, y: 18, r: 168, width: 14.4, bank: 1.8, kerb: 'standard' },
+  { name: 'Blanchard',    x: -396, z:  276, y: 15, r: 216, width: 15.0, bank: 1.4, kerb: 'apex', negative: true },
+  { name: 'La Source',    x: -216, z:   60, y: 10, r:  92, width: 14.2, kerb: 'standard' },
+  { name: 'Kink',         x:   60, z:  -34, y:  8, r: 620, width: 15.2, kerb: 'none' },
+];
+
+/** Which corner the start/finish line sits in front of, and by how far. */
+const START_CORNER = 0;
+const START_BEFORE = 700;
+
+export const TRACK_WIDTH = 15.2;        // widest racing surface (= 2 * halfWidth)
+const SAMPLE_STEP = 2.0;                // metres between stored samples
+const VERGE = 1.10;                     // paved shoulder outside halfWidth
+const KERB_TILE = 4.0;                  // metres per kerbStripe tile (worldSize)
+
+// ---------------------------------------------------------------------------
+// Layout solving
+// ---------------------------------------------------------------------------
+
+/**
+ * Rounds every vertex of a closed polygon with a tangent circular fillet and
+ * returns a dense polyline. `owner[i]` is the LAYOUT index whose arc produced
+ * point i, or -1 on the straights between them. Radii are clamped so
+ * neighbouring fillets can never overlap.
+ */
+function filletPolygon(verts) {
+  const n = verts.length;
+
+  const corners = verts.map((cur, i) => {
+    const prev = verts[(i - 1 + n) % n];
+    const next = verts[(i + 1) % n];
+    const inDir = new THREE.Vector2(cur.x - prev.x, cur.z - prev.z);
+    const outDir = new THREE.Vector2(next.x - cur.x, next.z - cur.z);
+    const lenIn = inDir.length(), lenOut = outDir.length();
+    inDir.divideScalar(lenIn); outDir.divideScalar(lenOut);
+
+    const turn = Math.acos(clamp(inDir.x * outDir.x + inDir.y * outDir.y, -1, 1));
+    let radius = cur.r;
+    let tan = radius * Math.tan(turn / 2);
+    const maxT = Math.min(lenIn, lenOut) * 0.46;
+    if (tan > maxT) { tan = maxT; radius = tan / Math.tan(Math.max(turn, 1e-4) / 2); }
+
+    const start = new THREE.Vector2(cur.x, cur.z).addScaledVector(inDir, -tan);
+    const end = new THREE.Vector2(cur.x, cur.z).addScaledVector(outDir, tan);
+    // In the (x, z) plane a positive cross product means the path turns to the
+    // driver's right, which is also the sign convention for `curvature`.
+    const sign = inDir.x * outDir.y - inDir.y * outDir.x >= 0 ? 1 : -1;
+    const perp = new THREE.Vector2(-inDir.y, inDir.x).multiplyScalar(sign);
+    const centre = start.clone().addScaledVector(perp, radius);
+    const a0 = Math.atan2(start.y - centre.y, start.x - centre.x);
+    const a1 = Math.atan2(end.y - centre.y, end.x - centre.x);
+    let sweep = a1 - a0;
+    while (sweep > Math.PI) sweep -= Math.PI * 2;
+    while (sweep < -Math.PI) sweep += Math.PI * 2;
+    return { cur, start, end, centre, radius, a0, sweep, turn, side: sign };
+  });
+
+  const pts = [], owner = [];
+  for (let i = 0; i < n; i++) {
+    const c = corners[i];
+    const steps = Math.max(6, Math.ceil((Math.abs(c.sweep) * c.radius) / 4));
+    for (let k = 0; k <= steps; k++) {
+      const a = c.a0 + c.sweep * (k / steps);
+      pts.push(new THREE.Vector2(c.centre.x + Math.cos(a) * c.radius, c.centre.y + Math.sin(a) * c.radius));
+      owner.push(i);
+    }
+    const nx = corners[(i + 1) % n];
+    const segLen = c.end.distanceTo(nx.start);
+    const straightSteps = Math.max(1, Math.ceil(segLen / 10));
+    for (let k = 1; k < straightSteps; k++) {
+      const t = k / straightSteps;
+      pts.push(new THREE.Vector2(lerp(c.end.x, nx.start.x, t), lerp(c.end.y, nx.start.y, t)));
+      owner.push(-1);
+    }
+  }
+  // Cumulative polyline length — the arcs are sampled far more densely than the
+  // straights, so index is a useless proxy for distance.
+  const cum = new Float32Array(pts.length + 1);
+  for (let i = 1; i <= pts.length; i++) cum[i] = cum[i - 1] + pts[i - 1].distanceTo(pts[i % pts.length]);
+  return { pts, owner, corners, cum, perimeter: cum[pts.length] };
+}
+
+/** Circular 1-D blur over `arr`, `radius` samples wide, `passes` times. */
+function smoothLoop(arr, radius, passes = 1) {
+  const n = arr.length;
+  let src = arr;
+  for (let p = 0; p < passes; p++) {
+    const out = new Float32Array(n);
+    let acc = 0;
+    for (let k = -radius; k <= radius; k++) acc += src[((k % n) + n) % n];
+    const inv = 1 / (radius * 2 + 1);
+    for (let i = 0; i < n; i++) {
+      out[i] = acc * inv;
+      acc += src[(i + radius + 1) % n] - src[((i - radius) % n + n) % n];
+    }
+    src = out;
+  }
+  return src;
+}
+
+// ---------------------------------------------------------------------------
+// Procedural textures owned by this module
+// ---------------------------------------------------------------------------
+
+function makeCanvas(w, h) {
+  const c = typeof OffscreenCanvas !== 'undefined'
+    ? new OffscreenCanvas(w, h)
+    : Object.assign(document.createElement('canvas'), { width: w, height: h });
+  c.width = w; c.height = h;
+  return c;
+}
+
+/**
+ * Large-scale asphalt "story" mask, mapped in WORLD XZ so it never lines up
+ * with the track's own UVs.
+ *   R = tar snakes (crack-sealant lines)   G = resurfacing patches   B = tone
+ * 48 m of world per tile.
+ */
+export const DETAIL_WORLD_SIZE = 48;
+
+function asphaltDetailTexture() {
+  const S = 1024;
+  const cv = makeCanvas(S, S);
+  const g = cv.getContext('2d');
+  const rng = makeRng(hashSeed('track/detail'));
+
+  g.fillStyle = '#000060';
+  g.fillRect(0, 0, S, S);
+  g.globalCompositeOperation = 'lighter';
+
+  // Draw every element nine times so the tile wraps seamlessly.
+  const wrap = (fn) => {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        g.save(); g.translate(dx * S, dy * S); fn(); g.restore();
+      }
+    }
+  };
+
+  // B — smooth macro tone drift.
+  for (let i = 0; i < 70; i++) {
+    const x = rng() * S, y = rng() * S, r = rng.range(70, 300);
+    const a = rng.range(0.05, 0.30);
+    wrap(() => {
+      const grd = g.createRadialGradient(x, y, 0, x, y, r);
+      grd.addColorStop(0, `rgba(0,0,255,${a})`);
+      grd.addColorStop(1, 'rgba(0,0,255,0)');
+      g.fillStyle = grd;
+      g.fillRect(x - r, y - r, r * 2, r * 2);
+    });
+  }
+
+  // G — resurfaced patches: soft-edged slabs at shallow angles.
+  try { g.filter = 'blur(3px)'; } catch { /* older canvas */ }
+  for (let i = 0; i < 16; i++) {
+    const x = rng() * S, y = rng() * S;
+    const w = rng.range(150, 520), h = rng.range(90, 260);
+    const rot = rng.range(-0.5, 0.5);
+    const a = rng.range(0.35, 0.85);
+    wrap(() => {
+      g.save();
+      g.translate(x, y); g.rotate(rot);
+      g.fillStyle = `rgba(0,255,0,${a})`;
+      g.fillRect(-w / 2, -h / 2, w, h);
+      g.restore();
+    });
+  }
+  try { g.filter = 'none'; } catch { /* ignore */ }
+
+  // R — tar snakes. Sealant poured into cracks wanders and branches.
+  g.lineCap = 'round';
+  g.lineJoin = 'round';
+  for (let i = 0; i < 34; i++) {
+    let x = rng() * S, y = rng() * S;
+    let dir = rng() * Math.PI * 2;
+    const segs = rng.int(6, 16);
+    const path = [[x, y]];
+    for (let k = 0; k < segs; k++) {
+      dir += rng.range(-0.85, 0.85);
+      const len = rng.range(22, 70);
+      x += Math.cos(dir) * len; y += Math.sin(dir) * len;
+      path.push([x, y]);
+    }
+    const lw = rng.range(3.0, 8.0);
+    const a = rng.range(0.55, 1.0);
+    wrap(() => {
+      g.strokeStyle = `rgba(255,0,0,${a})`;
+      g.lineWidth = lw;
+      g.beginPath();
+      g.moveTo(path[0][0], path[0][1]);
+      for (let k = 1; k < path.length - 1; k++) {
+        const mx = (path[k][0] + path[k + 1][0]) / 2;
+        const my = (path[k][1] + path[k + 1][1]) / 2;
+        g.quadraticCurveTo(path[k][0], path[k][1], mx, my);
+      }
+      g.stroke();
+    });
+  }
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * 4 x 5 atlas of painted starting-grid boxes, one per grid slot, drawn as white
+ * paint on transparent. Each cell covers GRID_BOX_W x GRID_BOX_L metres.
+ */
+const GRID_COLS = 4, GRID_ROWS = 5;
+const GRID_BOX_W = 3.4, GRID_BOX_L = 8.4;
+
+function gridBoxAtlas() {
+  const CW = 160, CH = 400;
+  const cv = makeCanvas(CW * GRID_COLS, CH * GRID_ROWS);
+  const g = cv.getContext('2d');
+  const pxX = CW / GRID_BOX_W, pxY = CH / GRID_BOX_L;   // pixels per metre
+  const line = Math.max(2, Math.round(0.12 * pxX));
+
+  for (let i = 0; i < 20; i++) {
+    const cx = (i % GRID_COLS) * CW, cy = Math.floor(i / GRID_COLS) * CH;
+    g.save();
+    g.translate(cx, cy);
+    g.beginPath(); g.rect(0, 0, CW, CH); g.clip();
+
+    g.strokeStyle = 'rgba(248,248,242,0.95)';
+    g.lineWidth = line;
+    // The stop line sits 2.0 m ahead of the slot origin, just clear of the
+    // front tyres; the box runs 5.6 m back from it and stays open at the rear.
+    const boxW = 2.7 * pxX, boxL = 5.6 * pxY;
+    const x0 = (CW - boxW) / 2, y0 = (GRID_BOX_L / 2 - 2.0) * pxY;
+    g.beginPath();
+    g.moveTo(x0, y0 + boxL); g.lineTo(x0, y0); g.lineTo(x0 + boxW, y0); g.lineTo(x0 + boxW, y0 + boxL);
+    g.stroke();
+    g.beginPath();
+    g.moveTo(x0 - 0.45 * pxX, y0); g.lineTo(x0, y0);
+    g.moveTo(x0 + boxW, y0); g.lineTo(x0 + boxW + 0.45 * pxX, y0);
+    g.stroke();
+
+    g.fillStyle = 'rgba(248,248,242,0.9)';
+    g.font = `700 ${Math.round(1.35 * pxY)}px Helvetica, Arial, sans-serif`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(String(i + 1), CW / 2, y0 - 1.0 * pxY);
+    g.restore();
+  }
+
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.flipY = false;                     // v = 0 is the top of the cell = ahead
+  tex.anisotropy = 8;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// ---------------------------------------------------------------------------
+
+export class Circuit {
+  constructor(opts = {}) {
+    this.halfWidth = (opts.width ?? TRACK_WIDTH) / 2;
+    this.group = new THREE.Group();
+    this.group.name = 'Circuit';
+    this.samples = [];
+    this.corners = [];
+    this.length = 0;
+    this.drsZones = [];
+    this._grid = new Map();
+    this._built = false;
+  }
+
+  // -- construction ---------------------------------------------------------
+
+  build() {
+    if (this._built) return this.group;
+    this._buildPath();
+    this._computeRacingLine();
+    this._computeSpeedProfile();
+    this._findDrsZones();
+    this.group.add(this._buildRoad());
+    this.group.add(this._buildKerbs());
+    this.group.add(this._buildLines());
+    this.group.add(this._buildStartLine());
+    this._built = true;
+    return this.group;
+  }
+
+  _buildPath() {
+    const { pts, owner, corners, cum, perimeter } = filletPolygon(LAYOUT);
+
+    // Dense polyline -> closed centripetal spline: rounds the arc/straight
+    // junctions into something like a transition spiral.
+    const ctrl = pts.map((p) => new THREE.Vector3(p.x, 0, p.y));
+    const curve = new THREE.CatmullRomCurve3(ctrl, true, 'centripetal', 0.5);
+    this.curve = curve;
+
+    // Uniform arc-length resampling.
+    const probe = 12000;
+    const raw = [];
+    let total = 0;
+    let prev = curve.getPoint(0);
+    raw.push({ s: 0, p: prev.clone() });
+    for (let i = 1; i <= probe; i++) {
+      const p = curve.getPoint(i / probe);
+      total += p.distanceTo(prev);
+      raw.push({ s: total, p: p.clone() });
+      prev = p;
+    }
+    this.length = total;
+
+    const count = Math.floor(total / SAMPLE_STEP);
+    this.step = total / count;
+    const samples = new Array(count);
+    let ri = 0;
+    for (let i = 0; i < count; i++) {
+      const s = i * this.step;
+      while (ri < raw.length - 2 && raw[ri + 1].s < s) ri++;
+      const a = raw[ri], b = raw[ri + 1];
+      const t = b.s > a.s ? (s - a.s) / (b.s - a.s) : 0;
+      samples[i] = {
+        s,
+        position: a.p.clone().lerp(b.p, t),
+        tangent: new THREE.Vector3(),
+        right: new THREE.Vector3(),
+        up: new THREE.Vector3(0, 1, 0),
+        curvature: 0, banking: 0, racing: 0,
+        width: this.halfWidth, corner: -1,
+      };
+    }
+
+    this._assignCorners(samples, pts, owner, cum, perimeter);
+    this._buildElevation(samples, corners);
+    this._buildFrames(samples);
+    this._buildWidthAndBanking(samples, corners);
+
+    this.samples = samples;
+    this._rotateStart(corners);
+    this._buildCornerTable(corners);
+    this._buildSpatialIndex();
+
+    this.sectorLengths = [this.length / 3, this.length / 3, this.length / 3];
+    this.sectorStarts = [0, this.length / 3, (2 * this.length) / 3];
+  }
+
+  /**
+   * Tag every sample with the LAYOUT corner it belongs to. The spline and the
+   * source polyline share a parametrisation to within a fraction of a percent,
+   * so a proportional guess refined by a short local search is exact enough.
+   */
+  _assignCorners(samples, pts, owner, cum, perimeter) {
+    const m = pts.length;
+    const n = samples.length;
+    let cursor = 0;
+    for (let i = 0; i < n; i++) {
+      // Walk the polyline in step with arc length, then refine locally.
+      const want = (i / n) * perimeter;
+      while (cursor < m - 1 && cum[cursor + 1] < want) cursor++;
+      const guess = cursor;
+      let best = guess, bestD = Infinity;
+      for (let d = -20; d <= 20; d++) {
+        const j = ((guess + d) % m + m) % m;
+        const dx = pts[j].x - samples[i].position.x;
+        const dz = pts[j].y - samples[i].position.z;
+        const dd = dx * dx + dz * dz;
+        if (dd < bestD) { bestD = dd; best = j; }
+      }
+      samples[i].corner = owner[best];
+    }
+  }
+
+  /**
+   * Elevation is a piecewise-linear profile through the corner elevations,
+   * blurred over ~60 m of arc length. That keeps the authored gradients but
+   * rounds crests and compressions the way earth-moving actually does.
+   */
+  _buildElevation(samples, corners) {
+    const n = samples.length;
+    // Arc position of each corner = the midpoint of the samples it owns.
+    const keyS = new Array(LAYOUT.length).fill(0);
+    const keyY = new Array(LAYOUT.length).fill(0);
+    for (let c = 0; c < LAYOUT.length; c++) {
+      let first = -1, last = -1;
+      for (let i = 0; i < n; i++) if (samples[i].corner === c) { if (first < 0) first = i; last = i; }
+      // A corner too short to own a sample falls back to a proportional guess.
+      keyS[c] = first < 0 ? (c / LAYOUT.length) * this.length : ((first + last) / 2) * this.step;
+      keyY[c] = LAYOUT[c].y;
+    }
+    void corners;
+
+    const raw = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const s = i * this.step;
+      // Find the bracketing pair of corner keys on the circle.
+      let a = LAYOUT.length - 1;
+      for (let c = 0; c < LAYOUT.length; c++) if (keyS[c] <= s) a = c;
+      const b = (a + 1) % LAYOUT.length;
+      let span = keyS[b] - keyS[a];
+      if (span <= 0) span += this.length;
+      let d = s - keyS[a];
+      if (d < 0) d += this.length;
+      raw[i] = lerp(keyY[a], keyY[b], clamp(d / span, 0, 1));
+    }
+
+    const blurred = smoothLoop(raw, Math.round(30 / this.step), 3);
+    for (let i = 0; i < n; i++) samples[i].position.y = blurred[i];
+  }
+
+  _buildFrames(samples) {
+    const n = samples.length;
+    for (let i = 0; i < n; i++) {
+      const p0 = samples[(i - 1 + n) % n].position;
+      const p1 = samples[(i + 1) % n].position;
+      samples[i].tangent.subVectors(p1, p0).normalize();
+    }
+    const k = new Float32Array(n);
+    const tmp = new THREE.Vector3();
+    for (let i = 0; i < n; i++) {
+      samples[i].right.crossVectors(samples[i].tangent, UP).normalize();
+      const tPrev = samples[(i - 1 + n) % n].tangent;
+      const tNext = samples[(i + 1) % n].tangent;
+      tmp.subVectors(tNext, tPrev).divideScalar(2 * this.step);
+      k[i] = tmp.dot(samples[i].right);
+    }
+    // Finite differences are noisy, and a real corner has a transition in and
+    // out of the constant-radius arc — a ~24 m blur delivers both.
+    const ks = smoothLoop(k, Math.round(6 / this.step), 2);
+    for (let i = 0; i < n; i++) samples[i].curvature = ks[i];
+  }
+
+  _buildWidthAndBanking(samples, corners) {
+    const n = samples.length;
+    const halfRaw = new Float32Array(n);
+    const bankRaw = new Float32Array(n);
+
+    for (let i = 0; i < n; i++) {
+      const ci = samples[i].corner;
+      const spec = ci >= 0 ? LAYOUT[ci] : null;
+      halfRaw[i] = (spec?.width ?? TRACK_WIDTH) / 2;
+
+      const k = samples[i].curvature;
+      // Default: gentle drainage camber that leans with the corner. A corner
+      // flagged `bank` overrides it with real banking.
+      let banking = -clamp(k * 8, -0.075, 0.075);
+      if (spec?.bank) {
+        const authored = 2 * Math.tan((spec.bank * Math.PI) / 180);
+        const side = corners[ci].side;
+        banking = -side * authored;
+      }
+      bankRaw[i] = banking;
+    }
+
+    const halfS = smoothLoop(halfRaw, Math.round(26 / this.step), 3);
+    const bankS = smoothLoop(bankRaw, Math.round(34 / this.step), 3);
+    for (let i = 0; i < n; i++) {
+      samples[i].width = Math.min(halfS[i], this.halfWidth);
+      samples[i].banking = bankS[i];
+      samples[i].up.set(0, 1, 0).addScaledVector(samples[i].right, -bankS[i] * 0.5).normalize();
+    }
+  }
+
+  /**
+   * Rotate the sample array so s = 0 sits START_BEFORE metres in front of
+   * START_CORNER. Authored rather than detected, so the grid, the pit lane and
+   * the first braking zone all land where the layout intends.
+   */
+  _rotateStart(corners) {
+    const s = this.samples;
+    const n = s.length;
+    let first = -1;
+    for (let i = 0; i < n; i++) if (s[i].corner === START_CORNER) { first = i; break; }
+    if (first < 0) return;
+    const offset = ((first - Math.round(START_BEFORE / this.step)) % n + n) % n;
+    if (offset === 0) return;
+    const rotated = s.slice(offset).concat(s.slice(0, offset));
+    for (let i = 0; i < n; i++) rotated[i].s = i * this.step;
+    this.samples = rotated;
+    this.startIndexOffset = offset;
+    void corners;
+  }
+
+  /** Named corner table: arc-length extents, apex, radius and turn direction. */
+  _buildCornerTable(corners) {
+    const s = this.samples;
+    const n = s.length;
+    this.corners = [];
+    for (let c = 0; c < LAYOUT.length; c++) {
+      // Find the (possibly wrapped) run of samples owned by this corner.
+      let start = -1;
+      for (let i = 0; i < n; i++) {
+        const prev = s[(i - 1 + n) % n].corner;
+        if (s[i].corner === c && prev !== c) { start = i; break; }
+      }
+      if (start < 0) continue;
+      let len = 0;
+      while (len < n && s[(start + len) % n].corner === c) len++;
+
+      let peak = start, peakK = 0;
+      for (let d = 0; d < len; d++) {
+        const k = Math.abs(s[(start + d) % n].curvature);
+        if (k > peakK) { peakK = k; peak = start + d; }
+      }
+      const spec = LAYOUT[c];
+      const geom = corners[c];
+      this.corners.push({
+        index: this.corners.length,
+        layoutIndex: c,
+        name: spec.name,
+        number: this.corners.length + 1,
+        sIn: this.wrapS(start * this.step),
+        sOut: this.wrapS((start + len) * this.step),
+        sApex: this.wrapS((start + len * 0.58) * this.step),
+        length: len * this.step,
+        radius: geom.radius,
+        side: geom.side,                  // +1 = right-hander
+        peakCurvature: peakK,
+        bank: spec.bank ?? 0,
+        width: spec.width ?? TRACK_WIDTH,
+        kerb: spec.kerb ?? 'standard',
+        sausage: !!spec.sausage,
+        negative: !!spec.negative,
+      });
+    }
+    this.corners.sort((a, b) => a.sIn - b.sIn);
+    this.corners.forEach((c, i) => { c.index = i; c.number = i + 1; });
+  }
+
+  _buildSpatialIndex() {
+    this._cell = 40;
+    this._grid.clear();
+    for (let i = 0; i < this.samples.length; i++) {
+      const p = this.samples[i].position;
+      const key = `${Math.floor(p.x / this._cell)},${Math.floor(p.z / this._cell)}`;
+      let arr = this._grid.get(key);
+      if (!arr) this._grid.set(key, (arr = []));
+      arr.push(i);
+    }
+  }
+
+  /**
+   * Minimum-curvature racing line under the track-width constraint.
+   *
+   * Writing the line as `centre(s) + right(s) * o(s)`, the world-space
+   * curvature of the line is (to second order) `k(s) + o''(s)`. Relaxing
+   * `o` toward `-k * step^2 / 2` while clamping to the usable width therefore
+   * straightens the path — which is exactly the out-in-out a driver takes.
+   */
+  _computeRacingLine() {
+    const n = this.samples.length;
+    const h2 = (this.step * this.step) / 2;
+    const limit = new Float32Array(n);
+    for (let i = 0; i < n; i++) limit[i] = Math.max(1.0, this.samples[i].width - 1.15);
+
+    let off = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const k = this.samples[i].curvature;
+      off[i] = clamp(Math.sign(k) * Math.abs(k) * 900, -limit[i], limit[i]);
+    }
+    const next = new Float32Array(n);
+    for (let pass = 0; pass < 2600; pass++) {
+      for (let i = 0; i < n; i++) {
+        const a = off[(i - 1 + n) % n], b = off[(i + 1) % n];
+        const target = (a + b) * 0.5 + h2 * this.samples[i].curvature;
+        next[i] = clamp(off[i] + 0.42 * (target - off[i]), -limit[i], limit[i]);
+      }
+      off.set(next);
+    }
+    // A driver sacrifices a little entry for exit: bias the line marginally
+    // late by shifting it against the direction of travel.
+    const shift = Math.round(6 / this.step);
+    const biased = new Float32Array(n);
+    for (let i = 0; i < n; i++) biased[i] = off[(i - shift + n) % n] * 0.35 + off[i] * 0.65;
+    off = smoothLoop(biased, 2, 1);
+
+    for (let i = 0; i < n; i++) this.samples[i].racing = clamp(off[i], -limit[i], limit[i]);
+  }
+
+  /**
+   * Quasi-static speed profile along the racing line, used to place rubber
+   * build-up in the braking zones and exported for the AI and the HUD.
+   */
+  _computeSpeedProfile() {
+    const n = this.samples.length;
+    const A_LAT = 29, A_BRAKE = 44, A_ACCEL = 11.5, V_MAX = 87;
+    const step = this.step;
+
+    // Curvature of the racing line, not of the centreline.
+    const kLine = new Float32Array(n);
+    const p = (i) => {
+      const sm = this.samples[((i % n) + n) % n];
+      return { x: sm.position.x + sm.right.x * sm.racing, z: sm.position.z + sm.right.z * sm.racing };
+    };
+    for (let i = 0; i < n; i++) {
+      const a = p(i - 3), b = p(i), c = p(i + 3);
+      const d1x = b.x - a.x, d1z = b.z - a.z, d2x = c.x - b.x, d2z = c.z - b.z;
+      const cross = d1x * d2z - d1z * d2x;
+      const l1 = Math.hypot(d1x, d1z), l2 = Math.hypot(d2x, d2z);
+      kLine[i] = Math.abs(cross) / Math.max(1e-4, l1 * l2 * ((l1 + l2) * 0.5));
+    }
+    const kS = smoothLoop(kLine, Math.round(8 / step), 2);
+
+    const v = new Float32Array(n);
+    for (let i = 0; i < n; i++) v[i] = Math.min(V_MAX, Math.sqrt(A_LAT / Math.max(1e-5, kS[i])));
+    for (let pass = 0; pass < 3; pass++) {
+      for (let i = n - 1; i >= 0; i--) {
+        const j = (i + 1) % n;
+        v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * A_BRAKE * step));
+      }
+      for (let i = 0; i < n; i++) {
+        const j = (i - 1 + n) % n;
+        v[i] = Math.min(v[i], Math.sqrt(v[j] * v[j] + 2 * A_ACCEL * step));
+      }
+    }
+    this.speedProfile = v;
+
+    const brake = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const decel = (v[i] * v[i] - v[j] * v[j]) / (2 * step);
+      brake[i] = clamp(decel / A_BRAKE, 0, 1);
+    }
+    this.brakeProfile = smoothLoop(brake, Math.round(6 / step), 2);
+  }
+
+  _findDrsZones() {
+    const n = this.samples.length;
+    const straight = (i) => Math.abs(this.samples[i % n].curvature) < 0.0026;
+    const runs = [];
+    let start = -1;
+    for (let i = 0; i < n * 2; i++) {
+      if (straight(i)) { if (start < 0) start = i; }
+      else if (start >= 0) {
+        if (i - start > 4) runs.push({ a: start % n, len: (i - start) * this.step });
+        start = -1;
+        if (i >= n) break;
+      }
+    }
+    const seen = new Set();
+    const unique = runs.filter((r) => (seen.has(r.a) ? false : (seen.add(r.a), true)));
+    unique.sort((a, b) => b.len - a.len);
+    const circDist = (a, bb) => { const d = Math.abs(this.wrapS(a - bb)); return Math.min(d, this.length - d); };
+    for (const r of unique) {
+      if (r.len < 260) continue;
+      const sStart = this.wrapS(r.a * this.step + 70);
+      const sEnd = this.wrapS(r.a * this.step + r.len - 55);
+      if (this.drsZones.some((z) => circDist(z.startS, sStart) < 420 || circDist(z.endS, sEnd) < 420)) continue;
+      this.drsZones.push({
+        detectS: this.wrapS(sStart - 150),
+        startS: sStart,
+        endS: sEnd,
+        length: r.len,
+      });
+      if (this.drsZones.length >= 3) break;
+    }
+    this.drsZones.sort((a, b) => a.startS - b.startS);
+  }
+
+  // -- shared surface maths -------------------------------------------------
+
+  /**
+   * Height of the racing surface at a lateral offset, relative to the
+   * centreline. `environment.js` inlines this same expression — see the file
+   * header before changing it.
+   */
+  _crossSlope(sample, lateral) {
+    return -Math.abs(lateral / this.halfWidth) * CROWN + sample.banking * lateral * 0.5;
+  }
+
+  // -- meshes ---------------------------------------------------------------
+
+  _trackMaterial() {
+    return assets.material('track/asphalt', () => {
+      const maps = assets.get('track/asphaltMaps', () => {
+        const m = cloneMaps(asphalt({ size: 1024, wear: 0.24, coarse: 2.1, key: 'track/asphalt-race' }));
+        setRepeat(m, 1, 1);
+        return m;
+      });
+      const detail = assets.texture('track/detail', asphaltDetailTexture);
+
+      const mat = new THREE.MeshStandardMaterial({
+        ...mapsToMaterial(maps),
+        vertexColors: true,
+        roughness: 1,
+        metalness: 0,
+        envMapIntensity: 0.8,
+        dithering: true,
+      });
+      mat.normalScale.set(0.9, 0.9);
+
+      mat.onBeforeCompile = (shader) => {
+        shader.uniforms.uDetail = { value: detail };
+        shader.uniforms.uDetailScale = { value: 1 / DETAIL_WORLD_SIZE };
+        shader.uniforms.uTint = { value: new THREE.Color(1.07, 1.0, 0.93) };
+
+        shader.vertexShader = shader.vertexShader
+          .replace('void main() {', /* glsl */`
+            attribute vec3 aWear;
+            varying vec3 vWear;
+            varying vec3 vWorld;
+            void main() {
+          `)
+          .replace('#include <begin_vertex>', /* glsl */`
+            #include <begin_vertex>
+            vWear = aWear;
+            vWorld = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;
+          `);
+
+        shader.fragmentShader = shader.fragmentShader
+          .replace('void main() {', /* glsl */`
+            uniform sampler2D uDetail;
+            uniform float uDetailScale;
+            uniform vec3 uTint;
+            varying vec3 vWear;
+            varying vec3 vWorld;
+            vec3 apexNrmTexel = vec3( 0.5, 0.5, 1.0 );
+            float apexRough = 1.0;
+
+            vec2 apexRot( vec2 p, float c, float s ) { return vec2( p.x * c - p.y * s, p.x * s + p.y * c ); }
+            float apexHash( vec2 p ) { return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+            float apexNoise( vec2 p ) {
+              vec2 i = floor( p ), f = fract( p );
+              f = f * f * ( 3.0 - 2.0 * f );
+              float a = apexHash( i ), b = apexHash( i + vec2( 1.0, 0.0 ) );
+              float c = apexHash( i + vec2( 0.0, 1.0 ) ), d = apexHash( i + vec2( 1.0, 1.0 ) );
+              return mix( mix( a, b, f.x ), mix( c, d, f.x ), f.y );
+            }
+            void main() {
+          `)
+          // Two rotated, differently scaled samples of the same asphalt tile,
+          // cross-faded by world-space noise. Kills the 4 m periodicity that
+          // otherwise reads as a chequerboard down a straight.
+          .replace('#include <map_fragment>', /* glsl */`
+            const float RC = 0.6743, RS = 0.7384;               // cos/sin(47.6 deg)
+            vec2 uvA = vMapUv;
+            vec2 uvB = apexRot( vMapUv, RC, RS ) * 0.3413 + vec2( 7.31, 2.17 );
+            float blend = smoothstep( 0.34, 0.66, apexNoise( vWorld.xz * 0.0725 ) );
+
+            vec4 sampledDiffuseColor = mix( texture2D( map, uvA ), texture2D( map, uvB ), blend );
+            vec3 nA = texture2D( normalMap, uvA ).xyz;
+            vec3 nB = texture2D( normalMap, uvB ).xyz;
+            nB.xy = apexRot( nB.xy - 0.5, RC, -RS ) + 0.5;
+            apexNrmTexel = mix( nA, nB, blend );
+            vec2 ormRG = mix( texture2D( roughnessMap, uvA ).rg, texture2D( roughnessMap, uvB ).rg, blend );
+            apexRough = ormRG.g;
+
+            vec4 det = texture2D( uDetail, vWorld.xz * uDetailScale );
+            vec4 det2 = texture2D( uDetail, vWorld.xz * uDetailScale * 0.379 + vec2( 0.37, 0.81 ) );
+
+            // Macro tone: two octaves of very low frequency plus the mask's own
+            // blue channel, so no two hundred metres of track look alike.
+            float macro = apexNoise( vWorld.xz * 0.0132 ) * 0.55 + apexNoise( vWorld.xz * 0.0041 ) * 0.45;
+            sampledDiffuseColor.rgb *= 0.80 + macro * 0.40;
+            sampledDiffuseColor.rgb *= 0.90 + det.b * 0.22 + det2.b * 0.10;
+
+            // Resurfacing patches: lighter, coarser, slightly matter.
+            float patchAmt = max( det.g, det2.g * 0.6 );
+            sampledDiffuseColor.rgb *= mix( 1.0, 1.20, patchAmt );
+            apexRough = mix( apexRough, 1.0, patchAmt * 0.35 );
+
+            // Tar snakes: near-black sealant, much glossier than the aggregate.
+            float tar = clamp( det.r * 1.15, 0.0, 1.0 );
+            sampledDiffuseColor.rgb = mix( sampledDiffuseColor.rgb, vec3( 0.020, 0.019, 0.019 ), tar * 0.86 );
+            apexRough = mix( apexRough, 0.42, tar * 0.9 );
+            apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), tar * 0.7 );
+
+            // Laid-in rubber fills the voids: darker, smoother, glossier.
+            float rub = vWear.x;
+            apexRough = mix( apexRough, 0.44, rub * 0.85 );
+            apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), rub * 0.55 );
+            // Marbles and dust off-line go the other way.
+            apexRough = mix( apexRough, 1.0, vWear.y * 0.55 );
+
+            sampledDiffuseColor.rgb *= uTint;
+            diffuseColor *= sampledDiffuseColor;
+          `)
+          .replace('#include <roughnessmap_fragment>', /* glsl */`
+            float roughnessFactor = roughness * apexRough;
+          `)
+          .replace('#include <normal_fragment_maps>', /* glsl */`
+            vec3 mapN = apexNrmTexel * 2.0 - 1.0;
+            mapN.xy *= normalScale;
+            normal = normalize( tbn * mapN );
+          `);
+      };
+      mat.customProgramCacheKey = () => 'apex-track-asphalt';
+      return mat;
+    });
+  }
+
+  _buildRoad() {
+    const n = this.samples.length;
+    const hw = this.halfWidth;
+    const brake = this.brakeProfile;
+
+    // 33 columns across the paved envelope plus a verge column each side.
+    const INNER = 33;
+    const cols = new Float32Array(INNER + 2);
+    cols[0] = -(hw + VERGE);
+    for (let c = 0; c < INNER; c++) cols[c + 1] = (-1 + (2 * c) / (INNER - 1)) * hw;
+    cols[INNER + 1] = hw + VERGE;
+    const cc = cols.length;
+    const rows = n + 1;
+
+    const pos = new Float32Array(rows * cc * 3);
+    const uv = new Float32Array(rows * cc * 2);
+    const col = new Float32Array(rows * cc * 3);
+    const wear = new Float32Array(rows * cc * 3);
+    const idx = [];
+
+    let pi = 0, ui = 0, ci = 0, wi = 0;
+    const tmp = new THREE.Vector3();
+    for (let r = 0; r < rows; r++) {
+      const sm = this.samples[r % n];
+      const s = r * this.step;
+      const w = sm.width;
+      const bk = brake[r % n];
+
+      for (let c = 0; c < cc; c++) {
+        const lat = cols[c];
+        const verge = c === 0 || c === cc - 1;
+        tmp.copy(sm.position).addScaledVector(sm.right, lat);
+        // The verge matches the run-off apron's own drop profile so there is no
+        // step where environment.js picks the surface up.
+        tmp.y += this._crossSlope(sm, lat) - (verge ? clamp(VERGE / 22, 0, 1) * 0.85 : 0);
+        pos[pi++] = tmp.x; pos[pi++] = tmp.y; pos[pi++] = tmp.z;
+        uv[ui++] = lat / 4; uv[ui++] = s / 4;
+
+        const al = Math.abs(lat);
+        const dRacing = Math.abs(lat - sm.racing);
+        // Rubber: a tight glossy core on the line, widening into a fan under
+        // braking where twenty cars lock up in the same forty metres.
+        const core = smoothstep(3.3, 0.7, dRacing);
+        const fan = smoothstep(6.4, 1.4, dRacing) * bk;
+        const rub = clamp(core * 0.82 + fan * 0.85, 0, 1) * smoothstep(w + 0.7, w - 0.6, al);
+        // Marbles: shed rubber sweeps to the outside of the racing surface.
+        const dust = clamp(smoothstep(w * 0.52, w * 1.02, al) * (1 - core * 0.9), 0, 1);
+        const shoulder = smoothstep(w, w + 1.0, al);
+
+        let shade = 1.0;
+        shade *= lerp(1, 0.55, rub);
+        shade *= lerp(1, 1.24, dust);
+        shade *= lerp(1, 1.18, shoulder);
+        col[ci++] = clamp(shade * (1 + dust * 0.10), 0, 2);
+        col[ci++] = clamp(shade * (1 + dust * 0.02), 0, 2);
+        col[ci++] = clamp(shade * (1 - dust * 0.12) * (1 + rub * 0.05), 0, 2);
+        wear[wi++] = rub; wear[wi++] = dust; wear[wi++] = shoulder;
+      }
+    }
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cc - 1; c++) {
+        const a = r * cc + c, b = a + 1, d = a + cc, e = d + 1;
+        // Columns run along +right, rows along +tangent, right x tangent = +up,
+        // so this is the winding that makes the road face the sky.
+        idx.push(a, b, d, b, e, d);
+      }
+    }
+
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    g.setAttribute('aWear', new THREE.BufferAttribute(wear, 3));
+    g.setIndex(idx);
+    g.computeVertexNormals();
+    g.computeBoundingSphere();
+
+    const mesh = new THREE.Mesh(g, this._trackMaterial());
+    mesh.name = 'TrackSurface';
+    mesh.receiveShadow = true;
+    mesh.castShadow = false;
+    mesh.matrixAutoUpdate = false;
+    return mesh;
+  }
+
+  // -- kerbs ----------------------------------------------------------------
+
+  /**
+   * Painted kerbs, sausage kerbs and negative kerbs, one merged mesh each.
+   * Kerbs exist only where a corner asks for one, and always sit on the racing
+   * surface's own edge (which varies with `sample.width`).
+   */
+  _buildKerbs() {
+    const group = new THREE.Group();
+    group.name = 'Kerbs';
+    const n = this.samples.length;
+
+    const painted = { pos: [], uv: [], col: [], idx: [], base: 0 };
+    const sausage = { pos: [], uv: [], col: [], idx: [], base: 0 };
+    const negative = { pos: [], uv: [], col: [], idx: [], base: 0 };
+    const tmp = new THREE.Vector3();
+
+    /**
+     * Extrude `profile` (lateral offset from the track edge, height above it)
+     * along the arc from sA to sB on `side`. `tint` shades the paint where the
+     * cars actually run over it.
+     */
+    const ribbon = (buf, sA, sB, side, profile, tileMetres, tintFn) => {
+      const iA = Math.round(this.wrapS(sA) / this.step);
+      let span = Math.round((this.wrapS(sB) - this.wrapS(sA) + this.length) % this.length / this.step);
+      if (span < 5) return;
+      span = Math.min(span, n - 2);
+      const pc = profile.length;
+      const fadeRows = Math.min(9, Math.floor(span / 3));
+
+      for (let r = 0; r <= span; r++) {
+        const sm = this.samples[(iA + r) % n];
+        const dist = (iA + r) * this.step;
+        const fade = clamp(Math.min(r, span - r) / Math.max(1, fadeRows), 0, 1);
+        const smoothFade = fade * fade * (3 - 2 * fade);
+        const t = tintFn ? tintFn(r / span) : 1;
+        for (let c = 0; c < pc; c++) {
+          const p = profile[c];
+          const lat = side * (sm.width + p.lat);
+          tmp.copy(sm.position).addScaledVector(sm.right, lat);
+          tmp.y += this._crossSlope(sm, lat) + p.h * smoothFade;
+          buf.pos.push(tmp.x, tmp.y, tmp.z);
+          buf.uv.push(dist / tileMetres, p.v);
+          buf.col.push(t, t, t);
+        }
+      }
+      for (let r = 0; r < span; r++) {
+        for (let c = 0; c < pc - 1; c++) {
+          const i0 = buf.base + r * pc + c;
+          const i1 = i0 + 1, i2 = i0 + pc, i3 = i2 + 1;
+          if (side > 0) buf.idx.push(i0, i1, i2, i1, i3, i2);
+          else buf.idx.push(i0, i2, i1, i1, i2, i3);
+        }
+      }
+      buf.base += (span + 1) * pc;
+    };
+
+    // A real kerb: a short ramp off the asphalt, a crowned serrated top, a
+    // vertical outer face and a lip that falls away to the run-off.
+    const kerbProfile = (width, height) => ([
+      { lat: -0.02, h: 0.004, v: 0.00 },
+      { lat: 0.16, h: height * 0.55, v: 0.10 },
+      { lat: 0.42, h: height * 0.92, v: 0.26 },
+      { lat: width * 0.78, h: height, v: 0.62 },
+      { lat: width - 0.05, h: height * 0.94, v: 0.92 },
+      { lat: width, h: height * 0.72, v: 1.00 },
+      { lat: width, h: -0.03, v: 0.97 },
+      { lat: width + 0.30, h: -0.075, v: 0.90 },
+    ]);
+
+    // Negative kerb: the drainage gutter fast corners get instead of a ramp.
+    const negProfile = [
+      { lat: -0.02, h: 0.002, v: 0.0 },
+      { lat: 0.22, h: -0.055, v: 0.2 },
+      { lat: 0.75, h: -0.105, v: 0.5 },
+      { lat: 1.25, h: -0.055, v: 0.8 },
+      { lat: 1.55, h: 0.010, v: 1.0 },
+      { lat: 1.90, h: -0.055, v: 0.9 },
+    ];
+
+    for (const corner of this.corners) {
+      if (corner.kerb === 'none') continue;
+      const inside = corner.side;                     // +1 right-hander
+      const slow = corner.radius < 90;
+      const kw = slow ? 1.30 : 1.05;
+      const kh = slow ? 0.075 : 0.060;
+
+      // Apex kerb on the inside, from turn-in to a little past the exit.
+      const inA = this.wrapS(corner.sIn - (slow ? 8 : 22));
+      const inB = this.wrapS(corner.sOut + (slow ? 14 : 34));
+      const scuff = (t) => 1 - 0.30 * smoothstep(0.15, 0.55, t) * smoothstep(1.0, 0.6, t);
+      if (corner.negative) {
+        ribbon(negative, this.wrapS(corner.sIn - 10), this.wrapS(corner.sOut + 16), inside, negProfile, 3, null);
+        ribbon(painted, inA, this.wrapS(corner.sIn - 6), inside, kerbProfile(kw, kh), KERB_TILE, scuff);
+        ribbon(painted, this.wrapS(corner.sOut + 12), inB, inside, kerbProfile(kw, kh), KERB_TILE, scuff);
+      } else {
+        ribbon(painted, inA, inB, inside, kerbProfile(kw, kh), KERB_TILE, scuff);
+      }
+
+      // Exit kerb on the outside — where the car is actually unloaded.
+      const exitLen = clamp(corner.length * 0.55 + 70, 60, 190);
+      ribbon(painted, this.wrapS(corner.sApex + 6), this.wrapS(corner.sApex + 6 + exitLen), -inside,
+        kerbProfile(kw * 0.92, kh * 0.85), KERB_TILE, scuff);
+
+      // Entry kerb on the outside of slow corners: drivers clip it turning in.
+      if (slow) {
+        ribbon(painted, this.wrapS(corner.sIn - 70), this.wrapS(corner.sIn + 6), -inside,
+          kerbProfile(0.95, 0.055), KERB_TILE, null);
+      }
+
+      // Sausage kerbs: discrete humps just beyond the exit kerb.
+      if (corner.sausage) {
+        const humpProfile = [
+          { lat: kw * 0.92, h: 0.005, v: 0.0 },
+          { lat: kw * 0.92 + 0.25, h: 0.14, v: 0.3 },
+          { lat: kw * 0.92 + 0.95, h: 0.155, v: 0.7 },
+          { lat: kw * 0.92 + 1.20, h: 0.02, v: 1.0 },
+        ];
+        for (let hI = 0; hI < 4; hI++) {
+          const s0 = this.wrapS(corner.sApex + 18 + hI * 6.4);
+          ribbon(sausage, s0, this.wrapS(s0 + 4.2), -inside, humpProfile, 4.2, null);
+        }
+      }
+    }
+
+    const finish = (buf, mat, name) => {
+      if (!buf.idx.length) return null;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(buf.pos, 3));
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(buf.uv, 2));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(buf.col, 3));
+      g.setIndex(buf.idx);
+      g.computeVertexNormals();
+      g.computeBoundingSphere();
+      const mesh = new THREE.Mesh(g, mat);
+      mesh.name = name;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    };
+
+    const kerbMat = assets.material('track/kerb', () => {
+      const maps = assets.get('track/kerbMaps', () => {
+        const m = cloneMaps(kerbStripe({
+          size: 512, blocks: 6, ribs: 1,
+          a: [0.66, 0.075, 0.085], c: [0.90, 0.90, 0.885],
+          key: 'track/kerb-f1',
+        }));
+        setRepeat(m, 1, 1);
+        return m;
+      });
+      const mat = new THREE.MeshStandardMaterial({
+        ...mapsToMaterial(maps),
+        vertexColors: true,
+        roughness: 1, metalness: 0,
+        envMapIntensity: 0.85,
+        dithering: true,
+      });
+      mat.normalScale.set(0.55, 0.55);
+      return mat;
+    });
+
+    const sausageMat = assets.material('track/sausage', () => {
+      const maps = assets.get('track/sausageMaps', () => {
+        const m = cloneMaps(kerbStripe({
+          size: 256, blocks: 3, ribs: 0,
+          a: [0.78, 0.55, 0.04], c: [0.10, 0.10, 0.10],
+          key: 'track/kerb-sausage',
+        }));
+        setRepeat(m, 1, 1);
+        return m;
+      });
+      const mat = new THREE.MeshStandardMaterial({
+        ...mapsToMaterial(maps),
+        vertexColors: true,
+        roughness: 1, metalness: 0, envMapIntensity: 0.7,
+      });
+      mat.normalScale.set(0.4, 0.4);
+      return mat;
+    });
+
+    const negMat = assets.material('track/negativekerb', () => {
+      const maps = assets.get('track/negMaps', () => {
+        const m = cloneMaps(concrete({ size: 512, stain: 0.6, key: 'track/neg-concrete' }));
+        setRepeat(m, 1, 1);
+        return m;
+      });
+      const mat = new THREE.MeshStandardMaterial({
+        ...mapsToMaterial(maps),
+        vertexColors: true,
+        color: 0x9d9c98,
+        roughness: 1, metalness: 0, envMapIntensity: 0.6,
+      });
+      mat.normalScale.set(0.7, 0.7);
+      return mat;
+    });
+
+    for (const m of [
+      finish(painted, kerbMat, 'KerbsPainted'),
+      finish(sausage, sausageMat, 'KerbsSausage'),
+      finish(negative, negMat, 'KerbsNegative'),
+    ]) if (m) group.add(m);
+
+    return group;
+  }
+
+  // -- painted lines --------------------------------------------------------
+
+  /**
+   * Every flat painted marking except the grid: both edge lines, the pit entry
+   * taper and the blue pit-exit line, merged into one mesh.
+   */
+  _buildLines() {
+    const n = this.samples.length;
+    const buf = { pos: [], uv: [], col: [], idx: [], base: 0 };
+    const tmp = new THREE.Vector3();
+
+    /** A painted stripe of `width` metres whose centre follows `latAt(s)`. */
+    const stripe = (sA, sB, latAt, width, rgb, everySample = 1) => {
+      const iA = Math.round(this.wrapS(sA) / this.step);
+      const span = Math.max(2, Math.round(((this.wrapS(sB) - this.wrapS(sA) + this.length) % this.length) / this.step));
+      const rowsUsed = [];
+      for (let r = 0; r <= span; r += everySample) rowsUsed.push(r);
+      if (rowsUsed[rowsUsed.length - 1] !== span) rowsUsed.push(span);
+
+      for (const r of rowsUsed) {
+        const sm = this.samples[(iA + r) % n];
+        const s = (iA + r) * this.step;
+        const centre = latAt(r / span, sm);
+        for (const side of [-0.5, 0.5]) {
+          const lat = centre + side * width;
+          tmp.copy(sm.position).addScaledVector(sm.right, lat);
+          tmp.y += this._crossSlope(sm, lat) + 0.006;
+          buf.pos.push(tmp.x, tmp.y, tmp.z);
+          buf.uv.push(side + 0.5, s / 2);
+          buf.col.push(rgb[0], rgb[1], rgb[2]);
+        }
+      }
+      for (let r = 0; r < rowsUsed.length - 1; r++) {
+        const i0 = buf.base + r * 2, i1 = i0 + 1, i2 = i0 + 2, i3 = i0 + 3;
+        // Faces up whichever way the stripe runs; both windings are emitted for
+        // the two-triangle quad by ordering on the +right column.
+        buf.idx.push(i0, i1, i2, i1, i3, i2);
+      }
+      buf.base += rowsUsed.length * 2;
+    };
+
+    const WHITE = [1, 1, 1];
+    const BLUE = [0.20, 0.36, 0.86];
+
+    // Continuous edge lines, their outer edge exactly on the track limit.
+    for (const side of [-1, 1]) {
+      stripe(0, this.length - 0.001, (t, sm) => side * (sm.width - 0.07), 0.14, WHITE, 1);
+    }
+
+    // Pit entry: the racing surface's edge line peels away to the pit lane,
+    // which environment.js starts at s = -420 and lat = -(halfWidth + 4).
+    const entryA = this.wrapS(-640), entryB = this.wrapS(-430);
+    stripe(entryA, entryB, (t, sm) => lerp(-(sm.width - 0.07), -(this.halfWidth + 4.0), smoothstep(0, 1, t)), 0.16, WHITE, 1);
+    // Hatching between the two: three chevron-ish stripes.
+    for (let hI = 0; hI < 3; hI++) {
+      const a = this.wrapS(-620 + hI * 62);
+      stripe(a, this.wrapS(a + 44),
+        (t, sm) => lerp(-(sm.width - 0.4), -(this.halfWidth + 3.0), smoothstep(0, 1, (hI + t) / 3.4)), 0.10, WHITE, 1);
+    }
+    // Pit exit: the blue line cars must not cross on their way back out.
+    stripe(this.wrapS(150), this.wrapS(360),
+      (t, sm) => lerp(-(this.halfWidth + 4.0), -(sm.width + 0.4), smoothstep(0, 1, t)), 0.18, BLUE, 1);
+
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(buf.pos, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(buf.uv, 2));
+    g.setAttribute('color', new THREE.Float32BufferAttribute(buf.col, 3));
+    g.setIndex(buf.idx);
+    g.computeVertexNormals();
+    g.computeBoundingSphere();
+
+    const mat = assets.material('track/line', () => {
+      const maps = assets.get('track/lineMaps', () => {
+        const m = cloneMaps(paintedLine({ size: 256, wear: 0.45, key: 'track/line-worn' }));
+        setRepeat(m, 1, 1);
+        return m;
+      });
+      const mm = new THREE.MeshStandardMaterial({
+        ...mapsToMaterial(maps),
+        vertexColors: true,
+        roughness: 1, metalness: 0,
+        envMapIntensity: 0.7,
+        polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+      });
+      mm.normalScale.set(0.4, 0.4);
+      return mm;
+    });
+
+    const mesh = new THREE.Mesh(g, mat);
+    mesh.name = 'TrackLines';
+    mesh.receiveShadow = true;
+    mesh.matrixAutoUpdate = false;
+    return mesh;
+  }
+
+  // -- start / finish -------------------------------------------------------
+
+  _buildStartLine() {
+    const g = new THREE.Group();
+    g.name = 'StartFinish';
+    const n = this.samples.length;
+    const tmp = new THREE.Vector3();
+
+    // The line itself: a 0.6 m band across the full racing surface. It is
+    // shorter than the sample step, so it has to be sampled continuously.
+    {
+      const pos = [], uv = [], idx = [];
+      const rows = 3, COLS = 13;
+      for (let r = 0; r < rows; r++) {
+        const s = this.wrapS(-0.3 + (r / (rows - 1)) * 0.6);
+        const sm = this.sampleAt(s);
+        for (let c = 0; c < COLS; c++) {
+          const lat = (-1 + (2 * c) / (COLS - 1)) * sm.width;
+          tmp.copy(sm.position).addScaledVector(sm.right, lat).addScaledVector(UP, 0.007);
+          tmp.y += this._crossSlope(sm, lat);
+          pos.push(tmp.x, tmp.y, tmp.z);
+          uv.push(c / (COLS - 1), r / (rows - 1));
+        }
+      }
+      for (let r = 0; r < rows - 1; r++) {
+        for (let c = 0; c < COLS - 1; c++) {
+          const a = r * COLS + c, b = a + 1, d = a + COLS, e = d + 1;
+          idx.push(a, b, d, b, e, d);
+        }
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      geo.setIndex(idx);
+      geo.computeVertexNormals();
+      const mat = assets.material('track/startline', () => new THREE.MeshStandardMaterial({
+        color: 0xf4f4ee, roughness: 0.66, metalness: 0,
+        envMapIntensity: 0.8,
+        polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5,
+      }));
+      const m = new THREE.Mesh(geo, mat);
+      m.name = 'StartLine';
+      m.receiveShadow = true;
+      g.add(m);
+    }
+
+    // Painted grid boxes, one atlas cell per slot, merged into a single mesh.
+    {
+      const atlas = assets.texture('track/gridAtlas', gridBoxAtlas);
+      const pos = [], uv = [], idx = [];
+      let base = 0;
+      const ROWS = 7, COLS = 5;
+      for (let i = 0; i < 20; i++) {
+        const slot = this.gridSlot(i);
+        const cu = (i % GRID_COLS) / GRID_COLS, cv = Math.floor(i / GRID_COLS) / GRID_ROWS;
+        for (let r = 0; r < ROWS; r++) {
+          const along = (r / (ROWS - 1) - 0.5) * GRID_BOX_L;
+          const s = this.wrapS(slot.s - along);
+          const sm = this.sampleAt(s);
+          for (let c = 0; c < COLS; c++) {
+            const across = (c / (COLS - 1) - 0.5) * GRID_BOX_W;
+            const lat = slot.lateral + across;
+            tmp.copy(sm.position).addScaledVector(sm.right, lat);
+            tmp.y += this._crossSlope(sm, lat) + 0.009;
+            pos.push(tmp.x, tmp.y, tmp.z);
+            uv.push(cu + (c / (COLS - 1)) / GRID_COLS, cv + (r / (ROWS - 1)) / GRID_ROWS);
+          }
+        }
+        for (let r = 0; r < ROWS - 1; r++) {
+          for (let c = 0; c < COLS - 1; c++) {
+            const a = base + r * COLS + c, b = a + 1, d = a + COLS, e = d + 1;
+            idx.push(a, b, d, b, e, d);
+          }
+        }
+        base += ROWS * COLS;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      geo.setIndex(idx);
+      geo.computeVertexNormals();
+      const mat = assets.material('track/gridbox', () => new THREE.MeshStandardMaterial({
+        map: atlas,
+        transparent: true,
+        depthWrite: false,
+        roughness: 0.7, metalness: 0,
+        envMapIntensity: 0.7,
+        polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6,
+      }));
+      const m = new THREE.Mesh(geo, mat);
+      m.name = 'GridBoxes';
+      m.receiveShadow = true;
+      g.add(m);
+    }
+
+    return g;
+  }
+
+  // -- sampling API ---------------------------------------------------------
+
+  /** Wrap an arc-length value into [0, length). */
+  wrapS(s) {
+    const L = this.length;
+    return ((s % L) + L) % L;
+  }
+
+  /** Nearest stored sample (no interpolation). */
+  sampleIndex(s) {
+    return Math.floor(this.wrapS(s) / this.step) % this.samples.length;
+  }
+
+  /**
+   * Interpolated sample at arc length `s`.
+   * @returns {{s:number, position:THREE.Vector3, tangent:THREE.Vector3, right:THREE.Vector3, up:THREE.Vector3, curvature:number, banking:number, racing:number, width:number}}
+   */
+  sampleAt(s, out) {
+    const n = this.samples.length;
+    const w = this.wrapS(s);
+    const f = w / this.step;
+    const i = Math.floor(f) % n;
+    const t = f - Math.floor(f);
+    const a = this.samples[i], b = this.samples[(i + 1) % n];
+    const o = out ?? {
+      position: new THREE.Vector3(), tangent: new THREE.Vector3(),
+      right: new THREE.Vector3(), up: new THREE.Vector3(),
+    };
+    o.s = w;
+    o.position.copy(a.position).lerp(b.position, t);
+    o.tangent.copy(a.tangent).lerp(b.tangent, t).normalize();
+    o.right.copy(a.right).lerp(b.right, t).normalize();
+    o.up.copy(a.up).lerp(b.up, t).normalize();
+    o.curvature = lerp(a.curvature, b.curvature, t);
+    o.banking = lerp(a.banking, b.banking, t);
+    o.racing = lerp(a.racing, b.racing, t);
+    o.width = lerp(a.width, b.width, t);
+    o.corner = a.corner;
+    return o;
+  }
+
+  frameAt(s) { return this.sampleAt(s); }
+
+  /** World point at (arc length, lateral offset, height above the surface). */
+  pointAt(s, lateral = 0, lift = 0, out = new THREE.Vector3()) {
+    const sm = this.sampleAt(s);
+    out.copy(sm.position).addScaledVector(sm.right, lateral).addScaledVector(sm.up, lift);
+    out.y += this._crossSlope(sm, lateral);
+    return out;
+  }
+
+  curvatureAt(s) { return this.sampleAt(s).curvature; }
+  racingLineOffset(s) { return this.sampleAt(s).racing; }
+  racingLinePoint(s, lift = 0, out = new THREE.Vector3()) {
+    const sm = this.sampleAt(s);
+    return this.pointAt(s, sm.racing, lift, out);
+  }
+
+  /** Half-width of the racing surface at `s`, metres. */
+  widthAt(s) { return this.sampleAt(s).width; }
+
+  /** Centreline elevation at `s`, metres. */
+  elevationAt(s) { return this.sampleAt(s).position.y; }
+
+  /** Longitudinal gradient at `s` (rise over run; +ve = uphill). */
+  gradientAt(s) {
+    const t = this.sampleAt(s).tangent;
+    return t.y / Math.max(1e-4, Math.hypot(t.x, t.z));
+  }
+
+  /** 0..1 braking demand at `s` from the quasi-static speed profile. */
+  brakingAt(s) { return this.brakeProfile ? this.brakeProfile[this.sampleIndex(s)] : 0; }
+
+  /** Reference speed at `s`, m/s (the line an ideal car would run). */
+  speedAt(s) { return this.speedProfile ? this.speedProfile[this.sampleIndex(s)] : 80; }
+
+  /**
+   * What is under the wheels.
+   * @returns {{type:string, grip:number, drag:number, rumble:number}}
+   *   type is 'track' | 'kerb' | 'sausage' | 'verge' | 'runoff'
+   */
+  surfaceAt(s, lateral) {
+    const sm = this.sampleAt(s);
+    const al = Math.abs(lateral);
+    if (al <= sm.width) return { type: 'track', grip: 1, drag: 0, rumble: 0 };
+    const corner = this.cornerAt(s, 40);
+    const kerbSide = corner ? (lateral > 0 ? 1 : -1) : 0;
+    const onKerb = corner && al <= sm.width + 1.35;
+    if (onKerb) {
+      const sausage = corner.sausage && kerbSide === -corner.side && al > sm.width + 0.9;
+      return sausage
+        ? { type: 'sausage', grip: 0.55, drag: 0.30, rumble: 1.0 }
+        : { type: 'kerb', grip: 0.88, drag: 0.05, rumble: 0.75 };
+    }
+    if (al <= this.halfWidth + VERGE) return { type: 'verge', grip: 0.94, drag: 0.02, rumble: 0.15 };
+    return { type: 'runoff', grip: 0.72, drag: 0.10, rumble: 0.10 };
+  }
+
+  /** The corner whose arc contains `s`, within `slack` metres. */
+  cornerAt(s, slack = 0) {
+    const w = this.wrapS(s);
+    for (const c of this.corners) {
+      const a = this.wrapS(c.sIn - slack);
+      const b = this.wrapS(c.sOut + slack);
+      if (a < b ? (w >= a && w <= b) : (w >= a || w <= b)) return c;
+    }
+    return null;
+  }
+
+  /** The next corner at or after `s`. */
+  nextCorner(s) {
+    const w = this.wrapS(s);
+    let best = null, bestD = Infinity;
+    for (const c of this.corners) {
+      const d = this.wrapS(c.sIn - w);
+      if (d < bestD) { bestD = d; best = c; }
+    }
+    return best;
+  }
+
+  /**
+   * Project a world position onto the track.
+   * @param {THREE.Vector3} p
+   * @param {number} [hintS] previous s — makes the search O(1)
+   */
+  nearest(p, hintS) {
+    const n = this.samples.length;
+    let bestI = 0, bestD = Infinity;
+
+    if (hintS !== undefined) {
+      const centre = this.sampleIndex(hintS);
+      const span = 40; // +-80 m
+      for (let d = -span; d <= span; d++) {
+        const i = (centre + d + n) % n;
+        const q = this.samples[i].position;
+        const dd = (q.x - p.x) ** 2 + (q.z - p.z) ** 2;
+        if (dd < bestD) { bestD = dd; bestI = i; }
+      }
+    } else {
+      const cx = Math.floor(p.x / this._cell), cz = Math.floor(p.z / this._cell);
+      let found = false;
+      for (let r = 0; r <= 4 && !found; r++) {
+        for (let dz = -r; dz <= r; dz++) {
+          for (let dx = -r; dx <= r; dx++) {
+            if (r > 0 && Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+            const arr = this._grid.get(`${cx + dx},${cz + dz}`);
+            if (!arr) continue;
+            for (const i of arr) {
+              const q = this.samples[i].position;
+              const dd = (q.x - p.x) ** 2 + (q.z - p.z) ** 2;
+              if (dd < bestD) { bestD = dd; bestI = i; found = true; }
+            }
+          }
+        }
+      }
+      if (!found) {
+        for (let i = 0; i < n; i++) {
+          const q = this.samples[i].position;
+          const dd = (q.x - p.x) ** 2 + (q.z - p.z) ** 2;
+          if (dd < bestD) { bestD = dd; bestI = i; }
+        }
+      }
+    }
+
+    // Refine within the segment for a continuous s.
+    const sm = this.samples[bestI];
+    const d = _v.subVectors(p, sm.position);
+    const along = d.dot(sm.tangent);
+    const lateral = d.dot(sm.right);
+    const s = this.wrapS(sm.s + along);
+    const surface = this.pointAt(s, lateral, 0, _p);
+    return { s, lateral, height: p.y - surface.y, surfaceY: surface.y, sample: sm };
+  }
+
+  /** True if a lateral offset is on the racing surface (excluding kerbs). */
+  onTrack(lateral, s) {
+    const hw = s === undefined ? this.halfWidth : this.sampleAt(s).width;
+    return Math.abs(lateral) <= hw;
+  }
+
+  sectorOf(s) {
+    const w = this.wrapS(s);
+    if (w < this.sectorStarts[1]) return 0;
+    if (w < this.sectorStarts[2]) return 1;
+    return 2;
+  }
+
+  /** Is DRS permitted at this point for a car within a second of the one ahead? */
+  drsZoneAt(s) {
+    const w = this.wrapS(s);
+    for (const z of this.drsZones) {
+      if (z.startS < z.endS ? (w >= z.startS && w <= z.endS) : (w >= z.startS || w <= z.endS)) return z;
+    }
+    return null;
+  }
+
+  /** Starting grid slot `i` (0 = pole). Staggered, 8 m apart, alternating sides. */
+  gridSlot(i) {
+    const row = Math.floor(i / 2);
+    const side = i % 2 === 0 ? -1 : 1;
+    const s = this.wrapS(-18 - row * 8.4);
+    const lateral = side * 3.0;
+    const sm = this.sampleAt(s);
+    return {
+      s, lateral,
+      position: this.pointAt(s, lateral, 0),
+      heading: Math.atan2(-sm.tangent.x, -sm.tangent.z),
+      tangent: sm.tangent.clone(),
+    };
+  }
+
+  /** Sample the surface height under an arbitrary world XZ (for terrain blend). */
+  surfaceHeightAt(x, z) {
+    return this.nearest(_q.set(x, 0, z)).surfaceY;
+  }
+}
+
+// Module-level scratch — never allocate inside the per-frame query path.
+const _v = new THREE.Vector3();
+const _p = new THREE.Vector3();
+const _q = new THREE.Vector3();

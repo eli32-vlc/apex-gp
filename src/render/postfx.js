@@ -1,0 +1,1521 @@
+/**
+ * APEX GP — post-processing stack.
+ *
+ * A hand-rolled deferred-ish post pipeline. It does NOT use EffectComposer:
+ * TAA needs a history ping-pong, bloom needs a mip chain and motion blur needs
+ * a velocity buffer, none of which the composer's read/write model expresses
+ * cleanly. Passes are explicit and the ordering below is load bearing.
+ *
+ *   1  G-BUFFER      one geometry prepass -> view normal + screen velocity + depth
+ *   2  SCENE         HDR linear colour (jittered projection when TAA is on)
+ *   3  GTAO          horizon-search AO, fed from the prepass (no second geo pass)
+ *   4  RESOLVE       AO modulation + temporal AA (reprojection + variance clip)
+ *   5  DOF           thin-lens CoC, half-res golden-angle bokeh
+ *   6  MOTION BLUR   tile-max / neighbour-max + McGuire reconstruction filter
+ *   7  BLOOM         karis-averaged threshold, 6-mip down/up (Jimenez) chain
+ *   8  COMPOSITE     barrel + CA, lens flare/dirt, exposure, ACES, LUT -> sRGB
+ *   9  SMAA          display-referred edge AA
+ *  10  FINISH        CAS sharpen, vignette, exposure-scaled grain, dither
+ *
+ * SCENE-REFERRED UNITS. `bloom.threshold` is linear: sky radiance sits around
+ * 1.0-1.5 and the sun disc at 30, so anything below ~2 blooms the sky and
+ * washes the frame out.
+ *
+ * The velocity buffer is per-object: every renderable gets a cached prepass
+ * material carrying its previous world matrix, so a spinning wheel or a car
+ * crossing the frame smears correctly while the chase-locked bodywork stays
+ * sharp. Static geometry falls out of the same maths as camera reprojection.
+ */
+
+import * as THREE from 'three';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
+import { makeRng, clamp } from '../core/rng.js';
+
+// ---------------------------------------------------------------------------
+// Shared GLSL
+// ---------------------------------------------------------------------------
+
+const QUAD_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() { vUv = uv; gl_Position = vec4( position.xy, 0.0, 1.0 ); }
+`;
+
+/** Depth helpers shared by AO-aware passes. */
+const DEPTH_GLSL = /* glsl */ `
+  uniform sampler2D tDepth;
+  uniform float uNear;
+  uniform float uFar;
+  float rawDepth( vec2 uv ) { return texture( tDepth, uv ).x; }
+  float linearDepth( vec2 uv ) {
+    float d = texture( tDepth, uv ).x * 2.0 - 1.0;
+    return ( 2.0 * uNear * uFar ) / ( uFar + uNear - d * ( uFar - uNear ) );
+  }
+`;
+
+/**
+ * ACES fitted (Stephen Hill). The three.js built-in is Narkowicz's cheaper
+ * curve; the fitted RRT/ODT keeps highlight hue and desaturates hot pixels
+ * the way a film print does, which is most of the "broadcast" feel.
+ */
+const ACES_GLSL = /* glsl */ `
+  const mat3 ACES_IN = mat3(
+    0.59719, 0.07600, 0.02840,
+    0.35458, 0.90834, 0.13383,
+    0.04823, 0.01566, 0.83777 );
+  const mat3 ACES_OUT = mat3(
+     1.60475, -0.10208, -0.00327,
+    -0.53108,  1.10813, -0.07276,
+    -0.07367, -0.00605,  1.07602 );
+  vec3 rrtOdtFit( vec3 v ) {
+    vec3 a = v * ( v + 0.0245786 ) - 0.000090537;
+    vec3 b = v * ( 0.983729 * v + 0.4329510 ) + 0.238081;
+    return a / b;
+  }
+  vec3 acesFitted( vec3 c ) {
+    c = ACES_IN * c;
+    c = rrtOdtFit( c );
+    return max( ACES_OUT * c, vec3( 0.0 ) );
+  }
+`;
+
+const LUMA_GLSL = /* glsl */ `
+  float luma( vec3 c ) { return dot( c, vec3( 0.2126, 0.7152, 0.0722 ) ); }
+`;
+
+// ---------------------------------------------------------------------------
+// 1. G-buffer prepass material (MRT: packed view normal + screen velocity)
+// ---------------------------------------------------------------------------
+
+const GBUFFER_VERT = /* glsl */ `
+  uniform mat4 uPrevModelMatrix;
+  uniform mat4 uCurrViewProj;
+  uniform mat4 uPrevViewProj;
+  varying vec3 vViewNormal;
+  varying vec4 vCurrClip;
+  varying vec4 vPrevClip;
+  varying vec2 vMaskUv;
+
+  void main() {
+    vec4 objectPos = vec4( position, 1.0 );
+    vec3 objectNormal = normal;
+    #ifdef USE_INSTANCING
+      objectPos = instanceMatrix * objectPos;
+      objectNormal = mat3( instanceMatrix ) * objectNormal;
+    #endif
+    vec4 world = modelMatrix * objectPos;
+    vec4 prevWorld = uPrevModelMatrix * objectPos;
+
+    vViewNormal = normalize( normalMatrix * objectNormal );
+    // Unjittered clip positions: the TAA jitter must not leak into velocity.
+    vCurrClip = uCurrViewProj * world;
+    vPrevClip = uPrevViewProj * prevWorld;
+    vMaskUv = uv;
+
+    gl_Position = projectionMatrix * viewMatrix * world;
+  }
+`;
+
+const GBUFFER_FRAG = /* glsl */ `
+  layout(location = 0) out vec4 gNormal;
+  layout(location = 1) out vec4 gVelocity;
+
+  varying vec3 vViewNormal;
+  varying vec4 vCurrClip;
+  varying vec4 vPrevClip;
+  varying vec2 vMaskUv;
+
+  #ifdef USE_MASK
+    uniform sampler2D tMask;
+    uniform float uAlphaTest;
+  #endif
+
+  void main() {
+    #ifdef USE_MASK
+      if ( texture( tMask, vMaskUv ).a < uAlphaTest ) discard;
+    #endif
+    vec3 n = normalize( vViewNormal );
+    if ( ! gl_FrontFacing ) n = -n;
+    gNormal = vec4( n * 0.5 + 0.5, 1.0 );
+
+    vec2 curr = vCurrClip.xy / max( vCurrClip.w, 1e-6 );
+    vec2 prev = vPrevClip.xy / max( vPrevClip.w, 1e-6 );
+    gVelocity = vec4( ( curr - prev ) * 0.5, 0.0, 1.0 );
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// 4. Resolve: AO modulation + temporal antialiasing
+// ---------------------------------------------------------------------------
+
+const RESOLVE_FRAG = /* glsl */ `
+  uniform sampler2D tCurrent;
+  uniform sampler2D tHistory;
+  uniform sampler2D tVelocity;
+  uniform sampler2D tAO;
+  uniform vec2  uTexel;
+  uniform float uBlend;       // 0 = no history (TAA off)
+  uniform float uAO;          // AO intensity
+  uniform float uClampScale;  // variance clip gamma
+  varying vec2 vUv;
+  ${DEPTH_GLSL}
+  ${LUMA_GLSL}
+
+  // Tone-mapped-space weighting keeps a single hot pixel from strobing.
+  vec3 tm( vec3 c ) { return c / ( 1.0 + luma( c ) ); }
+  vec3 untm( vec3 c ) { return c / max( 1.0 - luma( c ), 1e-4 ); }
+
+  void main() {
+    vec3 c = texture( tCurrent, vUv ).rgb;
+
+    #ifdef USE_AO
+      float ao = texture( tAO, vUv ).r;
+      c *= mix( 1.0, ao, uAO );
+    #endif
+
+    if ( uBlend <= 0.001 ) { gl_FragColor = vec4( c, 1.0 ); return; }
+
+    // Velocity dilation: take the motion of the closest fragment in a cross,
+    // so silhouettes drag their own velocity rather than the background's.
+    vec2 vel = texture( tVelocity, vUv ).xy;
+    float dBest = rawDepth( vUv );
+    vec2 off[ 4 ];
+    off[ 0 ] = vec2( -uTexel.x, -uTexel.y );
+    off[ 1 ] = vec2(  uTexel.x, -uTexel.y );
+    off[ 2 ] = vec2( -uTexel.x,  uTexel.y );
+    off[ 3 ] = vec2(  uTexel.x,  uTexel.y );
+    for ( int i = 0; i < 4; i++ ) {
+      vec2 u = vUv + off[ i ];
+      float d = rawDepth( u );
+      if ( d < dBest ) { dBest = d; vel = texture( tVelocity, u ).xy; }
+    }
+
+    vec2 prevUv = vUv - vel;
+    if ( prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0 ) {
+      gl_FragColor = vec4( c, 1.0 );
+      return;
+    }
+
+    // 3x3 neighbourhood moments for variance clipping.
+    vec3 m1 = vec3( 0.0 ), m2 = vec3( 0.0 );
+    vec3 nmin = vec3( 1e9 ), nmax = vec3( -1e9 );
+    for ( int y = -1; y <= 1; y++ ) {
+      for ( int x = -1; x <= 1; x++ ) {
+        vec3 s = tm( texture( tCurrent, vUv + vec2( float( x ), float( y ) ) * uTexel ).rgb );
+        m1 += s; m2 += s * s;
+        nmin = min( nmin, s ); nmax = max( nmax, s );
+      }
+    }
+    vec3 mu = m1 / 9.0;
+    vec3 sigma = sqrt( max( m2 / 9.0 - mu * mu, vec3( 0.0 ) ) );
+    vec3 lo = max( mu - uClampScale * sigma, nmin );
+    vec3 hi = min( mu + uClampScale * sigma, nmax );
+
+    vec3 hist = tm( texture( tHistory, prevUv ).rgb );
+    vec3 clipped = clamp( hist, lo, hi );
+    float rejected = length( hist - clipped );
+
+    vec3 cur = tm( c );
+    // Fast movers keep less history; a rejected sample keeps almost none.
+    float speed = length( vel / uTexel );
+    float blend = uBlend * ( 1.0 - clamp( speed * 0.008, 0.0, 0.55 ) );
+    blend *= 1.0 - clamp( rejected * 2.5, 0.0, 0.9 );
+
+    gl_FragColor = vec4( untm( mix( cur, clipped, blend ) ), 1.0 );
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// 5. Depth of field — thin-lens CoC, half-res golden-angle bokeh
+// ---------------------------------------------------------------------------
+
+const COC_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;
+  uniform vec2  uTexel;       // full-res texel
+  uniform float uFocus;       // metres
+  uniform float uFocal;       // metres
+  uniform float uFStop;
+  uniform float uMaxCoC;      // pixels, full-res
+  varying vec2 vUv;
+  ${DEPTH_GLSL}
+
+  float coc( float z ) {
+    // Signed circle of confusion in pixels; negative = in front of focus.
+    float s = uFocus;
+    float c = ( uFocal * uFocal * ( z - s ) ) / ( z * uFStop * max( s - uFocal, 1e-4 ) );
+    return clamp( c / 0.024 * ( 1.0 / uTexel.y ) * 0.5, -uMaxCoC, uMaxCoC );
+  }
+
+  void main() {
+    // Downsample 2x2 while taking the most extreme CoC, which dilates the near
+    // field just enough that foreground blur bleeds over the focal plane.
+    vec3 col = vec3( 0.0 );
+    float near = 0.0, far = 0.0;
+    for ( int y = 0; y < 2; y++ ) {
+      for ( int x = 0; x < 2; x++ ) {
+        vec2 u = vUv + ( vec2( float( x ), float( y ) ) - 0.5 ) * uTexel;
+        col += texture( tDiffuse, u ).rgb;
+        float c = coc( linearDepth( u ) );
+        near = min( near, c );
+        far = max( far, c );
+      }
+    }
+    float c = ( abs( near ) > far ) ? near : far;
+    gl_FragColor = vec4( col * 0.25, c / uMaxCoC );
+  }
+`;
+
+const BOKEH_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;   // half-res colour + coc in alpha
+  uniform vec2  uTexel;         // half-res texel
+  uniform float uMaxCoC;        // pixels, half-res
+  varying vec2 vUv;
+
+  #define TAPS 28
+
+  void main() {
+    vec4 centre = texture( tDiffuse, vUv );
+    float coc = centre.a;
+    float radius = abs( coc ) * uMaxCoC;
+    if ( radius < 0.6 ) { gl_FragColor = centre; return; }
+
+    vec3 sum = centre.rgb;
+    float wsum = 1.0;
+    const float GA = 2.39996323;
+    for ( int i = 0; i < TAPS; i++ ) {
+      float t = ( float( i ) + 0.5 ) / float( TAPS );
+      float r = sqrt( t );
+      float a = float( i ) * GA;
+      vec2 o = vec2( cos( a ), sin( a ) ) * r * radius;
+      vec4 s = texture( tDiffuse, vUv + o * uTexel );
+      // A sample only contributes if its own CoC reaches this pixel.
+      float sr = abs( s.a ) * uMaxCoC;
+      float w = clamp( ( sr - length( o ) ) * 0.5 + 1.0, 0.0, 1.0 );
+      // Near-field samples always spill forward.
+      w = max( w, s.a < -0.02 ? clamp( sr - length( o ) + 1.0, 0.0, 1.0 ) : 0.0 );
+      sum += s.rgb * w;
+      wsum += w;
+    }
+    gl_FragColor = vec4( sum / wsum, coc );
+  }
+`;
+
+const DOF_COMPOSITE_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;   // full res sharp
+  uniform sampler2D tBokeh;     // half res blurred (a = coc)
+  uniform vec2  uTexel;
+  uniform float uMaxCoC;
+  varying vec2 vUv;
+
+  void main() {
+    vec3 sharp = texture( tDiffuse, vUv ).rgb;
+    vec4 blur = texture( tBokeh, vUv );
+    float radius = abs( blur.a ) * uMaxCoC;
+    float m = smoothstep( 1.0, 3.0, radius );
+    gl_FragColor = vec4( mix( sharp, blur.rgb, m ), 1.0 );
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// 6. Motion blur — tile max, neighbour max, reconstruction
+// ---------------------------------------------------------------------------
+
+const TILE_MAX_FRAG = /* glsl */ `
+  uniform sampler2D tVelocity;
+  uniform vec2  uTexel;
+  uniform vec2  uDir;       // (1,0) or (0,1)
+  uniform int   uSteps;
+  varying vec2 vUv;
+  void main() {
+    vec2 best = vec2( 0.0 );
+    float bestLen = 0.0;
+    for ( int i = 0; i < 64; i++ ) {
+      if ( i >= uSteps ) break;
+      vec2 u = vUv + ( float( i ) - float( uSteps ) * 0.5 + 0.5 ) * uDir * uTexel;
+      vec2 v = texture( tVelocity, u ).xy;
+      float l = dot( v, v );
+      if ( l > bestLen ) { bestLen = l; best = v; }
+    }
+    gl_FragColor = vec4( best, 0.0, 1.0 );
+  }
+`;
+
+const NEIGHBOUR_MAX_FRAG = /* glsl */ `
+  uniform sampler2D tTile;
+  uniform vec2 uTexel;
+  varying vec2 vUv;
+  void main() {
+    vec2 best = vec2( 0.0 );
+    float bestLen = 0.0;
+    for ( int y = -1; y <= 1; y++ ) {
+      for ( int x = -1; x <= 1; x++ ) {
+        vec2 v = texture( tTile, vUv + vec2( float( x ), float( y ) ) * uTexel ).xy;
+        float l = dot( v, v );
+        if ( l > bestLen ) { bestLen = l; best = v; }
+      }
+    }
+    gl_FragColor = vec4( best, 0.0, 1.0 );
+  }
+`;
+
+const MOTION_BLUR_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;
+  uniform sampler2D tVelocity;
+  uniform sampler2D tNeighbour;
+  uniform vec2  uResolution;
+  uniform vec2  uTexel;
+  uniform float uScale;       // shutter
+  uniform float uMaxPixels;
+  uniform float uRadial;      // extra speed smear at the frame edge
+  uniform vec2  uRadialCentre;
+  uniform float uJitter;
+  varying vec2 vUv;
+  ${DEPTH_GLSL}
+
+  #define TAPS 15
+  const float SOFT_Z = 0.6;   // metres of depth "thickness" for the comparison
+
+  float coneWeight( float dist, float len ) { return clamp( 1.0 - dist / max( len, 1e-4 ), 0.0, 1.0 ); }
+  float cylinderWeight( float dist, float len ) {
+    return 1.0 - smoothstep( 0.95 * len, 1.05 * len, dist );
+  }
+  float softDepth( float za, float zb ) { return clamp( 1.0 - ( za - zb ) / SOFT_Z, 0.0, 1.0 ); }
+
+  vec2 clampVel( vec2 v ) {
+    vec2 px = v * uResolution;
+    float l = length( px );
+    if ( l > uMaxPixels ) px *= uMaxPixels / l;
+    return px / uResolution;
+  }
+
+  void main() {
+    vec3 centre = texture( tDiffuse, vUv ).rgb;
+    vec2 vn = clampVel( texture( tNeighbour, vUv ).xy * uScale );
+    float lenN = length( vn * uResolution );
+
+    if ( lenN < 1.2 && uRadial < 0.0005 ) { gl_FragColor = vec4( centre, 1.0 ); return; }
+
+    vec2 vc = clampVel( texture( tVelocity, vUv ).xy * uScale );
+    // Radial component: a small amount of vanishing-point smear reads as speed
+    // even when the geometry velocity is small (cockpit, low-detail distance).
+    vec2 toC = vUv - uRadialCentre;
+    vc += toC * uRadial * smoothstep( 0.05, 0.9, length( toC ) );
+    vn += toC * uRadial * smoothstep( 0.05, 0.9, length( toC ) );
+
+    float lenC = length( vc * uResolution );
+    lenN = length( vn * uResolution );
+    if ( lenN < 1.2 ) { gl_FragColor = vec4( centre, 1.0 ); return; }
+    if ( lenC < 0.5 ) { vc = vn * ( 0.5 / max( lenN, 1e-4 ) ); lenC = 0.5; }
+
+    float zC = linearDepth( vUv );
+    float jitter = ( fract( sin( dot( vUv, vec2( 12.9898, 78.233 ) ) + uJitter ) * 43758.5453 ) - 0.5 );
+
+    vec3 sum = centre * ( 1.0 / max( lenC, 1.0 ) );
+    float wsum = 1.0 / max( lenC, 1.0 );
+
+    for ( int i = 0; i < TAPS; i++ ) {
+      float t = mix( -1.0, 1.0, ( float( i ) + jitter + 1.0 ) / float( TAPS + 1 ) );
+      // Alternate between the tile's dominant motion and this pixel's own.
+      vec2 v = ( i % 2 == 0 ) ? vn : vc;
+      vec2 suv = vUv + v * t * 0.5;
+      float zS = linearDepth( suv );
+      vec2 vS = clampVel( texture( tVelocity, suv ).xy * uScale );
+      float lenS = length( vS * uResolution );
+      float dist = abs( t ) * 0.5 * length( v * uResolution );
+
+      float fg = softDepth( zC, zS );          // sample is in front of us
+      float bg = softDepth( zS, zC );          // we are in front of the sample
+      float w = fg * coneWeight( dist, lenS )
+              + bg * coneWeight( dist, lenC )
+              + cylinderWeight( dist, lenS ) * cylinderWeight( dist, lenC ) * 2.0;
+
+      sum += texture( tDiffuse, suv ).rgb * w;
+      wsum += w;
+    }
+    gl_FragColor = vec4( sum / max( wsum, 1e-4 ), 1.0 );
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// 7. Bloom — threshold + Jimenez down/up mip chain
+// ---------------------------------------------------------------------------
+
+const BLOOM_PREFILTER_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;
+  uniform vec2  uTexel;
+  uniform float uThreshold;
+  uniform float uKnee;
+  uniform float uClamp;
+  varying vec2 vUv;
+  ${LUMA_GLSL}
+
+  vec3 fetch( vec2 uv ) { return min( texture( tDiffuse, uv ).rgb, vec3( uClamp ) ); }
+
+  void main() {
+    // Karis average over a 2x2 box: weights each sample by 1/(1+luma) so a
+    // single fireflying specular pixel cannot dominate the mip chain.
+    vec3 s0 = fetch( vUv + vec2( -uTexel.x, -uTexel.y ) );
+    vec3 s1 = fetch( vUv + vec2(  uTexel.x, -uTexel.y ) );
+    vec3 s2 = fetch( vUv + vec2( -uTexel.x,  uTexel.y ) );
+    vec3 s3 = fetch( vUv + vec2(  uTexel.x,  uTexel.y ) );
+    float w0 = 1.0 / ( 1.0 + luma( s0 ) );
+    float w1 = 1.0 / ( 1.0 + luma( s1 ) );
+    float w2 = 1.0 / ( 1.0 + luma( s2 ) );
+    float w3 = 1.0 / ( 1.0 + luma( s3 ) );
+    vec3 c = ( s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3 ) / ( w0 + w1 + w2 + w3 );
+
+    // Soft-knee threshold (Jimenez): a smooth quadratic shoulder instead of a
+    // hard cut, which is what stops bloom crawling along moving highlights.
+    float br = max( c.r, max( c.g, c.b ) );
+    float soft = clamp( br - uThreshold + uKnee, 0.0, 2.0 * uKnee );
+    soft = soft * soft / ( 4.0 * uKnee + 1e-4 );
+    float contribution = max( soft, br - uThreshold ) / max( br, 1e-4 );
+    gl_FragColor = vec4( c * contribution, 1.0 );
+  }
+`;
+
+const BLOOM_DOWN_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;
+  uniform vec2 uTexel;
+  varying vec2 vUv;
+  void main() {
+    // 13-tap "dual filter" downsample: no aliasing crawl, no box artefacts.
+    vec3 a = texture( tDiffuse, vUv + uTexel * vec2( -2.0,  2.0 ) ).rgb;
+    vec3 b = texture( tDiffuse, vUv + uTexel * vec2(  0.0,  2.0 ) ).rgb;
+    vec3 c = texture( tDiffuse, vUv + uTexel * vec2(  2.0,  2.0 ) ).rgb;
+    vec3 d = texture( tDiffuse, vUv + uTexel * vec2( -2.0,  0.0 ) ).rgb;
+    vec3 e = texture( tDiffuse, vUv ).rgb;
+    vec3 f = texture( tDiffuse, vUv + uTexel * vec2(  2.0,  0.0 ) ).rgb;
+    vec3 g = texture( tDiffuse, vUv + uTexel * vec2( -2.0, -2.0 ) ).rgb;
+    vec3 h = texture( tDiffuse, vUv + uTexel * vec2(  0.0, -2.0 ) ).rgb;
+    vec3 i = texture( tDiffuse, vUv + uTexel * vec2(  2.0, -2.0 ) ).rgb;
+    vec3 j = texture( tDiffuse, vUv + uTexel * vec2( -1.0,  1.0 ) ).rgb;
+    vec3 k = texture( tDiffuse, vUv + uTexel * vec2(  1.0,  1.0 ) ).rgb;
+    vec3 l = texture( tDiffuse, vUv + uTexel * vec2( -1.0, -1.0 ) ).rgb;
+    vec3 m = texture( tDiffuse, vUv + uTexel * vec2(  1.0, -1.0 ) ).rgb;
+    vec3 o = ( j + k + l + m ) * 0.125;
+    o += ( a + b + d + e ) * 0.03125;
+    o += ( b + c + e + f ) * 0.03125;
+    o += ( d + e + g + h ) * 0.03125;
+    o += ( e + f + h + i ) * 0.03125;
+    gl_FragColor = vec4( o, 1.0 );
+  }
+`;
+
+const BLOOM_UP_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;
+  uniform vec2  uTexel;
+  uniform float uRadius;
+  varying vec2 vUv;
+  void main() {
+    vec2 r = uTexel * uRadius;
+    vec3 s = texture( tDiffuse, vUv + vec2( -r.x,  r.y ) ).rgb;
+    s += texture( tDiffuse, vUv + vec2( 0.0,  r.y ) ).rgb * 2.0;
+    s += texture( tDiffuse, vUv + vec2(  r.x,  r.y ) ).rgb;
+    s += texture( tDiffuse, vUv + vec2( -r.x, 0.0 ) ).rgb * 2.0;
+    s += texture( tDiffuse, vUv ).rgb * 4.0;
+    s += texture( tDiffuse, vUv + vec2(  r.x, 0.0 ) ).rgb * 2.0;
+    s += texture( tDiffuse, vUv + vec2( -r.x, -r.y ) ).rgb;
+    s += texture( tDiffuse, vUv + vec2( 0.0, -r.y ) ).rgb * 2.0;
+    s += texture( tDiffuse, vUv + vec2(  r.x, -r.y ) ).rgb;
+    gl_FragColor = vec4( s * 0.0625, 1.0 );
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// 8. Composite — optics, exposure, tone map, grade
+// ---------------------------------------------------------------------------
+
+const COMPOSITE_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;
+  uniform sampler2D tBloom;
+  uniform sampler2D tDirt;
+  uniform sampler3D uLut;
+
+  uniform float uExposure;
+  uniform float uBloom;
+  uniform float uDirt;
+  uniform float uAberration;
+  uniform float uDistortion;
+  uniform vec3  uSunScreen;      // xy = uv, z = visibility
+  uniform float uFlare;
+  uniform float uAspect;
+  uniform float uLutSize;
+  uniform float uLutMix;
+  uniform float uSaturation;
+  uniform vec3  uSlope;
+  uniform vec3  uOffset;
+  uniform vec3  uPower;
+  uniform float uHighlightRolloff;
+  varying vec2 vUv;
+  ${DEPTH_GLSL}
+  ${ACES_GLSL}
+  ${LUMA_GLSL}
+
+  /** Barrel + per-channel lateral chromatic aberration in one UV warp. */
+  vec2 warp( vec2 uv, float k ) {
+    vec2 c = uv - 0.5;
+    float r2 = dot( c, c );
+    return 0.5 + c * ( 1.0 + k * r2 );
+  }
+
+  vec3 sampleScene( vec2 uv ) {
+    if ( uAberration < 1e-6 && uDistortion < 1e-6 ) return texture( tDiffuse, uv ).rgb;
+    float d = uDistortion;
+    float a = uAberration;
+    vec3 c;
+    c.r = texture( tDiffuse, warp( uv, d - a ) ).r;
+    c.g = texture( tDiffuse, warp( uv, d ) ).g;
+    c.b = texture( tDiffuse, warp( uv, d + a ) ).b;
+    return c;
+  }
+
+  vec3 lensFlare( vec2 uv, float vis ) {
+    vec2 sp = uSunScreen.xy;
+    vec2 d = ( uv - sp ) * vec2( uAspect, 1.0 );
+    float dist = length( d );
+
+    // Anamorphic streak + two-lobe halo.
+    float streak = exp( -abs( d.x ) * 7.0 ) * exp( -abs( d.y ) * 300.0 );
+    float glow = exp( -dist * 14.0 ) * 0.22 + exp( -dist * 46.0 ) * 0.55;
+    vec3 flare = vec3( 1.0, 0.84, 0.60 ) * glow;
+    flare += vec3( 0.45, 0.68, 1.0 ) * streak * 0.55;
+
+    // Ghosts marching along the sun -> centre axis, alternating warm/cool.
+    vec2 axis = vec2( 0.5 ) - sp;
+    for ( int i = 0; i < 5; i++ ) {
+      float k = float( i );
+      vec2 g = sp + axis * ( 0.42 + k * 0.36 );
+      float gd = length( ( uv - g ) * vec2( uAspect, 1.0 ) );
+      float s = 0.030 + k * 0.022;
+      float ring = smoothstep( s, s * 0.55, gd ) * ( 1.0 - smoothstep( s * 0.45, 0.0, gd ) * 0.75 );
+      vec3 tint = ( mod( k, 2.0 ) < 1.0 ) ? vec3( 0.95, 0.52, 0.30 ) : vec3( 0.30, 0.62, 1.0 );
+      flare += tint * ring * 0.085;
+    }
+    return flare * vis;
+  }
+
+  void main() {
+    vec3 col = sampleScene( vUv );
+
+    vec3 bloom = texture( tBloom, warp( vUv, uDistortion ) ).rgb;
+    vec3 dirt = texture( tDirt, vUv ).rgb;
+    col += bloom * uBloom * ( 1.0 + dirt * uDirt * 6.0 );
+
+    // Sun flare, occluded by anything the depth buffer says is in the way.
+    if ( uFlare > 0.0 && uSunScreen.z > 0.0 ) {
+      float open = 0.0;
+      for ( int i = 0; i < 5; i++ ) {
+        float a = float( i ) * 1.2566;
+        vec2 o = vec2( cos( a ), sin( a ) ) * 0.012;
+        vec2 u = clamp( uSunScreen.xy + vec2( o.x / uAspect, o.y ), vec2( 0.001 ), vec2( 0.999 ) );
+        open += step( 0.9999, rawDepth( u ) );
+      }
+      open /= 5.0;
+      float vis = uSunScreen.z * open;
+      col += lensFlare( vUv, vis ) * uFlare * ( 1.0 + dirt.r * uDirt * 3.0 );
+    }
+
+    // --- scene-referred grade (ASC CDL) ------------------------------------
+    col *= uExposure;
+    col = pow( max( col * uSlope + uOffset, vec3( 0.0 ) ), uPower );
+    // Gentle highlight desaturation before the tone map: keeps sun-lit carbon
+    // and white paint from clipping to a flat sheet.
+    float l = luma( col );
+    col = mix( col, vec3( l ), clamp( ( l - 1.0 ) * uHighlightRolloff, 0.0, 0.6 ) );
+
+    col = acesFitted( col );
+
+    // --- display-referred grade -------------------------------------------
+    col = clamp( col, 0.0, 1.0 );
+    // sRGB transfer, then the LUT operates on display values.
+    vec3 srgb = mix( col * 12.92, 1.055 * pow( col, vec3( 1.0 / 2.4 ) ) - 0.055, step( 0.0031308, col ) );
+
+    float px = 1.0 / uLutSize;
+    vec3 uvw = vec3( 0.5 * px ) + clamp( srgb, 0.0, 1.0 ) * ( 1.0 - px );
+    vec3 graded = texture( uLut, uvw ).rgb;
+    srgb = mix( srgb, graded, uLutMix );
+
+    float gLum = luma( srgb );
+    srgb = mix( vec3( gLum ), srgb, uSaturation );
+
+    gl_FragColor = vec4( max( srgb, vec3( 0.0 ) ), 1.0 );
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// 10. Finish — CAS sharpen, vignette, grain, dither
+// ---------------------------------------------------------------------------
+
+const FINISH_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;
+  uniform vec2  uTexel;
+  uniform float uSharpen;
+  uniform float uVignette;
+  uniform float uGrain;
+  uniform float uGrainScale;
+  uniform float uTime;
+  uniform float uAspect;
+  varying vec2 vUv;
+  ${LUMA_GLSL}
+
+  float hash( vec2 p ) {
+    p = fract( p * vec2( 443.897, 441.423 ) );
+    p += dot( p, p.yx + 19.19 );
+    return fract( ( p.x + p.y ) * p.x );
+  }
+
+  void main() {
+    vec3 e = texture( tDiffuse, vUv ).rgb;
+    vec3 col = e;
+
+    if ( uSharpen > 0.001 ) {
+      // AMD CAS: contrast-adaptive, so flat sky stays clean and edges crisp.
+      vec3 n = texture( tDiffuse, vUv + vec2( 0.0, -uTexel.y ) ).rgb;
+      vec3 s = texture( tDiffuse, vUv + vec2( 0.0,  uTexel.y ) ).rgb;
+      vec3 w = texture( tDiffuse, vUv + vec2( -uTexel.x, 0.0 ) ).rgb;
+      vec3 ea = texture( tDiffuse, vUv + vec2(  uTexel.x, 0.0 ) ).rgb;
+      vec3 mn = min( min( min( n, s ), min( w, ea ) ), e );
+      vec3 mx = max( max( max( n, s ), max( w, ea ) ), e );
+      vec3 amp = sqrt( clamp( min( mn, 1.0 - mx ) / max( mx, vec3( 1e-4 ) ), 0.0, 1.0 ) );
+      vec3 wgt = -amp * ( uSharpen * 0.2 );
+      col = clamp( ( e + ( n + s + w + ea ) * wgt ) / ( 1.0 + 4.0 * wgt ), 0.0, 1.0 );
+    }
+
+    // Vignette: cos^4 falloff, aspect-correct so it is not an oval on 16:9.
+    vec2 vc = ( vUv - 0.5 ) * vec2( uAspect / 1.7778, 1.0 );
+    float r2 = dot( vc, vc );
+    col *= clamp( 1.0 - uVignette * r2 * 2.2 - uVignette * r2 * r2 * 1.6, 0.0, 1.0 );
+
+    // Grain: scaled by exposure (a lifted image is a noisier image) and pushed
+    // into the shadows where real film grain lives.
+    float l = luma( col );
+    float g = hash( vUv * 1131.0 + fract( uTime * 3.7 ) * 271.0 ) - 0.5;
+    float g2 = hash( vUv.yx * 733.0 + fract( uTime * 2.1 ) * 97.0 ) - 0.5;
+    col += ( g * 0.75 + g2 * 0.25 ) * uGrain * uGrainScale * ( 0.30 + 0.70 * ( 1.0 - l ) );
+
+    // Ordered dither kills 8-bit banding in the sky gradient.
+    float d = hash( floor( vUv / uTexel ) * 0.017 ) - 0.5;
+    col += d / 255.0;
+
+    gl_FragColor = vec4( max( col, vec3( 0.0 ) ), 1.0 );
+  }
+`;
+
+// ---------------------------------------------------------------------------
+// Look LUT
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds the default "race day" look LUT: cool shadows, warm highlights,
+ * gentle contrast S-curve and a touch of extra saturation. The LUT operates on
+ * DISPLAY-referred sRGB values (post tone map).
+ * @returns {THREE.Data3DTexture}
+ */
+export function makeLookLUT(size = 32, o = {}) {
+  const {
+    contrast = 1.14,
+    pivot = 0.42,
+    shadowTint = [-0.016, -0.002, 0.030],
+    highlightTint = [0.030, 0.010, -0.024],
+    saturation = 1.10,
+    lift = 0.006,
+    toe = 0.10,
+    shoulder = 0.12,
+  } = o;
+  const data = new Uint8Array(size * size * size * 4);
+  let i = 0;
+  // Filmic S: a soft toe and shoulder on top of the linear contrast stretch,
+  // which is what separates a "graded" frame from a contrast slider.
+  const curve = (v) => {
+    let x = THREE.MathUtils.clamp(pivot + (v - pivot) * contrast, 0, 1);
+    x = x - toe * x * (1 - x) * (1 - x) * 3.0 + shoulder * x * x * (1 - x) * 3.0;
+    return THREE.MathUtils.clamp(x, 0, 1);
+  };
+  for (let bz = 0; bz < size; bz++) {
+    for (let gy = 0; gy < size; gy++) {
+      for (let rx = 0; rx < size; rx++) {
+        let r = curve(rx / (size - 1));
+        let g = curve(gy / (size - 1));
+        let bl = curve(bz / (size - 1));
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+        const sw = Math.pow(1 - lum, 2.2);
+        const hw = Math.pow(lum, 2.0);
+        r += shadowTint[0] * sw + highlightTint[0] * hw + lift * sw;
+        g += shadowTint[1] * sw + highlightTint[1] * hw + lift * sw;
+        bl += shadowTint[2] * sw + highlightTint[2] * hw + lift * sw;
+        const l2 = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+        // Saturation rolls off in the far highlights so the sun stays white.
+        const sat = saturation * (1 - 0.45 * Math.pow(THREE.MathUtils.clamp(l2, 0, 1), 4));
+        r = l2 + (r - l2) * sat;
+        g = l2 + (g - l2) * sat;
+        bl = l2 + (bl - l2) * sat;
+        data[i++] = THREE.MathUtils.clamp(r, 0, 1) * 255;
+        data[i++] = THREE.MathUtils.clamp(g, 0, 1) * 255;
+        data[i++] = THREE.MathUtils.clamp(bl, 0, 1) * 255;
+        data[i++] = 255;
+      }
+    }
+  }
+  const tex = new THREE.Data3DTexture(data, size, size, size);
+  tex.format = THREE.RGBAFormat;
+  tex.type = THREE.UnsignedByteType;
+  tex.minFilter = tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = tex.wrapT = tex.wrapR = THREE.ClampToEdgeWrapping;
+  tex.unpackAlignment = 1;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/** Procedural lens-dirt: a few greasy smudges plus dust specks. */
+function makeLensDirt(size = 256) {
+  const rng = makeRng(0x0d1a7);
+  const data = new Uint8Array(size * size * 4);
+  const blobs = [];
+  for (let i = 0; i < 26; i++) {
+    blobs.push({
+      x: rng(), y: rng(),
+      rx: 0.02 + rng() * 0.13, ry: 0.02 + rng() * 0.09,
+      a: rng() * Math.PI, w: 0.25 + rng() * 0.75,
+    });
+  }
+  const specks = [];
+  for (let i = 0; i < 300; i++) {
+    specks.push({ x: rng(), y: rng(), r: 0.0015 + rng() * 0.006, w: 0.3 + rng() * 0.7 });
+  }
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x / size, v = y / size;
+      let acc = 0;
+      for (const b of blobs) {
+        const dx = u - b.x, dy = v - b.y;
+        const c = Math.cos(b.a), s = Math.sin(b.a);
+        const px = (dx * c + dy * s) / b.rx, py = (-dx * s + dy * c) / b.ry;
+        const d = px * px + py * py;
+        if (d < 1) acc += (1 - d) * (1 - d) * b.w * 0.5;
+      }
+      for (const p of specks) {
+        const dx = u - p.x, dy = v - p.y;
+        const d = Math.sqrt(dx * dx + dy * dy) / p.r;
+        if (d < 1) acc += (1 - d) * p.w;
+      }
+      // Edges of a lens are always dirtier than the middle.
+      const r2 = (u - 0.5) ** 2 + (v - 0.5) ** 2;
+      acc *= 0.45 + r2 * 2.6;
+      const c = Math.min(1, acc) * 255;
+      const i4 = (y * size + x) * 4;
+      data[i4] = c;
+      data[i4 + 1] = c * 0.94;
+      data[i4 + 2] = c * 0.86;
+      data[i4 + 3] = 255;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// Halton(2,3), the standard TAA jitter sequence.
+function halton(index, base) {
+  let f = 1, r = 0, i = index;
+  while (i > 0) { f /= base; r += f * (i % base); i = Math.floor(i / base); }
+  return r;
+}
+const JITTER = [];
+for (let i = 1; i <= 8; i++) JITTER.push([halton(i, 2) - 0.5, halton(i, 3) - 0.5]);
+
+/** Quality tiers. Each one is a full override of the cost-bearing knobs. */
+export const QUALITY_TIERS = {
+  ultra: { aoSamples: 16, bloomLevels: 6, taa: true, smaa: true, motionBlur: true },
+  high: { aoSamples: 12, bloomLevels: 5, taa: true, smaa: true, motionBlur: true },
+  medium: { aoSamples: 8, bloomLevels: 5, taa: true, smaa: false, motionBlur: true },
+  low: { aoSamples: 0, bloomLevels: 4, taa: false, smaa: true, motionBlur: false },
+};
+
+const _m4a = new THREE.Matrix4();
+
+export class PostFX {
+  /**
+   * @param {THREE.WebGLRenderer} renderer
+   * @param {THREE.Scene} scene
+   * @param {THREE.PerspectiveCamera} camera
+   */
+  constructor(renderer, scene, camera, opts = {}) {
+    this.renderer = renderer;
+    this.scene = scene;
+    this.camera = camera;
+    this.time = 0;
+    this.frameIndex = 0;
+
+    const size = renderer.getSize(new THREE.Vector2());
+    this.dpr = renderer.getPixelRatio();
+    this.width = Math.max(2, Math.floor(size.x * this.dpr));
+    this.height = Math.max(2, Math.floor(size.y * this.dpr));
+
+    /** Live tunables. Mutate freely; `applySettings()` pushes them to the GPU. */
+    this.settings = {
+      // NOTE: the threshold is in LINEAR SCENE-REFERRED units. Sky radiance in this
+      // game sits around 1.0-1.5 and the sun disc at 30, so anything below ~2.0
+      // makes the sky bloom and washes the whole frame out.
+      bloom: { enabled: true, strength: 0.42, radius: 0.85, threshold: 2.6, knee: 0.9, clamp: 60, dirt: 0.20 },
+      ao: { enabled: true, intensity: 0.85, radius: 0.9, samples: 16, thickness: 0.55, distanceFallOff: 0.9 },
+      dof: { enabled: false, focus: 12, aperture: 0.0006, maxblur: 0.006, bokehScale: 1 },
+      motionBlur: { enabled: true, strength: 0, maxStrength: 0.030, shutter: 0.62, maxPixels: 42 },
+      taa: { enabled: true, blend: 0.90, jitter: 1.0, clampScale: 1.25 },
+      aberration: 0.005,
+      distortion: 0.022,
+      vignette: 0.30,
+      grain: 0.030,
+      sharpen: 0.55,
+      flare: 0.32,
+      lutMix: 1.0,
+      saturation: 1.0,
+      exposureTrim: 1.0,
+      smaa: true,
+      cdl: { slope: [1.0, 1.0, 1.005], offset: [-0.004, -0.002, 0.004], power: [1.02, 1.0, 0.99] },
+      highlightRolloff: 0.35,
+    };
+    this.quality = 'ultra';
+
+    this._buildTargets();
+    this._buildPasses(opts);
+    this.applySettings();
+  }
+
+  // -- resources -----------------------------------------------------------
+
+  _hdrTarget(w, h, filter = THREE.LinearFilter) {
+    return new THREE.WebGLRenderTarget(w, h, {
+      type: THREE.HalfFloatType,
+      colorSpace: THREE.LinearSRGBColorSpace,
+      minFilter: filter, magFilter: filter,
+      depthBuffer: false, stencilBuffer: false,
+    });
+  }
+
+  _ldrTarget(w, h) {
+    return new THREE.WebGLRenderTarget(w, h, {
+      type: THREE.UnsignedByteType,
+      colorSpace: THREE.NoColorSpace,
+      minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+      depthBuffer: false, stencilBuffer: false,
+    });
+  }
+
+  _buildTargets() {
+    const w = this.width, h = this.height;
+
+    const depth = new THREE.DepthTexture(w, h);
+    depth.format = THREE.DepthStencilFormat;
+    depth.type = THREE.UnsignedInt248Type;
+    depth.minFilter = THREE.NearestFilter;
+    depth.magFilter = THREE.NearestFilter;
+    this.depthTexture = depth;
+
+    // MRT: 0 = packed view normal, 1 = screen-space velocity (uv units).
+    this.gbuffer = new THREE.WebGLRenderTarget(w, h, {
+      count: 2,
+      type: THREE.HalfFloatType,
+      colorSpace: THREE.NoColorSpace,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      depthTexture: depth,
+      stencilBuffer: true,
+    });
+    this.normalTexture = this.gbuffer.textures[0];
+    this.velocityTexture = this.gbuffer.textures[1];
+
+    this.sceneRT = new THREE.WebGLRenderTarget(w, h, {
+      type: THREE.HalfFloatType,
+      colorSpace: THREE.LinearSRGBColorSpace,
+      minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+      depthBuffer: true, stencilBuffer: false,
+    });
+
+    this.hdrA = this._hdrTarget(w, h);
+    this.hdrB = this._hdrTarget(w, h);
+    this.history = [this._hdrTarget(w, h), this._hdrTarget(w, h)];
+    this.historyIndex = 0;
+    this.historyValid = false;
+
+    const hw = Math.max(2, Math.floor(w / 2)), hh = Math.max(2, Math.floor(h / 2));
+    this.cocRT = this._hdrTarget(hw, hh);
+    this.bokehRT = this._hdrTarget(hw, hh);
+
+    this.tile = 24;
+    const tw = Math.max(1, Math.ceil(w / this.tile)), th = Math.max(1, Math.ceil(h / this.tile));
+    this.tileRTx = this._hdrTarget(tw, h, THREE.NearestFilter);
+    this.tileRT = this._hdrTarget(tw, th, THREE.NearestFilter);
+    this.neighbourRT = this._hdrTarget(tw, th, THREE.NearestFilter);
+
+    this.bloomLevels = 6;
+    this.bloomRT = [];
+    for (let i = 0; i < this.bloomLevels; i++) {
+      const s = 2 ** (i + 1);
+      this.bloomRT.push(this._hdrTarget(Math.max(2, Math.floor(w / s)), Math.max(2, Math.floor(h / s))));
+    }
+
+    this.ldrA = this._ldrTarget(w, h);
+    this.ldrB = this._ldrTarget(w, h);
+  }
+
+  _buildPasses(opts) {
+    const w = this.width, h = this.height;
+    this.quad = new FullScreenQuad(null);
+
+    // Prepass material archetypes; per-mesh instances are cloned from these so
+    // each object can carry its own previous world matrix.
+    this._sharedGB = {
+      uCurrViewProj: { value: new THREE.Matrix4() },
+      uPrevViewProj: { value: new THREE.Matrix4() },
+    };
+    this._gbMaterials = new Map();   // mesh.uuid -> ShaderMaterial
+    this._swapped = [];
+    this._hidden = [];
+
+    this.aoPass = new GTAOPass(this.scene, this.camera, w, h);
+    this.aoPass.output = GTAOPass.OUTPUT.Off;
+    this.aoPass.setGBuffer(this.depthTexture, this.normalTexture);
+    this.aoPass.updateGtaoMaterial({
+      radius: 0.9, distanceExponent: 1.2, thickness: 0.55,
+      scale: 1.0, samples: 16, distanceFallOff: 0.9, screenSpaceRadius: false,
+    });
+    this.aoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, samples: 16 });
+
+    this.smaaPass = new SMAAPass();
+    this.smaaPass.setSize(w, h);
+    this.smaaPass.enabled = true;
+
+    const mat = (fragmentShader, uniforms, extra = {}) => new THREE.ShaderMaterial({
+      uniforms, vertexShader: QUAD_VERT, fragmentShader,
+      depthTest: false, depthWrite: false, ...extra,
+    });
+
+    this.resolveMat = mat(RESOLVE_FRAG, {
+      tCurrent: { value: null }, tHistory: { value: null },
+      tVelocity: { value: this.velocityTexture }, tAO: { value: null },
+      tDepth: { value: this.depthTexture },
+      uNear: { value: 0.25 }, uFar: { value: 6000 },
+      uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
+      uBlend: { value: 0.9 }, uAO: { value: 0.85 }, uClampScale: { value: 1.25 },
+    }, { defines: { USE_AO: '' } });
+
+    this.cocMat = mat(COC_FRAG, {
+      tDiffuse: { value: null }, tDepth: { value: this.depthTexture },
+      uNear: { value: 0.25 }, uFar: { value: 6000 },
+      uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
+      uFocus: { value: 12 }, uFocal: { value: 0.045 }, uFStop: { value: 2.8 },
+      uMaxCoC: { value: 16 },
+    });
+    this.bokehMat = mat(BOKEH_FRAG, {
+      tDiffuse: { value: this.cocRT.texture },
+      uTexel: { value: new THREE.Vector2(2 / w, 2 / h) },
+      uMaxCoC: { value: 8 },
+    });
+    this.dofCompMat = mat(DOF_COMPOSITE_FRAG, {
+      tDiffuse: { value: null }, tBokeh: { value: this.bokehRT.texture },
+      uTexel: { value: new THREE.Vector2(1 / w, 1 / h) }, uMaxCoC: { value: 16 },
+    });
+
+    this.tileMat = mat(TILE_MAX_FRAG, {
+      tVelocity: { value: this.velocityTexture },
+      uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
+      uDir: { value: new THREE.Vector2(1, 0) },
+      uSteps: { value: this.tile },
+    });
+    this.neighbourMat = mat(NEIGHBOUR_MAX_FRAG, {
+      tTile: { value: this.tileRT.texture },
+      uTexel: { value: new THREE.Vector2(1 / this.tileRT.width, 1 / this.tileRT.height) },
+    });
+    this.motionMat = mat(MOTION_BLUR_FRAG, {
+      tDiffuse: { value: null }, tVelocity: { value: this.velocityTexture },
+      tNeighbour: { value: this.neighbourRT.texture }, tDepth: { value: this.depthTexture },
+      uNear: { value: 0.25 }, uFar: { value: 6000 },
+      uResolution: { value: new THREE.Vector2(w, h) },
+      uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
+      uScale: { value: 0.62 }, uMaxPixels: { value: 42 },
+      uRadial: { value: 0 }, uRadialCentre: { value: new THREE.Vector2(0.5, 0.5) },
+      uJitter: { value: 0 },
+    });
+
+    this.bloomPreMat = mat(BLOOM_PREFILTER_FRAG, {
+      tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
+      uThreshold: { value: 2.6 }, uKnee: { value: 0.9 }, uClamp: { value: 60 },
+    });
+    this.bloomDownMat = mat(BLOOM_DOWN_FRAG, {
+      tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2() },
+    });
+    this.bloomUpMat = mat(BLOOM_UP_FRAG, {
+      tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2() }, uRadius: { value: 1.0 },
+    }, { blending: THREE.AdditiveBlending, transparent: true });
+
+    this.lut = makeLookLUT(32);
+    this.dirt = makeLensDirt(256);
+    this.compositeMat = mat(COMPOSITE_FRAG, {
+      tDiffuse: { value: null }, tBloom: { value: this.bloomRT[0].texture },
+      tDirt: { value: this.dirt }, tDepth: { value: this.depthTexture },
+      uLut: { value: this.lut },
+      uNear: { value: 0.25 }, uFar: { value: 6000 },
+      uExposure: { value: 1 }, uBloom: { value: 0.42 }, uDirt: { value: 0.2 },
+      uAberration: { value: 0.0016 }, uDistortion: { value: 0.02 },
+      uSunScreen: { value: new THREE.Vector3(0.5, 0.5, 0) }, uFlare: { value: 0.32 },
+      uAspect: { value: w / h }, uLutSize: { value: 32 }, uLutMix: { value: 1 },
+      uSaturation: { value: 1 },
+      uSlope: { value: new THREE.Vector3(1, 1, 1) },
+      uOffset: { value: new THREE.Vector3(0, 0, 0) },
+      uPower: { value: new THREE.Vector3(1, 1, 1) },
+      uHighlightRolloff: { value: 0.35 },
+    });
+
+    this.finishMat = mat(FINISH_FRAG, {
+      tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
+      uSharpen: { value: 0.55 }, uVignette: { value: 0.30 },
+      uGrain: { value: 0.03 }, uGrainScale: { value: 1 },
+      uTime: { value: 0 }, uAspect: { value: w / h },
+    });
+
+    // Toggle map kept for `enable()` / the engine's debug query flags. These
+    // gate the corresponding `settings.*.enabled` flag; both must be on.
+    this._enabled = { ao: true, dof: true, bloom: true, smaa: true, look: true, preGrade: true, taa: true, motionBlur: true };
+    if (opts.quality) this.setQuality(opts.quality);
+
+    this._prevViewProj = new THREE.Matrix4();
+    this._currViewProj = new THREE.Matrix4();
+    this._unjitteredProj = new THREE.Matrix4();
+    this._prevCamPos = new THREE.Vector3(1e9, 1e9, 1e9);
+  }
+
+  // -- public API ----------------------------------------------------------
+
+  /**
+   * Enable/disable a pass by name:
+   * 'ao' | 'dof' | 'bloom' | 'smaa' | 'look' | 'preGrade' | 'taa' | 'motionBlur'.
+   */
+  enable(name, on) {
+    if (name in this._enabled) this._enabled[name] = !!on;
+    const s = this.settings[name];
+    if (typeof s === 'object' && s !== null && 'enabled' in s) s.enabled = !!on;
+    else if (typeof s === 'boolean') this.settings[name] = !!on;
+    if (name === 'taa' && !on) this.historyValid = false;
+    this.applySettings();
+    return this;
+  }
+
+  /** Coarse cost tier: 'ultra' | 'high' | 'medium' | 'low'. */
+  setQuality(name) {
+    const t = QUALITY_TIERS[name];
+    if (!t) return this;
+    this.quality = name;
+    this.settings.ao.enabled = t.aoSamples > 0;
+    this.settings.ao.samples = Math.max(4, t.aoSamples);
+    this.settings.taa.enabled = t.taa;
+    this.settings.smaa = t.smaa;
+    this.settings.motionBlur.enabled = t.motionBlur;
+    this.bloomLevels = Math.min(this.bloomRT.length, t.bloomLevels);
+    this._enabled.taa = t.taa;
+    this._enabled.smaa = t.smaa;
+    this._enabled.motionBlur = t.motionBlur;
+    this._enabled.ao = t.aoSamples > 0;
+    this.applySettings();
+    return this;
+  }
+
+  applySettings() {
+    const s = this.settings;
+    const w = this.width, h = this.height;
+
+    // Bloom.
+    this.bloomPreMat.uniforms.uThreshold.value = s.bloom.threshold;
+    this.bloomPreMat.uniforms.uKnee.value = Math.max(0.05, s.bloom.knee ?? 0.9);
+    this.bloomPreMat.uniforms.uClamp.value = s.bloom.clamp ?? 60;
+    this.bloomUpMat.uniforms.uRadius.value = 0.55 + (s.bloom.radius ?? 0.85) * 1.1;
+    this.compositeMat.uniforms.uBloom.value = s.bloom.enabled ? s.bloom.strength : 0;
+    this.compositeMat.uniforms.uDirt.value = s.bloom.dirt ?? 0.2;
+
+    // AO.
+    this.aoPass.enabled = s.ao.enabled && this._enabled.ao;
+    this.resolveMat.uniforms.uAO.value = s.ao.intensity;
+    if (this._aoSamples !== s.ao.samples || this._aoRadius !== s.ao.radius) {
+      this._aoSamples = s.ao.samples;
+      this._aoRadius = s.ao.radius;
+      this.aoPass.updateGtaoMaterial({
+        radius: s.ao.radius, samples: s.ao.samples,
+        thickness: s.ao.thickness ?? 0.55, distanceFallOff: s.ao.distanceFallOff ?? 0.9,
+        distanceExponent: 1.2, scale: 1.0, screenSpaceRadius: false,
+      });
+    }
+    const hasAO = this.resolveMat.defines.USE_AO !== undefined;
+    if (hasAO !== this.aoPass.enabled) {
+      if (this.aoPass.enabled) this.resolveMat.defines.USE_AO = '';
+      else delete this.resolveMat.defines.USE_AO;
+      this.resolveMat.needsUpdate = true;
+    }
+
+    this._updateDof();
+
+    // Motion blur.
+    this.motionMat.uniforms.uScale.value = s.motionBlur.shutter;
+    this.motionMat.uniforms.uMaxPixels.value = s.motionBlur.maxPixels;
+    this.motionMat.uniforms.uRadial.value =
+      s.motionBlur.enabled ? s.motionBlur.strength : 0;
+
+    // TAA.
+    this.resolveMat.uniforms.uBlend.value =
+      (s.taa.enabled && this._enabled.taa) ? s.taa.blend : 0;
+    this.resolveMat.uniforms.uClampScale.value = s.taa.clampScale;
+
+    // Composite / grade.
+    const c = this.compositeMat.uniforms;
+    c.uAberration.value = this._enabled.preGrade ? s.aberration : 0;
+    c.uDistortion.value = this._enabled.preGrade ? s.distortion : 0;
+    c.uFlare.value = this._enabled.look ? s.flare : 0;
+    c.uLutMix.value = this._enabled.look ? s.lutMix : 0;
+    c.uSaturation.value = s.saturation;
+    c.uHighlightRolloff.value = s.highlightRolloff;
+    c.uSlope.value.fromArray(s.cdl.slope);
+    c.uOffset.value.fromArray(s.cdl.offset);
+    c.uPower.value.fromArray(s.cdl.power);
+    c.uAspect.value = w / h;
+
+    // Finish.
+    const f = this.finishMat.uniforms;
+    f.uSharpen.value = s.sharpen;
+    f.uVignette.value = this._enabled.look ? s.vignette : 0;
+    f.uGrain.value = this._enabled.look ? s.grain : 0;
+    f.uAspect.value = w / h;
+
+    this.smaaPass.enabled = s.smaa && this._enabled.smaa;
+    return this;
+  }
+
+  /**
+   * Thin-lens DOF from the legacy BokehPass-style knobs. Depends on the live
+   * camera FOV, so it is refreshed every frame rather than only on change.
+   */
+  _updateDof() {
+    const s = this.settings.dof;
+    const fov = THREE.MathUtils.degToRad(this.camera.fov ?? 50);
+    this.cocMat.uniforms.uFocus.value = Math.max(0.2, s.focus);
+    this.cocMat.uniforms.uFocal.value = 0.012 / Math.tan(fov * 0.5);
+    this.cocMat.uniforms.uFStop.value = THREE.MathUtils.clamp(0.0038 / Math.max(s.aperture, 1e-5), 1.0, 22);
+    const maxCoC = THREE.MathUtils.clamp(
+      (s.maxblur ?? 0.008) * this.height * 2.4 * (s.bokehScale ?? 1), 4, this.height * 0.06);
+    this.cocMat.uniforms.uMaxCoC.value = maxCoC;
+    this.bokehMat.uniforms.uMaxCoC.value = maxCoC * 0.5;
+    this.dofCompMat.uniforms.uMaxCoC.value = maxCoC;
+  }
+
+  /** Speed-driven radial blur on top of the velocity buffer. `t` is 0..1. */
+  setMotionBlur(t) {
+    this.settings.motionBlur.strength = clamp(t, 0, 1) * this.settings.motionBlur.maxStrength;
+    this.motionMat.uniforms.uRadial.value =
+      this.settings.motionBlur.enabled ? this.settings.motionBlur.strength : 0;
+  }
+
+  /** Vanishing point for the radial blur, in UV space. */
+  setBlurCenter(u, v) { this.motionMat.uniforms.uRadialCentre.value.set(u, v); }
+
+  /** Sun position for the flare: uv in [0,1], visibility 0..1. */
+  setSunScreen(u, v, visibility) { this.compositeMat.uniforms.uSunScreen.value.set(u, v, visibility); }
+
+  /** Replace the grade LUT (Data3DTexture, cube of any size). */
+  setLUT(tex) {
+    this.compositeMat.uniforms.uLut.value = tex;
+    this.compositeMat.uniforms.uLutSize.value = tex.image.width;
+  }
+
+  /** Drop the temporal history (camera cuts, teleports, shot changes). */
+  resetHistory() { this.historyValid = false; }
+
+  setCamera(camera) {
+    if (camera !== this.camera) this.resetHistory();
+    this.camera = camera;
+    this.aoPass.camera = camera;
+  }
+
+  setSize(width, height) {
+    const dpr = this.renderer.getPixelRatio();
+    const w = Math.max(2, Math.floor(width * dpr));
+    const h = Math.max(2, Math.floor(height * dpr));
+    if (w === this.width && h === this.height) return;
+    this.dpr = dpr;
+    this.width = w; this.height = h;
+
+    this.gbuffer.setSize(w, h);
+    this.sceneRT.setSize(w, h);
+    this.hdrA.setSize(w, h); this.hdrB.setSize(w, h);
+    this.history[0].setSize(w, h); this.history[1].setSize(w, h);
+    this.cocRT.setSize(Math.floor(w / 2), Math.floor(h / 2));
+    this.bokehRT.setSize(Math.floor(w / 2), Math.floor(h / 2));
+    const tw = Math.max(1, Math.ceil(w / this.tile)), th = Math.max(1, Math.ceil(h / this.tile));
+    this.tileRTx.setSize(tw, h);
+    this.tileRT.setSize(tw, th);
+    this.neighbourRT.setSize(tw, th);
+    for (let i = 0; i < this.bloomRT.length; i++) {
+      const s = 2 ** (i + 1);
+      this.bloomRT[i].setSize(Math.max(2, Math.floor(w / s)), Math.max(2, Math.floor(h / s)));
+    }
+    this.ldrA.setSize(w, h); this.ldrB.setSize(w, h);
+    this.aoPass.setSize(w, h);
+    this.smaaPass.setSize(w, h);
+
+    const texel = new THREE.Vector2(1 / w, 1 / h);
+    this.resolveMat.uniforms.uTexel.value.copy(texel);
+    this.cocMat.uniforms.uTexel.value.copy(texel);
+    this.bokehMat.uniforms.uTexel.value.set(2 / w, 2 / h);
+    this.dofCompMat.uniforms.uTexel.value.copy(texel);
+    this.tileMat.uniforms.uTexel.value.copy(texel);
+    this.neighbourMat.uniforms.uTexel.value.set(1 / tw, 1 / th);
+    this.motionMat.uniforms.uResolution.value.set(w, h);
+    this.motionMat.uniforms.uTexel.value.copy(texel);
+    this.bloomPreMat.uniforms.uTexel.value.copy(texel);
+    this.finishMat.uniforms.uTexel.value.copy(texel);
+    this.historyValid = false;
+    this.applySettings();
+  }
+
+  // -- G-buffer ------------------------------------------------------------
+
+  /** Cached prepass material for a mesh (one instance per mesh: it carries the previous world matrix). */
+  _gbMaterialFor(mesh, source) {
+    let m = this._gbMaterials.get(mesh.uuid);
+    if (m) return m;
+    const masked = source.alphaTest > 0 && !!(source.alphaMap || source.map);
+    m = new THREE.ShaderMaterial({
+      uniforms: {
+        uPrevModelMatrix: { value: new THREE.Matrix4().copy(mesh.matrixWorld) },
+        uCurrViewProj: this._sharedGB.uCurrViewProj,
+        uPrevViewProj: this._sharedGB.uPrevViewProj,
+        ...(masked ? { tMask: { value: source.alphaMap || source.map }, uAlphaTest: { value: source.alphaTest } } : {}),
+      },
+      defines: masked ? { USE_MASK: '' } : {},
+      vertexShader: GBUFFER_VERT,
+      fragmentShader: GBUFFER_FRAG,
+      glslVersion: THREE.GLSL3,
+      side: source.side,
+      fog: false,
+      lights: false,
+    });
+    this._gbMaterials.set(mesh.uuid, m);
+    return m;
+  }
+
+  _renderGBuffer() {
+    const swapped = this._swapped, hidden = this._hidden;
+    swapped.length = 0; hidden.length = 0;
+
+    this.scene.traverse((o) => {
+      if (!o.visible) return;
+      if (!o.isMesh && !o.isInstancedMesh) {
+        if (o.isPoints || o.isLine || o.isSprite) { o.visible = false; hidden.push(o); }
+        return;
+      }
+      const src = o.material;
+      if (!src || Array.isArray(src) || src.transparent === true || o.renderOrder < -100) {
+        o.visible = false; hidden.push(o);
+        return;
+      }
+      const gb = this._gbMaterialFor(o, src);
+      swapped.push(o, src);
+      o.material = gb;
+    });
+
+    const r = this.renderer;
+    const prevAuto = r.shadowMap.autoUpdate;
+    r.shadowMap.autoUpdate = false;      // the colour pass owns the shadow update
+    const prevClear = r.getClearColor(new THREE.Color());
+    const prevAlpha = r.getClearAlpha();
+    r.setClearColor(0x000000, 0);
+    r.setRenderTarget(this.gbuffer);
+    r.clear(true, true, true);
+    r.render(this.scene, this.camera);
+    r.shadowMap.autoUpdate = prevAuto;
+    r.setClearColor(prevClear, prevAlpha);
+
+    for (let i = 0; i < swapped.length; i += 2) {
+      const mesh = swapped[i];
+      mesh.material = swapped[i + 1];
+      // Stash this frame's world matrix for next frame's velocity.
+      this._gbMaterials.get(mesh.uuid).uniforms.uPrevModelMatrix.value.copy(mesh.matrixWorld);
+    }
+    for (const o of hidden) o.visible = true;
+    swapped.length = 0; hidden.length = 0;
+  }
+
+  // -- frame ---------------------------------------------------------------
+
+  render(dt) {
+    this.time += dt;
+    this.frameIndex++;
+
+    const r = this.renderer;
+    const cam = this.camera;
+    const s = this.settings;
+    const w = this.width, h = this.height;
+
+    const prevAutoClear = r.autoClear;
+    const prevTarget = r.getRenderTarget();
+    r.autoClear = false;
+
+    const taaOn = s.taa.enabled && this._enabled.taa;
+
+    // The renderer normally refreshes these inside render(); velocity and AO
+    // both need them one pass earlier than that.
+    cam.updateMatrixWorld();
+    cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+    this._updateDof();
+
+    // Camera cuts must not drag a stale history across the frame.
+    if (this._prevCamPos.distanceToSquared(cam.position) > 36) this.historyValid = false;
+    this._prevCamPos.copy(cam.position);
+
+    // --- projection jitter (TAA) -------------------------------------------
+    this._unjitteredProj.copy(cam.projectionMatrix);
+    this._currViewProj.multiplyMatrices(this._unjitteredProj, cam.matrixWorldInverse);
+    if (!this.historyValid) this._prevViewProj.copy(this._currViewProj);
+    this._sharedGB.uCurrViewProj.value.copy(this._currViewProj);
+    this._sharedGB.uPrevViewProj.value.copy(this._prevViewProj);
+
+    if (taaOn) {
+      const j = JITTER[this.frameIndex % JITTER.length];
+      const amount = s.taa.jitter;
+      cam.projectionMatrix.elements[8] += (j[0] * 2 * amount) / w;
+      cam.projectionMatrix.elements[9] += (j[1] * 2 * amount) / h;
+      cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+    }
+
+    const nearFar = (m) => { m.uniforms.uNear.value = cam.near; m.uniforms.uFar.value = cam.far; };
+    nearFar(this.resolveMat); nearFar(this.cocMat); nearFar(this.motionMat); nearFar(this.compositeMat);
+
+    // --- 1. geometry prepass ------------------------------------------------
+    this._renderGBuffer();
+
+    // --- 2. scene colour ----------------------------------------------------
+    r.setRenderTarget(this.sceneRT);
+    r.clear(true, true, true);
+    r.render(this.scene, cam);
+
+    // --- 3. ambient occlusion ----------------------------------------------
+    if (this.aoPass.enabled) {
+      this.aoPass.render(r, null, null);
+      this.resolveMat.uniforms.tAO.value = this.aoPass.pdRenderTarget.texture;
+    }
+
+    // --- 4. resolve (AO modulation + TAA) ----------------------------------
+    const histRead = this.history[this.historyIndex];
+    const histWrite = this.history[this.historyIndex ^ 1];
+    this.resolveMat.uniforms.tCurrent.value = this.sceneRT.texture;
+    this.resolveMat.uniforms.tHistory.value = histRead.texture;
+    this.resolveMat.uniforms.uBlend.value = (taaOn && this.historyValid) ? s.taa.blend : 0;
+    this._blit(this.resolveMat, histWrite);
+    this.historyIndex ^= 1;
+    this.historyValid = true;
+    let src = histWrite;
+
+    // --- 5. depth of field --------------------------------------------------
+    if (s.dof.enabled && this._enabled.dof) {
+      this.cocMat.uniforms.tDiffuse.value = src.texture;
+      this._blit(this.cocMat, this.cocRT);
+      this._blit(this.bokehMat, this.bokehRT);
+      this.dofCompMat.uniforms.tDiffuse.value = src.texture;
+      const dst = src === this.hdrA ? this.hdrB : this.hdrA;
+      this._blit(this.dofCompMat, dst);
+      src = dst;
+    }
+
+    // --- 6. motion blur -----------------------------------------------------
+    const mbOn = s.motionBlur.enabled && this._enabled.motionBlur;
+    if (mbOn) {
+      this.tileMat.uniforms.uDir.value.set(1, 0);
+      this.tileMat.uniforms.uSteps.value = this.tile;
+      this.tileMat.uniforms.tVelocity.value = this.velocityTexture;
+      this.tileMat.uniforms.uTexel.value.set(1 / w, 1 / h);
+      this._blit(this.tileMat, this.tileRTx);
+      this.tileMat.uniforms.uDir.value.set(0, 1);
+      this.tileMat.uniforms.tVelocity.value = this.tileRTx.texture;
+      this._blit(this.tileMat, this.tileRT);
+      this._blit(this.neighbourMat, this.neighbourRT);
+
+      this.motionMat.uniforms.tDiffuse.value = src.texture;
+      this.motionMat.uniforms.uJitter.value = (this.frameIndex % 8) * 0.7853;
+      const dst = src === this.hdrA ? this.hdrB : this.hdrA;
+      this._blit(this.motionMat, dst);
+      src = dst;
+    }
+
+    // --- 7. bloom -----------------------------------------------------------
+    if (s.bloom.enabled && this._enabled.bloom) {
+      this.bloomPreMat.uniforms.tDiffuse.value = src.texture;
+      this.bloomPreMat.uniforms.uTexel.value.set(1 / w, 1 / h);
+      this._blit(this.bloomPreMat, this.bloomRT[0]);
+      const n = this.bloomLevels;
+      for (let i = 1; i < n; i++) {
+        const from = this.bloomRT[i - 1];
+        this.bloomDownMat.uniforms.tDiffuse.value = from.texture;
+        this.bloomDownMat.uniforms.uTexel.value.set(1 / from.width, 1 / from.height);
+        this._blit(this.bloomDownMat, this.bloomRT[i]);
+      }
+      for (let i = n - 1; i > 0; i--) {
+        const from = this.bloomRT[i];
+        this.bloomUpMat.uniforms.tDiffuse.value = from.texture;
+        this.bloomUpMat.uniforms.uTexel.value.set(1 / from.width, 1 / from.height);
+        this._blit(this.bloomUpMat, this.bloomRT[i - 1], false);
+      }
+    }
+
+    // --- 8. composite -------------------------------------------------------
+    this.compositeMat.uniforms.tDiffuse.value = src.texture;
+    this.compositeMat.uniforms.uExposure.value = r.toneMappingExposure * s.exposureTrim;
+    this.compositeMat.uniforms.uBloom.value =
+      (s.bloom.enabled && this._enabled.bloom) ? s.bloom.strength : 0;
+    this._blit(this.compositeMat, this.ldrA);
+
+    // --- 9/10. SMAA + finish ------------------------------------------------
+    let ldr = this.ldrA;
+    if (this.smaaPass.enabled) {
+      this.smaaPass.renderToScreen = false;
+      this.smaaPass.render(r, this.ldrB, this.ldrA);
+      ldr = this.ldrB;
+    }
+    this.finishMat.uniforms.tDiffuse.value = ldr.texture;
+    this.finishMat.uniforms.uTime.value = this.time;
+    this.finishMat.uniforms.uGrainScale.value =
+      THREE.MathUtils.clamp(0.85 / Math.max(r.toneMappingExposure * s.exposureTrim, 0.05), 0.5, 2.0);
+    this._blit(this.finishMat, prevTarget ?? null);
+
+    // --- restore ------------------------------------------------------------
+    if (taaOn) {
+      cam.projectionMatrix.copy(this._unjitteredProj);
+      cam.projectionMatrixInverse.copy(this._unjitteredProj).invert();
+    }
+    this._prevViewProj.copy(this._currViewProj);
+    r.setRenderTarget(prevTarget);
+    r.autoClear = prevAutoClear;
+  }
+
+  _blit(material, target, clear = true) {
+    const r = this.renderer;
+    r.setRenderTarget(target);
+    if (clear) r.clear(true, false, false);
+    this.quad.material = material;
+    this.quad.render(r);
+  }
+
+  dispose() {
+    this.quad.dispose();
+    for (const m of this._gbMaterials.values()) m.dispose();
+    this._gbMaterials.clear();
+    const targets = [this.gbuffer, this.sceneRT, this.hdrA, this.hdrB, ...this.history,
+      this.cocRT, this.bokehRT, this.tileRTx, this.tileRT, this.neighbourRT,
+      ...this.bloomRT, this.ldrA, this.ldrB];
+    for (const t of targets) t.dispose();
+    this.aoPass.dispose();
+    this.smaaPass.dispose();
+    this.lut.dispose();
+    this.dirt.dispose();
+  }
+}

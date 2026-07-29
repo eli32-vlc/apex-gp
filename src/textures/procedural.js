@@ -1,0 +1,839 @@
+/**
+ * APEX GP — shared procedural texture library.
+ *
+ * EVERYTHING in the game is generated here; there are no downloaded assets.
+ * All generators are deterministic (seeded through `src/core/rng.js`) and
+ * memoised, so calling `asphalt()` from five modules costs one bake.
+ *
+ * ---------------------------------------------------------------------------
+ * THE MATERIAL-MAPS CONTRACT
+ * ---------------------------------------------------------------------------
+ * Surface generators return a `MaterialMaps` object:
+ *
+ *   {
+ *     map:          THREE.DataTexture   // albedo, SRGBColorSpace
+ *     normalMap:    THREE.DataTexture   // tangent-space normal, NoColorSpace
+ *     ormMap:       THREE.DataTexture   // R=AO  G=roughness  B=metalness
+ *     aoMap:        === ormMap          // (glTF ORM packing — one texture,
+ *     roughnessMap: === ormMap          //  three slots, one sampler)
+ *     metalnessMap: === ormMap
+ *     normalScale:  THREE.Vector2
+ *     size:         number              // pixels per side
+ *     worldSize:    number              // metres the texture covers at repeat=1
+ *   }
+ *
+ * Feed it straight into a standard/physical material:
+ *
+ *   const m = asphalt();
+ *   const mat = new THREE.MeshStandardMaterial({ ...mapsToMaterial(m) });
+ *   setRepeat(m, 12, 12);   // mutates the shared textures — see below
+ *
+ * TILING RULE: the textures are SHARED between callers, so `texture.repeat` is
+ * shared too. If you need a different tiling, call `cloneMaps(maps)` first (a
+ * cheap Texture clone that reuses the same GPU image) and set repeat on the
+ * clone. `setRepeat` is only safe on a clone or on a generator result you
+ * requested with a unique `key` option.
+ *
+ * Sprite/decal generators (`crowdSprite`, `decalAtlas`, `smokeSprite`, ...)
+ * return a single THREE.Texture instead, documented per function.
+ *
+ * All noise tiles seamlessly: u,v are treated as periodic in [0,1).
+ */
+
+import * as THREE from 'three';
+import { fbm, ridged, worley, makeRng, hashSeed, clamp, lerp, smoothstep } from '../core/rng.js';
+
+// ---------------------------------------------------------------------------
+// Infrastructure
+// ---------------------------------------------------------------------------
+
+const _cache = new Map();
+let _anisotropy = 8;
+
+/** Called once by the engine after the renderer exists. */
+export function setTextureAnisotropy(a) {
+  _anisotropy = a;
+  for (const v of _cache.values()) {
+    if (v && v.isTexture) v.anisotropy = a;
+    else if (v && v.map) { v.map.anisotropy = a; v.normalMap.anisotropy = a; v.ormMap.anisotropy = a; }
+  }
+}
+
+function cached(key, make) {
+  let v = _cache.get(key);
+  if (v === undefined) { v = make(); _cache.set(key, v); }
+  return v;
+}
+
+/** Free every baked texture. Only the engine teardown should call this. */
+export function disposeAll() {
+  for (const v of _cache.values()) {
+    if (v && v.isTexture) v.dispose();
+    else if (v && v.map) { v.map.dispose(); v.normalMap.dispose(); v.ormMap.dispose(); }
+  }
+  _cache.clear();
+}
+
+function dataTexture(bytes, size, colorSpace) {
+  const t = new THREE.DataTexture(bytes, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.colorSpace = colorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true;
+  t.anisotropy = _anisotropy;
+  t.needsUpdate = true;
+  return t;
+}
+
+/** sRGB byte from a 0..1 linear-ish authoring value (we author perceptually). */
+const b = (v) => clamp(Math.round(v * 255), 0, 255);
+
+/**
+ * Bakes one surface. `fn(u, v, out)` fills `out`:
+ *   out.r/g/b  albedo 0..1 (perceptual/sRGB)
+ *   out.h      height 0..1 (drives the normal map)
+ *   out.ao     ambient occlusion 0..1 (1 = open)
+ *   out.rough  roughness 0..1
+ *   out.metal  metalness 0..1
+ */
+function bakeSurface(size, normalStrength, worldSize, fn) {
+  const albedo = new Uint8Array(size * size * 4);
+  const orm = new Uint8Array(size * size * 4);
+  const height = new Float32Array(size * size);
+  const out = { r: 0.5, g: 0.5, b: 0.5, h: 0.5, ao: 1, rough: 0.8, metal: 0 };
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      out.r = out.g = out.b = 0.5; out.h = 0.5; out.ao = 1; out.rough = 0.8; out.metal = 0;
+      fn(u, v, out);
+      const i = (y * size + x) * 4;
+      albedo[i] = b(out.r); albedo[i + 1] = b(out.g); albedo[i + 2] = b(out.b); albedo[i + 3] = 255;
+      orm[i] = b(out.ao); orm[i + 1] = b(out.rough); orm[i + 2] = b(out.metal); orm[i + 3] = 255;
+      height[y * size + x] = out.h;
+    }
+  }
+  return {
+    map: dataTexture(albedo, size, THREE.SRGBColorSpace),
+    normalMap: normalFromHeight(height, size, normalStrength),
+    ormMap: dataTexture(orm, size, THREE.NoColorSpace),
+    size,
+    worldSize,
+    normalScale: new THREE.Vector2(1, 1),
+    get aoMap() { return this.ormMap; },
+    get roughnessMap() { return this.ormMap; },
+    get metalnessMap() { return this.ormMap; },
+  };
+}
+
+/** Sobel height -> tangent-space normal map (OpenGL +Y convention). */
+function normalFromHeight(h, size, strength = 2) {
+  const px = new Uint8Array(size * size * 4);
+  const at = (x, y) => h[(((y % size) + size) % size) * size + (((x % size) + size) % size)];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx =
+        (at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1)) -
+        (at(x - 1, y - 1) + 2 * at(x - 1, y) + at(x - 1, y + 1));
+      const dy =
+        (at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1)) -
+        (at(x - 1, y - 1) + 2 * at(x, y - 1) + at(x + 1, y - 1));
+      let nx = -dx * strength, ny = -dy * strength, nz = 1;
+      const inv = 1 / Math.hypot(nx, ny, nz);
+      nx *= inv; ny *= inv; nz *= inv;
+      const i = (y * size + x) * 4;
+      px[i] = b(nx * 0.5 + 0.5); px[i + 1] = b(ny * 0.5 + 0.5); px[i + 2] = b(nz * 0.5 + 0.5); px[i + 3] = 255;
+    }
+  }
+  return dataTexture(px, size, THREE.NoColorSpace);
+}
+
+/** Spread a MaterialMaps into MeshStandardMaterial constructor args. */
+export function mapsToMaterial(m, extra = {}) {
+  return {
+    map: m.map,
+    normalMap: m.normalMap,
+    normalScale: m.normalScale.clone(),
+    aoMap: m.ormMap,
+    roughnessMap: m.ormMap,
+    metalnessMap: m.ormMap,
+    roughness: 1,
+    metalness: 1,
+    ...extra,
+  };
+}
+
+/** Set tiling on every map of a MaterialMaps (mutates shared textures). */
+export function setRepeat(m, x, y = x) {
+  m.map.repeat.set(x, y);
+  m.normalMap.repeat.set(x, y);
+  m.ormMap.repeat.set(x, y);
+  return m;
+}
+
+/** Tiling derived from world extent, using the generator's declared worldSize. */
+export function repeatForMetres(m, widthM, lengthM) {
+  return setRepeat(m, widthM / m.worldSize, lengthM / m.worldSize);
+}
+
+/** Cheap clone: new Texture objects sharing the same GPU upload. */
+export function cloneMaps(m) {
+  const c = {
+    map: m.map.clone(),
+    normalMap: m.normalMap.clone(),
+    ormMap: m.ormMap.clone(),
+    size: m.size,
+    worldSize: m.worldSize,
+    normalScale: m.normalScale.clone(),
+    get aoMap() { return this.ormMap; },
+    get roughnessMap() { return this.ormMap; },
+    get metalnessMap() { return this.ormMap; },
+  };
+  c.map.needsUpdate = c.normalMap.needsUpdate = c.ormMap.needsUpdate = true;
+  return c;
+}
+
+// ---------------------------------------------------------------------------
+// Surfaces
+// ---------------------------------------------------------------------------
+
+/**
+ * Race-surface asphalt. 4 m of world per tile.
+ * @param {{size?:number, wear?:number, coarse?:number, key?:string}} o
+ */
+export function asphalt(o = {}) {
+  const { size = 1024, wear = 0.45, coarse = 1 } = o;
+  return cached(o.key ?? `asphalt:${size}:${wear}:${coarse}`, () =>
+    bakeSurface(size, 1.6, 4, (u, v, t) => {
+      // Aggregate: two scales of cellular chipping over a bitumen matrix.
+      const stone = 1 - worley(u, v, Math.round(48 * coarse), 11);
+      const fine = 1 - worley(u * 2 % 1, v * 2 % 1, Math.round(96 * coarse), 23);
+      const grit = fbm(u, v, { freq: 160, octaves: 3, seed: 41 });
+      const patch = fbm(u, v, { freq: 3, octaves: 4, seed: 5 });
+      // Tight band: ridged noise peaks along thin ridges, which is what a
+      // repaired tar seam actually looks like. Widen it and it reads as blotches.
+      const seam = smoothstep(0.986, 0.999, ridged(u, v, { freq: 4, octaves: 3, seed: 77 }));
+
+      const agg = clamp(stone * 0.75 + fine * 0.35, 0, 1);
+      let l = 0.085 + agg * 0.085 + grit * 0.05 + patch * 0.05;
+      l = lerp(l, l * 1.35, wear * smoothstep(0.4, 0.9, patch)); // sun-bleached patches
+      l = lerp(l, 0.062, seam);                                  // fresh tar seams
+      t.r = l * 1.02; t.g = l; t.b = l * 1.06;
+
+      t.h = agg * 0.6 + grit * 0.25 + patch * 0.15 - seam * 0.35;
+      t.ao = 1 - (1 - stone) * 0.35 - seam * 0.15;
+      t.rough = clamp(0.94 - agg * 0.18 - wear * 0.06 * patch + seam * -0.25, 0.3, 1);
+      t.metal = 0;
+    })
+  );
+}
+
+/** Twill-weave carbon fibre. 0.25 m per tile (tow pitch reads correctly). */
+export function carbonFibre(o = {}) {
+  const { size = 512, tows = 12, tint = 0.0 } = o;
+  return cached(o.key ?? `carbon:${size}:${tows}:${tint}`, () =>
+    bakeSurface(size, 1.1, 0.25, (u, v, t) => {
+      const su = u * tows, sv = v * tows;
+      const cu = Math.floor(su), cv = Math.floor(sv);
+      const fu = su - cu, fv = sv - cv;
+      // 2x2 twill: the warp floats over two picks then under two.
+      const over = ((cu + cv) & 2) === 0;
+      const along = over ? fv : fu;      // along-tow coordinate
+      const across = over ? fu : fv;     // across-tow coordinate
+      const bulge = Math.sin(Math.PI * clamp(across, 0, 1));
+      // Fibre filaments run along the tow.
+      const fil = fbm(over ? u : v, over ? v * 0.06 : u * 0.06, { freq: 220, octaves: 2, seed: 9 });
+      const shade = 0.045 + bulge * 0.055 + fil * 0.03;
+      t.r = shade * (1 + tint * 0.8); t.g = shade; t.b = shade * (1 + tint * 0.2 + 0.10);
+      t.h = bulge * 0.8 + fil * 0.08 + (over ? 0.12 : 0);
+      t.ao = 0.55 + bulge * 0.45;
+      // Anisotropic-ish: smoother along the filament, rougher at tow edges.
+      t.rough = clamp(0.26 + (1 - bulge) * 0.26 + fil * 0.05, 0.15, 0.75);
+      t.metal = 0.0;
+      void along;
+    })
+  );
+}
+
+/** Tyre rubber — matte, granular, faint mould flow lines. 0.5 m per tile. */
+export function rubber(o = {}) {
+  const { size = 512, scuff = 0.3 } = o;
+  return cached(o.key ?? `rubber:${size}:${scuff}`, () =>
+    bakeSurface(size, 1.0, 0.5, (u, v, t) => {
+      const grain = fbm(u, v, { freq: 140, octaves: 3, seed: 31 });
+      const blotch = fbm(u, v, { freq: 6, octaves: 4, seed: 57 });
+      const flow = Math.abs(Math.sin((v + fbm(u, v, { freq: 8, seed: 3 }) * 0.1) * Math.PI * 60));
+      const l = 0.032 + grain * 0.022 + blotch * 0.018 + flow * 0.006;
+      t.r = l; t.g = l * 0.99; t.b = l * 1.02;
+      t.h = grain * 0.5 + flow * 0.2 + blotch * 0.3;
+      t.ao = 0.85 + grain * 0.15;
+      t.rough = clamp(0.86 - blotch * scuff * 0.35 + grain * 0.06, 0.35, 1);
+      t.metal = 0;
+    })
+  );
+}
+
+/** Brushed / machined metal for rims, uprights, wishbone hardware. 0.3 m tile. */
+export function brushedMetal(o = {}) {
+  const { size = 512, roughBase = 0.28, anisotropy = 1 } = o;
+  return cached(o.key ?? `metal:${size}:${roughBase}:${anisotropy}`, () =>
+    bakeSurface(size, 0.6, 0.3, (u, v, t) => {
+      const streak = fbm(u, v * 0.02, { freq: 300, octaves: 3, seed: 13 });
+      const macro = fbm(u, v, { freq: 5, octaves: 3, seed: 71 });
+      const l = 0.62 + streak * 0.14 + macro * 0.06;
+      t.r = l; t.g = l * 0.995; t.b = l * 0.98;
+      t.h = streak * 0.6 + macro * 0.4;
+      t.ao = 1;
+      t.rough = clamp(roughBase + streak * 0.22 * anisotropy + macro * 0.08, 0.05, 0.9);
+      t.metal = 1;
+    })
+  );
+}
+
+/** Poured/precast concrete for walls, pit buildings, run-off. 2 m tile. */
+export function concrete(o = {}) {
+  const { size = 512, stain = 0.5 } = o;
+  return cached(o.key ?? `concrete:${size}:${stain}`, () =>
+    bakeSurface(size, 1.0, 2, (u, v, t) => {
+      const pits = 1 - worley(u, v, 40, 19);
+      const macro = fbm(u, v, { freq: 4, octaves: 5, seed: 61 });
+      const grime = fbm(u * 0.5, v * 3, { freq: 6, octaves: 4, seed: 83 });
+      let l = 0.46 + macro * 0.14 - pits * 0.16;
+      l = lerp(l, l * 0.72, stain * smoothstep(0.55, 0.95, grime));
+      t.r = l * 1.01; t.g = l; t.b = l * 0.96;
+      t.h = macro * 0.5 - pits * 0.5 + 0.5;
+      t.ao = 1 - pits * 0.5;
+      t.rough = clamp(0.88 - macro * 0.1 + pits * 0.08, 0.5, 1);
+      t.metal = 0;
+    })
+  );
+}
+
+/** Mown circuit grass with clumping and dry patches. 3 m tile. */
+export function grass(o = {}) {
+  const { size = 512, dry = 0.25 } = o;
+  return cached(o.key ?? `grass:${size}:${dry}`, () =>
+    bakeSurface(size, 1.4, 3, (u, v, t) => {
+      const blades = fbm(u, v, { freq: 190, octaves: 3, seed: 101 });
+      const clump = fbm(u, v, { freq: 9, octaves: 4, seed: 113 });
+      const macro = fbm(u, v, { freq: 2.5, octaves: 3, seed: 127 });
+      const dryness = clamp(dry + macro * 0.5 - 0.2, 0, 1);
+      const g = 0.20 + clump * 0.16 + blades * 0.10;
+      t.r = lerp(g * 0.42, g * 0.95, dryness);
+      t.g = lerp(g * 1.05, g * 0.88, dryness * 0.5);
+      t.b = lerp(g * 0.26, g * 0.42, dryness);
+      t.h = blades * 0.6 + clump * 0.4;
+      t.ao = 0.7 + clump * 0.3;
+      t.rough = clamp(0.92 - clump * 0.08, 0.6, 1);
+      t.metal = 0;
+    })
+  );
+}
+
+/** Run-off gravel trap. 1.5 m tile. */
+export function gravel(o = {}) {
+  const { size = 512 } = o;
+  return cached(o.key ?? `gravel:${size}`, () =>
+    bakeSurface(size, 2.6, 1.5, (u, v, t) => {
+      const s1 = 1 - worley(u, v, 26, 5);
+      const s2 = 1 - worley(u, v, 55, 17);
+      const s3 = fbm(u, v, { freq: 150, octaves: 2, seed: 29 });
+      const stone = clamp(s1 * 0.7 + s2 * 0.45, 0, 1);
+      const l = 0.34 + stone * 0.24 + s3 * 0.06;
+      t.r = l * 1.06; t.g = l; t.b = l * 0.86;
+      t.h = stone * 0.85 + s3 * 0.15;
+      t.ao = 0.5 + stone * 0.5;
+      t.rough = clamp(0.9 - stone * 0.12, 0.6, 1);
+      t.metal = 0;
+    })
+  );
+}
+
+/** Painted track line — worn white paint over asphalt. 2 m tile, U across. */
+export function paintedLine(o = {}) {
+  const { size = 256, colour = [0.92, 0.92, 0.90], wear = 0.35 } = o;
+  return cached(o.key ?? `line:${size}:${colour.join()}:${wear}`, () =>
+    bakeSurface(size, 0.8, 2, (u, v, t) => {
+      const chip = fbm(u, v, { freq: 40, octaves: 4, seed: 137 });
+      const grit = fbm(u, v, { freq: 200, octaves: 2, seed: 151 });
+      const worn = smoothstep(0.45, 0.8, chip) * wear;
+      const l = 1 - worn * 0.65;
+      t.r = colour[0] * l * (0.94 + grit * 0.1);
+      t.g = colour[1] * l * (0.94 + grit * 0.1);
+      t.b = colour[2] * l * (0.94 + grit * 0.1);
+      t.h = 0.6 - worn * 0.4 + grit * 0.1;
+      t.ao = 1 - worn * 0.2;
+      t.rough = clamp(0.55 + worn * 0.35 + grit * 0.08, 0.3, 1);
+      t.metal = 0;
+    })
+  );
+}
+
+/**
+ * Kerb ("sausage"/serrated) stripe. U runs ALONG the kerb: stripes alternate
+ * with u. 4 m per tile = 8 half-metre blocks. Height encodes the ribs.
+ */
+export function kerbStripe(o = {}) {
+  const { size = 512, a = [0.72, 0.10, 0.12], c = [0.90, 0.90, 0.88], blocks = 8, ribs = 1 } = o;
+  return cached(o.key ?? `kerb:${size}:${a.join()}:${c.join()}:${blocks}:${ribs}`, () =>
+    bakeSurface(size, 2.2, 4, (u, v, t) => {
+      const band = Math.floor(u * blocks);
+      const red = (band & 1) === 0;
+      const col = red ? a : c;
+      const grime = fbm(u, v, { freq: 12, octaves: 4, seed: 173 });
+      const grit = fbm(u, v, { freq: 180, octaves: 2, seed: 191 });
+      const rubberMark = smoothstep(0.55, 0.95, fbm(u * 0.7, v, { freq: 7, octaves: 3, seed: 199 }));
+      // Transverse ribs so the kerb reads as a real casting under grazing light.
+      const rib = ribs ? Math.pow(Math.abs(Math.sin(u * Math.PI * blocks * 3)), 0.6) : 0.5;
+      const edge = smoothstep(0.0, 0.06, v) * smoothstep(0.0, 0.10, 1 - v);
+      let l = 0.85 + grit * 0.12 - grime * 0.18;
+      l *= lerp(1, 0.55, rubberMark * 0.8);
+      t.r = col[0] * l; t.g = col[1] * l; t.b = col[2] * l;
+      t.h = rib * 0.55 + edge * 0.3 + grit * 0.15;
+      t.ao = 0.6 + rib * 0.4 * edge;
+      t.rough = clamp(0.62 + grime * 0.25 + rubberMark * 0.1, 0.35, 1);
+      t.metal = 0;
+    })
+  );
+}
+
+/** Woven fabric for team kit, garage banners, marshal flags, awnings. 1 m tile. */
+export function fabric(o = {}) {
+  const { size = 256, colour = [0.8, 0.8, 0.82] } = o;
+  return cached(o.key ?? `fabric:${size}:${colour.join()}`, () =>
+    bakeSurface(size, 0.9, 1, (u, v, t) => {
+      const wu = Math.abs(Math.sin(u * Math.PI * 90));
+      const wv = Math.abs(Math.sin(v * Math.PI * 90));
+      const weave = (wu + wv) * 0.5;
+      const fuzz = fbm(u, v, { freq: 120, octaves: 2, seed: 211 });
+      const l = 0.78 + weave * 0.2 + fuzz * 0.1;
+      t.r = colour[0] * l; t.g = colour[1] * l; t.b = colour[2] * l;
+      t.h = weave * 0.7 + fuzz * 0.3;
+      t.ao = 0.7 + weave * 0.3;
+      t.rough = clamp(0.9 - weave * 0.06, 0.6, 1);
+      t.metal = 0;
+    })
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Sprites & atlases (single RGBA textures, sRGB, with alpha)
+// ---------------------------------------------------------------------------
+
+function canvas2d(w, h) {
+  const c = typeof OffscreenCanvas !== 'undefined'
+    ? new OffscreenCanvas(w, h)
+    : Object.assign(document.createElement('canvas'), { width: w, height: h });
+  c.width = w; c.height = h;
+  return { c, x: c.getContext('2d', { willReadFrequently: false }) };
+}
+
+function canvasTexture(c, { srgb = true, repeat = false, mips = true } = {}) {
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  t.wrapS = t.wrapT = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+  t.generateMipmaps = mips;
+  t.minFilter = mips ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  t.anisotropy = _anisotropy;
+  t.needsUpdate = true;
+  return t;
+}
+
+/**
+ * Grandstand crowd atlas: `cols x rows` seated/standing spectator silhouettes,
+ * each cell transparent outside the figure. Use with an InstancedMesh of quads
+ * and per-instance UV offset (see `crowdSpriteUV`).
+ * Returns THREE.Texture (RGBA, sRGB, transparent).
+ */
+export const CROWD_COLS = 8;
+export const CROWD_ROWS = 4;
+
+export function crowdSprite(o = {}) {
+  const { cell = 64 } = o;
+  return cached(`crowd:${cell}`, () => {
+    const W = cell * CROWD_COLS, H = cell * CROWD_ROWS;
+    const { c, x } = canvas2d(W, H);
+    x.clearRect(0, 0, W, H);
+    const rng = makeRng(hashSeed('crowd'));
+    const shirts = ['#d92b2b', '#f2f2f2', '#1f4fd8', '#f5c518', '#18a558', '#ff7a1a', '#8e2de2', '#111823', '#00b3c8', '#e8e2d0'];
+    const skins = ['#f0c8a0', '#d8a074', '#a86b45', '#6b4326', '#f7d9bd'];
+    for (let r = 0; r < CROWD_ROWS; r++) {
+      for (let cix = 0; cix < CROWD_COLS; cix++) {
+        const ox = cix * cell, oy = r * cell;
+        const shirt = rng.pick(shirts), skin = rng.pick(skins);
+        const cx = ox + cell * 0.5;
+        const lean = rng.range(-0.06, 0.06) * cell;
+        const armsUp = rng() < 0.28;
+        // torso
+        x.fillStyle = shirt;
+        x.beginPath();
+        x.moveTo(cx - cell * 0.20 + lean, oy + cell * 0.42);
+        x.lineTo(cx + cell * 0.20 + lean, oy + cell * 0.42);
+        x.lineTo(cx + cell * 0.26, oy + cell * 0.98);
+        x.lineTo(cx - cell * 0.26, oy + cell * 0.98);
+        x.closePath();
+        x.fill();
+        // arms
+        x.strokeStyle = shirt;
+        x.lineWidth = cell * 0.11;
+        x.lineCap = 'round';
+        x.beginPath();
+        if (armsUp) {
+          x.moveTo(cx - cell * 0.18, oy + cell * 0.5); x.lineTo(cx - cell * 0.30, oy + cell * 0.18);
+          x.moveTo(cx + cell * 0.18, oy + cell * 0.5); x.lineTo(cx + cell * 0.30, oy + cell * 0.18);
+        } else {
+          x.moveTo(cx - cell * 0.20, oy + cell * 0.48); x.lineTo(cx - cell * 0.30, oy + cell * 0.80);
+          x.moveTo(cx + cell * 0.20, oy + cell * 0.48); x.lineTo(cx + cell * 0.30, oy + cell * 0.80);
+        }
+        x.stroke();
+        // head
+        x.fillStyle = skin;
+        x.beginPath();
+        x.arc(cx + lean, oy + cell * 0.30, cell * 0.145, 0, Math.PI * 2);
+        x.fill();
+        // cap / hair
+        x.fillStyle = rng() < 0.5 ? shirt : '#2a2f38';
+        x.beginPath();
+        x.arc(cx + lean, oy + cell * 0.28, cell * 0.15, Math.PI, Math.PI * 2);
+        x.fill();
+      }
+    }
+    return canvasTexture(c);
+  });
+}
+
+/** UV offset+scale for crowd atlas cell `i` (wraps). */
+export function crowdSpriteUV(i) {
+  const n = CROWD_COLS * CROWD_ROWS;
+  const k = ((i % n) + n) % n;
+  return {
+    offset: new THREE.Vector2((k % CROWD_COLS) / CROWD_COLS, 1 - Math.floor(k / CROWD_COLS + 1) / CROWD_ROWS),
+    scale: new THREE.Vector2(1 / CROWD_COLS, 1 / CROWD_ROWS),
+  };
+}
+
+/**
+ * Sponsor / marking decal atlas — a 4x4 grid of transparent wordmarks and
+ * marks used by liveries, barriers and trackside boards.
+ * Look up a cell rect with `decalAtlasUV(name)`.
+ */
+export const DECAL_NAMES = [
+  'apex', 'volt', 'nitron', 'kappa',
+  'orbit', 'zenith', 'hydra', 'quantum',
+  'tyreLogo', 'fia', 'drs', 'pirelli',
+  'arrowL', 'arrowR', 'chevron', 'star',
+];
+const DECAL_GRID = 4;
+
+export function decalAtlas(o = {}) {
+  const { cell = 256 } = o;
+  return cached(`decals:${cell}`, () => {
+    const S = cell * DECAL_GRID;
+    const { c, x } = canvas2d(S, S);
+    x.clearRect(0, 0, S, S);
+    const draw = (i, fn) => {
+      x.save();
+      x.translate((i % DECAL_GRID) * cell, Math.floor(i / DECAL_GRID) * cell);
+      x.beginPath(); x.rect(0, 0, cell, cell); x.clip();
+      fn(x, cell);
+      x.restore();
+    };
+    const word = (ctx, s, text, colour, weight = 900, italic = false, spacing = 0.04) => {
+      ctx.fillStyle = colour;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.letterSpacing = `${Math.round(s * spacing)}px`;
+      ctx.font = `${italic ? 'italic ' : ''}${weight} ${Math.round(s * 0.30)}px Helvetica, Arial, sans-serif`;
+      ctx.fillText(text, s * 0.5, s * 0.5);
+    };
+    draw(0, (ctx, s) => word(ctx, s, 'APEX', '#ffffff', 900, true, 0.02));
+    draw(1, (ctx, s) => {
+      word(ctx, s, 'VOLT', '#ffffff');
+      ctx.strokeStyle = '#ffd400'; ctx.lineWidth = s * 0.035;
+      ctx.beginPath(); ctx.moveTo(s * 0.18, s * 0.70); ctx.lineTo(s * 0.82, s * 0.70); ctx.stroke();
+    });
+    draw(2, (ctx, s) => word(ctx, s, 'NITRON', '#ffffff', 800, true, 0.0));
+    draw(3, (ctx, s) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 ${Math.round(s * 0.5)}px Helvetica, Arial, sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('K', s * 0.34, s * 0.5);
+      word(ctx, s, '', '#fff');
+      ctx.font = `700 ${Math.round(s * 0.2)}px Helvetica, Arial, sans-serif`;
+      ctx.fillText('APPA', s * 0.64, s * 0.54);
+    });
+    draw(4, (ctx, s) => {
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = s * 0.05;
+      ctx.beginPath(); ctx.ellipse(s * 0.5, s * 0.5, s * 0.34, s * 0.16, -0.5, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(s * 0.5, s * 0.5, s * 0.11, 0, Math.PI * 2); ctx.fill();
+    });
+    draw(5, (ctx, s) => word(ctx, s, 'ZENITH', '#ffffff', 300, false, 0.10));
+    draw(6, (ctx, s) => word(ctx, s, 'HYDRA', '#ffffff', 900, false, 0.0));
+    draw(7, (ctx, s) => word(ctx, s, 'QUANTUM', '#ffffff', 600, false, 0.02));
+    draw(8, (ctx, s) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `900 ${Math.round(s * 0.26)}px Helvetica, Arial, sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('APEX', s * 0.5, s * 0.38);
+      ctx.fillStyle = '#e10600';
+      ctx.fillText('P ZERO', s * 0.5, s * 0.66);
+    });
+    draw(9, (ctx, s) => word(ctx, s, 'FIA', '#ffffff', 800, false, 0.06));
+    draw(10, (ctx, s) => word(ctx, s, 'DRS', '#00e05a', 900, false, 0.06));
+    draw(11, (ctx, s) => word(ctx, s, 'SOFT', '#e10600', 900, false, 0.05));
+    draw(12, (ctx, s) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.moveTo(s * 0.75, s * 0.2); ctx.lineTo(s * 0.25, s * 0.5); ctx.lineTo(s * 0.75, s * 0.8); ctx.closePath(); ctx.fill();
+    });
+    draw(13, (ctx, s) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.moveTo(s * 0.25, s * 0.2); ctx.lineTo(s * 0.75, s * 0.5); ctx.lineTo(s * 0.25, s * 0.8); ctx.closePath(); ctx.fill();
+    });
+    draw(14, (ctx, s) => {
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = s * 0.12; ctx.lineJoin = 'miter';
+      ctx.beginPath(); ctx.moveTo(s * 0.2, s * 0.7); ctx.lineTo(s * 0.5, s * 0.3); ctx.lineTo(s * 0.8, s * 0.7); ctx.stroke();
+    });
+    draw(15, (ctx, s) => {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+        const r = i % 2 ? s * 0.16 : s * 0.38;
+        ctx[i ? 'lineTo' : 'moveTo'](s * 0.5 + Math.cos(a) * r, s * 0.5 + Math.sin(a) * r);
+      }
+      ctx.closePath(); ctx.fill();
+    });
+    return canvasTexture(c);
+  });
+}
+
+/** `{ offset: Vector2, scale: Vector2 }` for a named decal cell. */
+export function decalAtlasUV(name) {
+  const i = Math.max(0, DECAL_NAMES.indexOf(name));
+  const s = 1 / DECAL_GRID;
+  return {
+    offset: new THREE.Vector2((i % DECAL_GRID) * s, 1 - (Math.floor(i / DECAL_GRID) + 1) * s),
+    scale: new THREE.Vector2(s, s),
+  };
+}
+
+/** Soft radial alpha blob — tyre smoke, dust, spray. Greyscale RGBA. */
+export function smokeSprite(o = {}) {
+  const { size = 256, wisp = 1 } = o;
+  return cached(`smoke:${size}:${wisp}`, () => {
+    const px = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const u = (x + 0.5) / size - 0.5, v = (y + 0.5) / size - 0.5;
+        const r = Math.hypot(u, v) * 2;
+        const n = fbm(x / size, y / size, { freq: 6, octaves: 5, seed: 307 });
+        let a = smoothstep(1.0, 0.15, r);
+        a *= lerp(1, 0.35 + n * 0.9, wisp);
+        const i = (y * size + x) * 4;
+        const l = b(0.75 + n * 0.25);
+        px[i] = l; px[i + 1] = l; px[i + 2] = l;
+        px[i + 3] = b(clamp(a, 0, 1));
+      }
+    }
+    const t = dataTexture(px, size, THREE.SRGBColorSpace);
+    t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+    return t;
+  });
+}
+
+/** Hot-white streak used for sparks and small debris. */
+export function sparkSprite(o = {}) {
+  const { size = 64 } = o;
+  return cached(`spark:${size}`, () => {
+    const px = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const u = (x + 0.5) / size - 0.5, v = (y + 0.5) / size - 0.5;
+        const d = Math.hypot(u * 1.0, v * 3.2) * 2;
+        const a = Math.pow(clamp(1 - d, 0, 1), 1.6);
+        const i = (y * size + x) * 4;
+        px[i] = 255; px[i + 1] = b(0.72 + a * 0.28); px[i + 2] = b(0.30 + a * 0.5);
+        px[i + 3] = b(a);
+      }
+    }
+    const t = dataTexture(px, size, THREE.SRGBColorSpace);
+    t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+    return t;
+  });
+}
+
+/** Lens-flare / bloom ghost element: soft disc with a chromatic ring. */
+export function flareSprite(o = {}) {
+  const { size = 128, ring = 0.55 } = o;
+  return cached(`flare:${size}:${ring}`, () => {
+    const px = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const u = (x + 0.5) / size - 0.5, v = (y + 0.5) / size - 0.5;
+        const r = Math.hypot(u, v) * 2;
+        const core = Math.pow(clamp(1 - r, 0, 1), 3);
+        const rim = Math.exp(-Math.pow((r - ring) * 9, 2));
+        const i = (y * size + x) * 4;
+        px[i] = b(core + rim * 0.9);
+        px[i + 1] = b(core * 0.9 + rim * 0.55);
+        px[i + 2] = b(core * 0.8 + rim * 0.25);
+        px[i + 3] = b(clamp(core + rim * 0.8, 0, 1));
+      }
+    }
+    const t = dataTexture(px, size, THREE.SRGBColorSpace);
+    t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+    return t;
+  });
+}
+
+/** Tree/foliage billboard card (RGBA, alpha-tested). */
+export function foliageSprite(o = {}) {
+  const { size = 256, hue = 0.28 } = o;
+  return cached(`foliage:${size}:${hue}`, () => {
+    const px = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const u = (x + 0.5) / size, v = (y + 0.5) / size;
+        const r = Math.hypot((u - 0.5) * 2.05, (v - 0.44) * 1.85);
+        const n = fbm(u, v, { freq: 14, octaves: 4, seed: 401 });
+        const n2 = fbm(u, v, { freq: 60, octaves: 3, seed: 409 });
+        const a = smoothstep(1.05, 0.55, r + (n - 0.5) * 0.75) > 0.5 && n2 > 0.36 ? 1 : 0;
+        const shade = 0.30 + n * 0.5 + n2 * 0.2 - v * 0.15;
+        const i = (y * size + x) * 4;
+        px[i] = b(shade * (0.30 + hue * 0.5));
+        px[i + 1] = b(shade * 0.72);
+        px[i + 2] = b(shade * 0.26);
+        px[i + 3] = a * 255;
+      }
+    }
+    const t = dataTexture(px, size, THREE.SRGBColorSpace);
+    t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+    return t;
+  });
+}
+
+export const COMPOUND_COLOURS = {
+  soft: '#e10600',
+  medium: '#f5d000',
+  hard: '#efefef',
+  inter: '#2fbf3f',
+  wet: '#1d6fe0',
+};
+
+/**
+ * FULL TYRE PROFILE MAP — designed for a lathed tyre (car/wheels.js).
+ *   u = around the circumference (repeats)
+ *   v = across the profile: 0 = inner bead, 0.5 = tread crown, 1 = outer bead
+ * Sidewall lettering, the compound colour band and (for wet compounds) tread
+ * grooves are all baked in the correct places.
+ * @param {{compound?:keyof COMPOUND_COLOURS, size?:number, repeats?:number, wear?:number}} o
+ * @returns {THREE.CanvasTexture} sRGB
+ */
+export function tyreProfileMap(o = {}) {
+  const { compound = 'soft', size = 1024, repeats = 5 } = o;
+  return cached(`tyremap:${compound}:${size}:${repeats}`, () => {
+    const H = size, W = size;
+    const { c, x } = canvas2d(W, H);
+    const Y = (v) => (1 - v) * H;   // texture v -> canvas y (three flips Y)
+
+    x.fillStyle = '#0d0d0f';
+    x.fillRect(0, 0, W, H);
+
+    // Slightly lighter, scrubbed tread band across the crown.
+    const treadGrad = x.createLinearGradient(0, Y(0.78), 0, Y(0.22));
+    treadGrad.addColorStop(0, '#0a0a0b');
+    treadGrad.addColorStop(0.5, '#1a1a1c');
+    treadGrad.addColorStop(1, '#0a0a0b');
+    x.fillStyle = treadGrad;
+    x.fillRect(0, Y(0.78), W, Y(0.22) - Y(0.78));
+
+    // Compound colour band on both sidewalls.
+    const band = COMPOUND_COLOURS[compound] ?? '#e10600';
+    x.fillStyle = band;
+    x.fillRect(0, Y(0.145), W, H * 0.030);
+    x.fillRect(0, Y(0.885), W, H * 0.030);
+
+    // Wet/inter compounds carry visible grooves.
+    if (compound === 'inter' || compound === 'wet') {
+      x.strokeStyle = '#050506';
+      x.lineWidth = H * (compound === 'wet' ? 0.020 : 0.013);
+      for (let i = 0; i < 4; i++) {
+        const v = 0.30 + i * 0.135;
+        x.beginPath();
+        for (let px = 0; px <= W; px += 8) {
+          const wobble = Math.sin((px / W) * Math.PI * 2 * repeats * 2) * H * 0.012;
+          const y = Y(v) + wobble;
+          px === 0 ? x.moveTo(px, y) : x.lineTo(px, y);
+        }
+        x.stroke();
+      }
+    }
+
+    // Lettering, repeated around the circumference, mirrored per sidewall.
+    for (let i = 0; i < repeats; i++) {
+      const cx = (i + 0.5) * (W / repeats);
+      for (const [v, flip] of [[0.09, 1], [0.91, -1]]) {
+        x.save();
+        x.translate(cx, Y(v));
+        x.scale(1, flip);
+        x.textAlign = 'center'; x.textBaseline = 'middle';
+        x.fillStyle = '#e6e6e6';
+        x.letterSpacing = `${Math.round(W * 0.004)}px`;
+        x.font = `900 ${Math.round(H * 0.052)}px Helvetica, Arial, sans-serif`;
+        x.fillText('APEX', 0, 0);
+        x.font = `700 ${Math.round(H * 0.028)}px Helvetica, Arial, sans-serif`;
+        x.fillStyle = '#b8b8b8';
+        x.fillText(compound.toUpperCase(), 0, H * 0.045);
+        x.restore();
+      }
+    }
+
+    const tex = canvasTexture(c, { repeat: true });
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    return tex;
+  });
+}
+
+/** @deprecated use tyreProfileMap — kept so older call sites keep working. */
+export const tyreSidewall = tyreProfileMap;
+
+/**
+ * A 1-D gradient strip (Nx1) useful for HUD bars, heat ramps, ERS gauges.
+ * `stops` is [[t, '#rrggbb'], ...].
+ */
+export function gradientStrip(stops, o = {}) {
+  const { width = 256, key } = o;
+  return cached(key ?? `grad:${JSON.stringify(stops)}:${width}`, () => {
+    const { c, x } = canvas2d(width, 4);
+    const g = x.createLinearGradient(0, 0, width, 0);
+    for (const [t, col] of stops) g.addColorStop(clamp(t, 0, 1), col);
+    x.fillStyle = g;
+    x.fillRect(0, 0, width, 4);
+    const t = canvasTexture(c, { mips: false });
+    return t;
+  });
+}
+
+/** Blue-noise-ish RGBA tile for dithering, TAA jitter, grain. NoColorSpace. */
+export function noiseTile(o = {}) {
+  const { size = 128 } = o;
+  return cached(`noise:${size}`, () => {
+    const rng = makeRng(hashSeed('noiseTile'));
+    const px = new Uint8Array(size * size * 4);
+    for (let i = 0; i < px.length; i++) px[i] = Math.floor(rng() * 256);
+    const t = dataTexture(px, size, THREE.NoColorSpace);
+    t.minFilter = t.magFilter = THREE.NearestFilter;
+    t.generateMipmaps = false;
+    return t;
+  });
+}
+
+/** Every surface generator, addressable by name (used by the asset registry). */
+export const SURFACES = {
+  asphalt, carbonFibre, rubber, brushedMetal, concrete, grass, gravel,
+  paintedLine, kerbStripe, fabric,
+};

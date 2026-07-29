@@ -1,0 +1,1358 @@
+/**
+ * APEX GP — particle and volumetric FX.
+ *
+ * Everything a modern F1 broadcast frame needs between the car and the camera:
+ * tyre smoke, the blue haze that hangs at a lockup point, titanium plank sparks,
+ * brake dust, surface-coloured dirt, gravel spray, marbles, contact debris,
+ * carbon shards, exhaust heat haze and speed-sensitive wind streaks.
+ *
+ * DESIGN
+ *   One THREE.Points draw call per family. Each pool is a fixed ring buffer, so
+ *   emission never allocates. The CPU integrates position/velocity/turbulence
+ *   and rebuilds a *sorted, live-only* index buffer each frame — dead particles
+ *   cost nothing (they are not indexed) and translucent families blend
+ *   back-to-front.
+ *
+ *   The shader is one source with #define variants:
+ *     LIT      spherical-billboard normal, sun + ambient + back-scatter, and a
+ *              thickness term so the core self-shadows (this is what stops
+ *              smoke reading as a flat billboard)
+ *     STRETCH  screen-space velocity-aligned capsule: real motion streaks for
+ *              sparks and spray, still a single POINTS draw call
+ *     EMBER    black-body cooling ramp along the particle's life
+ *     REFRACT  samples a copy of the framebuffer through a swirl normal —
+ *              exhaust heat haze and hot-tarmac shimmer
+ *     SOFT     soft-particle depth fade against the scene depth buffer
+ *     ADDITIVE fog attenuates alpha instead of tinting colour
+ *
+ * SOFT PARTICLES
+ *   `GTAOPass` already renders a full-resolution normal+depth G-buffer every
+ *   frame and explicitly hides `isPoints` objects while doing it, so its
+ *   `depthTexture` is exactly the opaque-only depth we need — free. It lags the
+ *   colour pass by one frame, which at 60 fps is invisible on smoke. If AO is
+ *   off (`?ao=0`) the fade degrades gracefully to hard billboards.
+ *
+ * PUBLIC API
+ *   const fx = new Particles(scene, { maxSmoke, maxDust, maxSpark, ... });
+ *   fx.attachRenderer(renderer, camera, postfx)   // enables soft particles + refraction
+ *   fx.emitSmoke(pos, vel, n, opts) / emitDust / emitSparks / emitSpray / emitDebris
+ *   fx.emitLockupHaze(pos, n) / emitMarbles / emitCarbonShards / emitContact
+ *   fx.emitHeatHaze(pos, vel, n, opts)
+ *   fx.driveFromCar(car, dt, wetness)
+ *   fx.update(dt) / fx.setViewport(h, fov) / fx.setWetness(w) / fx.reset() / fx.dispose()
+ *
+ * NOTE: `size` is a WORLD-SPACE RADIUS IN METRES everywhere in this module.
+ */
+
+import * as THREE from 'three';
+import { makeRng, hashSeed, fbm, clamp } from '../core/rng.js';
+
+// ---------------------------------------------------------------------------
+// Local sprite bakes
+// ---------------------------------------------------------------------------
+// These are FX-only and never shared, so they live here rather than in the
+// shared texture library. All are seeded from rng.js — no Math.random.
+
+function dataTexture(px, w, h, colorSpace = THREE.SRGBColorSpace) {
+  const t = new THREE.DataTexture(px, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+  t.colorSpace = colorSpace;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+  t.generateMipmaps = true;
+  t.anisotropy = 4;
+  t.needsUpdate = true;
+  return t;
+}
+
+const B = (v) => Math.max(0, Math.min(255, Math.round(v * 255)));
+
+/**
+ * 2x2 atlas of four distinct smoke puffs. Alpha is the density; RED carries a
+ * smoothed thickness the shader uses for self-shadowing, so the core of a puff
+ * goes darker than its rim and the sprite reads as a volume.
+ */
+function smokePuffAtlas(cell = 256) {
+  const size = cell * 2;
+  const px = new Uint8Array(size * size * 4);
+  const rng = makeRng(hashSeed('fx/smokePuff'));
+  // Each cell gets a handful of offset lobes so the four puffs differ in
+  // silhouette, not just in noise phase.
+  const cells = [];
+  for (let c = 0; c < 4; c++) {
+    const lobes = [];
+    const n = 4 + ((rng() * 3) | 0);
+    for (let i = 0; i < n; i++) {
+      lobes.push({
+        x: (rng() - 0.5) * 0.42,
+        y: (rng() - 0.5) * 0.42,
+        r: 0.30 + rng() * 0.26,
+        w: 0.55 + rng() * 0.45,
+      });
+    }
+    cells.push({ lobes, seed: 100 + c * 37 });
+  }
+
+  for (let cy = 0; cy < 2; cy++) {
+    for (let cx = 0; cx < 2; cx++) {
+      const c = cells[cy * 2 + cx];
+      for (let y = 0; y < cell; y++) {
+        for (let x = 0; x < cell; x++) {
+          const u = (x + 0.5) / cell - 0.5;
+          const v = (y + 0.5) / cell - 0.5;
+          let d = 0;
+          for (const l of c.lobes) {
+            const dr = Math.hypot(u - l.x, v - l.y) / l.r;
+            d += Math.max(0, 1 - dr * dr) * l.w;
+          }
+          d = Math.min(1, d * 0.85);
+          // Three noise scales: billow, erosion, and fine grain so the sprite
+          // still holds detail when it fills a third of the screen.
+          const n1 = fbm(x / cell, y / cell, { freq: 4, octaves: 4, seed: c.seed });
+          const n2 = fbm(x / cell + 0.31, y / cell + 0.17, { freq: 11, octaves: 4, seed: c.seed + 11 });
+          const n3 = fbm(x / cell + 0.62, y / cell + 0.44, { freq: 27, octaves: 3, seed: c.seed + 23 });
+          let a = d * (0.35 + 1.05 * n1) * (0.60 + 0.75 * n2) * (0.78 + 0.42 * n3);
+          // Hard vignette to zero at the cell border: no square seams.
+          const edge = Math.max(Math.abs(u), Math.abs(v)) * 2;
+          a *= Math.max(0, 1 - Math.pow(edge, 4));
+          a = Math.min(1, a * 1.5);
+          // Thickness drives the self-shadow: contrasty, and billowed by the
+          // low-frequency octave so the lit rim follows the puff's lobes.
+          const thick = Math.min(1, Math.pow(d, 0.75) * (0.55 + 0.75 * n1) * 1.25);
+          const i = ((cy * cell + y) * size + (cx * cell + x)) * 4;
+          px[i] = B(thick);
+          px[i + 1] = B(0.5 + n1 * 0.5);
+          px[i + 2] = B(n2);
+          px[i + 3] = B(a);
+        }
+      }
+    }
+  }
+  return dataTexture(px, size, size, THREE.NoColorSpace);
+}
+
+/** 2x2 atlas of small solid chips: marble, angular stone, grass blade, carbon shard. */
+function debrisAtlas(cell = 64) {
+  const size = cell * 2;
+  const px = new Uint8Array(size * size * 4);
+  const shape = (k, u, v) => {
+    const r = Math.hypot(u, v);
+    if (k === 0) return r < 0.42 ? 1 : 0;                                   // marble
+    if (k === 1) {                                                          // angular stone
+      const a = Math.atan2(v, u);
+      const rr = 0.30 + 0.10 * Math.cos(a * 5 + 0.7) + 0.05 * Math.cos(a * 3);
+      return r < rr ? 1 : 0;
+    }
+    if (k === 2) return (Math.abs(u) < 0.055 - Math.abs(v) * 0.08 && Math.abs(v) < 0.44) ? 1 : 0;  // blade
+    return (Math.abs(u * 0.9 + v * 0.35) < 0.30 - Math.abs(v) * 0.5 && Math.abs(v) < 0.40) ? 1 : 0; // shard
+  };
+  for (let cy = 0; cy < 2; cy++) {
+    for (let cx = 0; cx < 2; cx++) {
+      const k = cy * 2 + cx;
+      for (let y = 0; y < cell; y++) {
+        for (let x = 0; x < cell; x++) {
+          const u = (x + 0.5) / cell - 0.5;
+          const v = (y + 0.5) / cell - 0.5;
+          // 3x3 box AA on the hard shape mask.
+          let a = 0;
+          for (let sy = -1; sy <= 1; sy++) {
+            for (let sx = -1; sx <= 1; sx++) a += shape(k, u + sx / (cell * 2.2), v + sy / (cell * 2.2));
+          }
+          a /= 9;
+          // Cheap shading so a chip is not a flat silhouette.
+          const lit = 0.55 + 0.45 * clamp(0.5 - v * 1.6, 0, 1);
+          const i = ((cy * cell + y) * size + (cx * cell + x)) * 4;
+          px[i] = B(lit); px[i + 1] = B(lit); px[i + 2] = B(lit); px[i + 3] = B(a);
+        }
+      }
+    }
+  }
+  return dataTexture(px, size, size, THREE.NoColorSpace);
+}
+
+/** Swirl normal + radial mask for the refraction pool. RG = xy gradient, A = mask. */
+function swirlNormal(size = 128) {
+  const px = new Uint8Array(size * size * 4);
+  const h = (x, y) => fbm(x / size, y / size, { freq: 4, octaves: 4, seed: 77 });
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x + 0.5) / size - 0.5, v = (y + 0.5) / size - 0.5;
+      const gx = h(x + 1, y) - h(x - 1, y);
+      const gy = h(x, y + 1) - h(x, y - 1);
+      const r = Math.hypot(u, v) * 2;
+      const mask = Math.pow(clamp(1 - r, 0, 1), 1.5);
+      const i = (y * size + x) * 4;
+      px[i] = B(0.5 + gx * 3.5);
+      px[i + 1] = B(0.5 + gy * 3.5);
+      px[i + 2] = 128;
+      px[i + 3] = B(mask);
+    }
+  }
+  return dataTexture(px, size, size, THREE.NoColorSpace);
+}
+
+// ---------------------------------------------------------------------------
+// Shaders
+// ---------------------------------------------------------------------------
+
+const VERT = /* glsl */ `
+attribute float aSize;
+attribute float aLife;      // 0 = born, 1 = dead
+attribute vec3  aColour;
+attribute float aSeed;
+attribute vec3  aVel;
+attribute float aAlpha;
+
+uniform float uPixelScale;   // drawingBufferHeight / (2 tan(fov/2))
+uniform float uStretch;      // seconds of velocity the streak spans (0 = round)
+uniform vec2  uHalfRes;
+
+varying float vLife;
+varying vec3  vColour;
+varying float vSeed;
+varying float vViewZ;
+varying float vRadius;
+varying float vSizePx;
+varying float vLenPx;
+varying vec2  vDir;
+varying float vAlpha;
+
+void main() {
+  vLife = aLife;
+  vColour = aColour;
+  vSeed = aSeed;
+  vAlpha = aAlpha;
+  vRadius = aSize;
+
+  if ( aLife >= 1.0 ) {                 // parked: never rasterise
+    gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
+    gl_PointSize = 0.0;
+    return;
+  }
+
+  vec3 wp = position;
+  float lenPx = 0.0;
+  vec2 dir = vec2( 0.0, 1.0 );
+
+#ifdef STRETCH
+  // Project head and tail separately: the streak follows the true screen-space
+  // motion, so it foreshortens correctly when the particle flies at the camera.
+  vec4 mvH = modelViewMatrix * vec4( position, 1.0 );
+  vec4 mvT = modelViewMatrix * vec4( position - aVel * uStretch, 1.0 );
+  vec4 cH = projectionMatrix * mvH;
+  vec4 cT = projectionMatrix * mvT;
+  vec2 d = ( cH.xy / max( cH.w, 1e-4 ) - cT.xy / max( cT.w, 1e-4 ) ) * uHalfRes;
+  lenPx = min( length( d ), 260.0 );
+  if ( lenPx > 0.75 ) dir = d / lenPx; else lenPx = 0.0;
+  wp = position - aVel * ( uStretch * 0.5 );
+#endif
+
+  vec4 mv = modelViewMatrix * vec4( wp, 1.0 );
+  vViewZ = -mv.z;
+  gl_Position = projectionMatrix * mv;
+
+  float px = aSize * uPixelScale / max( -mv.z, 0.35 );
+#ifdef STRETCH
+  px += lenPx;
+#endif
+  vSizePx = clamp( px, 1.0, 1500.0 );
+  vLenPx = lenPx;
+  vDir = dir;
+  gl_PointSize = vSizePx;
+}
+`;
+
+const FRAG = /* glsl */ `
+uniform sampler2D uMap;
+uniform vec2  uAtlas;        // (cols, rows)
+uniform float uFadeIn;
+uniform float uFadeOut;
+uniform float uOpacity;
+uniform float uSpin;
+
+uniform vec3  uSunDir;       // VIEW space, fragment -> sun
+uniform vec3  uSunColour;
+uniform vec3  uAmbColour;
+uniform vec3  uGroundColour;
+
+uniform sampler2D uDepth;
+uniform vec2  uRes;
+uniform float uNear;
+uniform float uFar;
+uniform float uSoft;
+uniform float uSoftOn;
+
+uniform vec3  uFogColour;
+uniform float uFogDensity;
+
+uniform sampler2D uScene;
+uniform float uRefract;
+uniform float uTime;
+
+varying float vLife;
+varying vec3  vColour;
+varying float vSeed;
+varying float vViewZ;
+varying float vRadius;
+varying float vSizePx;
+varying float vLenPx;
+varying vec2  vDir;
+varying float vAlpha;
+
+float viewDepth( float d ) {
+  // perspectiveDepthToViewZ, returned positive (metres in front of the eye).
+  return ( uNear * uFar ) / ( uFar - ( uFar - uNear ) * d );
+}
+
+void main() {
+  if ( vLife >= 1.0 ) discard;
+
+  vec2 pc = gl_PointCoord;
+  pc.y = 1.0 - pc.y;                 // POINTS coords are top-left origin
+  vec2 q = pc - 0.5;
+
+  float alpha;
+  vec3  albedo = vec3( 1.0 );
+  float thick = 0.0;
+  float nz = 0.0;
+
+#ifdef STRETCH
+  vec2 p = q * vSizePx;
+  float along  = dot( p, vDir );
+  float across = dot( p, vec2( -vDir.y, vDir.x ) );
+  float L = vLenPx * 0.5;
+  float t = clamp( along, -L, L );
+  float dist = length( vec2( along - t, across ) );
+  float R = max( 0.75, ( vSizePx - vLenPx ) * 0.5 );
+  float core = clamp( 1.0 - dist / R, 0.0, 1.0 );
+  // Head bright, tail thin: a real streak, not a smear.
+  float head = clamp( along / max( L, 1.0 ) * 0.5 + 0.5, 0.0, 1.0 );
+  alpha = pow( core, 1.6 ) * mix( 0.06, 1.0, head * head );
+  albedo = vec3( 1.0 ) + vec3( 0.9, 0.45, 0.12 ) * pow( core, 8.0 ) * head;
+  nz = sqrt( max( 0.0, 1.0 - min( 1.0, core ) ) );
+#else
+  float ang = vSeed * 6.2831853 + uSpin * vLife * ( vSeed - 0.5 ) * 5.0;
+  float ca = cos( ang ), sa = sin( ang );
+  vec2 r = vec2( ca * q.x - sa * q.y, sa * q.x + ca * q.y ) + 0.5;
+  if ( r.x < 0.0 || r.x > 1.0 || r.y < 0.0 || r.y > 1.0 ) discard;
+  float cellIdx = floor( vSeed * uAtlas.x * uAtlas.y * 0.999 );
+  vec2 cell = vec2( mod( cellIdx, uAtlas.x ), floor( cellIdx / uAtlas.x ) );
+  vec2 uv = ( cell + r ) / uAtlas;
+  vec4 tex = texture2D( uMap, uv );
+  alpha = tex.a;
+  albedo = vec3( 1.0 );
+  thick = tex.r;
+  float rr = min( 1.0, dot( q * 2.0, q * 2.0 ) );
+  nz = sqrt( 1.0 - rr );
+  #ifdef CHIP
+    // A chip is a solid object: keep the baked shading, alpha only anti-aliases
+    // the silhouette, and it must not self-shadow like a gas.
+    albedo = vec3( 0.55 + tex.r * 0.70 );
+    alpha = smoothstep( 0.30, 0.62, alpha );
+    thick = 0.10;
+  #endif
+#endif
+
+  if ( alpha <= 0.0 ) discard;
+
+  float fade = smoothstep( 0.0, uFadeIn, vLife ) * ( 1.0 - smoothstep( uFadeOut, 1.0, vLife ) );
+
+  // --- soft particles ------------------------------------------------------
+#ifdef SOFT
+  if ( uSoftOn > 0.5 ) {
+    float sceneD = texture2D( uDepth, gl_FragCoord.xy / uRes ).x;
+    float sceneZ = viewDepth( sceneD );
+    // Treat the billboard as a sphere: its surface bulges toward the camera,
+    // which makes the fade follow the puff's silhouette instead of a flat plane.
+    float myZ = vViewZ - nz * vRadius;
+    float soft = clamp( ( sceneZ - myZ ) / uSoft, 0.0, 1.0 );
+    fade *= soft * soft * ( 3.0 - 2.0 * soft );
+  }
+#endif
+
+  // --- lighting ------------------------------------------------------------
+#ifdef LIT
+  vec3 n = vec3( q * 2.0, nz );
+  float ndl = dot( n, uSunDir );
+  float wrap = max( 0.0, ndl * 0.6 + 0.4 );
+  float trans = pow( max( 0.0, -ndl * 0.7 + 0.3 ), 3.0 );   // sun through the puff
+  float shadow = mix( 1.0, 0.30, thick );                   // dense core self-shadows
+  vec3 lit = uAmbColour * ( 0.62 + 0.38 * nz )
+           + uGroundColour * ( 0.30 - 0.22 * nz )
+           + uSunColour * wrap * shadow
+           + uSunColour * trans * 0.85 * ( 1.0 - thick * 0.55 );
+  albedo *= lit;
+#endif
+
+#ifdef EMBER
+  // Titanium burns white-hot then cools through orange to a deep red.
+  float k = pow( vLife, 0.65 );
+  vec3 hot  = vec3( 11.0, 6.4, 2.2 );
+  vec3 mid  = vec3( 6.0, 1.9, 0.30 );
+  vec3 cool = vec3( 1.9, 0.30, 0.04 );
+  vec3 body = k < 0.45 ? mix( hot, mid, k / 0.45 ) : mix( mid, cool, ( k - 0.45 ) / 0.55 );
+  albedo *= body;
+#endif
+
+#ifdef REFRACT
+  // Heat shimmer: offset the framebuffer copy through a scrolling swirl normal.
+  // The offset is screen-space (constant with distance) because the shimmer of a
+  // hot air column does not shrink the way a world-space displacement would.
+  vec2 sub = texture2D( uMap, fract( uv * 1.6 + vec2( uTime * 0.11 + vSeed, uTime * 0.27 ) ) ).rg - 0.5;
+  float amp = alpha * vAlpha * ( 1.0 - abs( vLife * 2.0 - 1.0 ) );
+  vec2 suv = clamp( gl_FragCoord.xy / uRes + sub * uRefract * amp, 0.002, 0.998 );
+  vec3 bg = texture2D( uScene, suv ).rgb;
+  gl_FragColor = vec4( bg * vColour, alpha * fade * uOpacity );
+  return;
+#endif
+
+  // --- fog -----------------------------------------------------------------
+  float fogF = 1.0 - exp( -vViewZ * vViewZ * uFogDensity * uFogDensity );
+#ifdef ADDITIVE
+  fade *= 1.0 - fogF;
+#else
+  albedo = mix( albedo, uFogColour, fogF * 0.9 );
+#endif
+
+  float a = alpha * fade * uOpacity * vAlpha;
+  if ( a < 0.0035 ) discard;
+  gl_FragColor = vec4( albedo * vColour, a );
+}
+`;
+
+// ---------------------------------------------------------------------------
+// Pool
+// ---------------------------------------------------------------------------
+
+const SORT_BUCKETS = 512;
+const SORT_RANGE = 260;      // metres; anything further sorts into the far bucket
+
+/** A fixed-size ring buffer of particles rendered as one THREE.Points. */
+class Pool {
+  constructor(scene, o) {
+    const count = this.count = o.count;
+    this.cursor = 0;
+    this.live = 0;
+    this.sorted = !!o.sorted;
+    this.turbulence = o.turbulence ?? 0;
+    this.turbScale = o.turbScale ?? 0.35;
+    this.bounce = o.bounce ?? 0;
+    this.wind = o.wind ?? 0;
+    // Gas expands fast at birth then stalls; a constant growth rate turns every
+    // puff into a featureless dome after a second.
+    this.growDecay = o.growDecay ?? 0;
+
+    this.pos = new Float32Array(count * 3);
+    this.vel = new Float32Array(count * 3);
+    this.size = new Float32Array(count);
+    this.grow = new Float32Array(count);
+    this.life = new Float32Array(count).fill(1);
+    this.rate = new Float32Array(count);
+    this.colour = new Float32Array(count * 3);
+    this.seed = new Float32Array(count);
+    this.alpha = new Float32Array(count);
+    this.drag = new Float32Array(count);
+    this.gravity = new Float32Array(count);
+    this.floor = new Float32Array(count).fill(-1e5);
+    this.phase = new Float32Array(count);
+
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aVel', new THREE.BufferAttribute(this.vel, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aSize', new THREE.BufferAttribute(this.size, 1).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aLife', new THREE.BufferAttribute(this.life, 1).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aColour', new THREE.BufferAttribute(this.colour, 3).setUsage(THREE.DynamicDrawUsage));
+    g.setAttribute('aSeed', new THREE.BufferAttribute(this.seed, 1));
+    g.setAttribute('aAlpha', new THREE.BufferAttribute(this.alpha, 1).setUsage(THREE.DynamicDrawUsage));
+    this.index = new Uint16Array(count);
+    g.setIndex(new THREE.BufferAttribute(this.index, 1).setUsage(THREE.DynamicDrawUsage));
+    g.setDrawRange(0, 0);
+    g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+    this.geometry = g;
+
+    const defines = {};
+    for (const d of o.defines ?? []) defines[d] = '';
+
+    this.material = new THREE.ShaderMaterial({
+      defines,
+      uniforms: {
+        uMap: { value: o.map },
+        uAtlas: { value: new THREE.Vector2(o.atlas ?? 1, o.atlas ?? 1) },
+        uPixelScale: { value: 900 },
+        uStretch: { value: o.stretch ?? 0 },
+        uHalfRes: { value: new THREE.Vector2(800, 450) },
+        uFadeIn: { value: o.fadeIn ?? 0.10 },
+        uFadeOut: { value: o.fadeOut ?? 0.45 },
+        uOpacity: { value: o.opacity ?? 1 },
+        uSpin: { value: o.spin ?? 0 },
+        uSunDir: { value: new THREE.Vector3(0, 1, 0) },
+        uSunColour: { value: new THREE.Color(1.6, 1.5, 1.35) },
+        uAmbColour: { value: new THREE.Color(0.55, 0.62, 0.78) },
+        uGroundColour: { value: new THREE.Color(0.18, 0.17, 0.16) },
+        uDepth: { value: null },
+        uRes: { value: new THREE.Vector2(1600, 900) },
+        uNear: { value: 0.25 },
+        uFar: { value: 6000 },
+        uSoft: { value: o.soft ?? 1.2 },
+        uSoftOn: { value: 0 },
+        uFogColour: { value: new THREE.Color(0.62, 0.71, 0.82) },
+        uFogDensity: { value: 0.00035 },
+        uScene: { value: null },
+        uRefract: { value: o.refract ?? 0 },
+        uTime: { value: 0 },
+      },
+      vertexShader: VERT,
+      fragmentShader: FRAG,
+      transparent: true,
+      depthWrite: o.depthWrite ?? false,
+      depthTest: true,
+      blending: o.blending,
+    });
+
+    this.points = new THREE.Points(g, this.material);
+    this.points.frustumCulled = false;
+    this.points.renderOrder = o.renderOrder ?? 20;
+    scene.add(this.points);
+
+    if (this.sorted) {
+      this.keys = new Uint16Array(count);
+      this.counts = new Uint32Array(SORT_BUCKETS + 1);
+    }
+  }
+
+  spawn(p, v, o) {
+    const i = this.cursor;
+    this.cursor = (this.cursor + 1) % this.count;
+    const i3 = i * 3;
+    this.pos[i3] = p.x; this.pos[i3 + 1] = p.y; this.pos[i3 + 2] = p.z;
+    this.vel[i3] = v.x; this.vel[i3 + 1] = v.y; this.vel[i3 + 2] = v.z;
+    this.size[i] = o.size;
+    this.grow[i] = o.grow ?? 0;
+    this.life[i] = 0;
+    this.rate[i] = 1 / Math.max(0.05, o.lifetime);
+    this.colour[i3] = o.colour[0]; this.colour[i3 + 1] = o.colour[1]; this.colour[i3 + 2] = o.colour[2];
+    this.seed[i] = o.seed;
+    this.alpha[i] = o.alpha ?? 1;
+    this.drag[i] = o.drag ?? 1.2;
+    this.gravity[i] = o.gravity ?? 0;
+    this.floor[i] = o.floor ?? -1e5;
+    this.phase[i] = o.seed * 62.83;
+  }
+
+  /** Integrate one step. `t` is the running FX clock (turbulence phase). */
+  step(dt, t, windX, windZ) {
+    const { pos, vel, life, rate, drag, gravity, size, grow, floor, phase } = this;
+    const turb = this.turbulence;
+    const ts = this.turbScale;
+    const wind = this.wind;
+    const gd = this.growDecay > 0 ? Math.exp(-this.growDecay * dt) : 0;
+    for (let i = 0; i < this.count; i++) {
+      if (life[i] >= 1) continue;
+      life[i] += rate[i] * dt;
+      const i3 = i * 3;
+      const d = Math.exp(-drag[i] * dt);
+
+      if (turb > 0) {
+        // Cheap divergence-light swirl: three orthogonal sine lobes sampled in
+        // world space so neighbouring particles curl together, not independently.
+        const px = pos[i3] * ts, py = pos[i3 + 1] * ts * 1.7, pz = pos[i3 + 2] * ts;
+        const ph = phase[i];
+        const a = turb * (1 - life[i] * 0.55) * dt;
+        vel[i3] += (Math.sin(py + t * 1.7 + ph) + 0.6 * Math.cos(pz * 2.3 - t * 1.1)) * a;
+        vel[i3 + 1] += (Math.sin(pz + t * 1.3 + ph * 0.7) + 0.6 * Math.cos(px * 2.1 + t * 0.9)) * a * 0.7;
+        vel[i3 + 2] += (Math.sin(px + t * 1.5 + ph * 1.3) + 0.6 * Math.cos(py * 1.9 - t * 1.4)) * a;
+      }
+
+      vel[i3] = vel[i3] * d + wind * windX * dt;
+      vel[i3 + 1] = vel[i3 + 1] * d + gravity[i] * dt;
+      vel[i3 + 2] = vel[i3 + 2] * d + wind * windZ * dt;
+
+      pos[i3] += vel[i3] * dt;
+      pos[i3 + 1] += vel[i3 + 1] * dt;
+      pos[i3 + 2] += vel[i3 + 2] * dt;
+
+      if (this.bounce > 0 && pos[i3 + 1] < floor[i]) {
+        pos[i3 + 1] = floor[i];
+        if (vel[i3 + 1] < 0) {
+          vel[i3 + 1] = -vel[i3 + 1] * this.bounce;
+          vel[i3] *= 0.62;
+          vel[i3 + 2] *= 0.62;
+          // A spark that has stopped skipping dies quickly rather than sliding.
+          if (vel[i3 + 1] < 0.5) rate[i] *= 1.9;
+        }
+      }
+
+      size[i] += grow[i] * dt;
+      if (gd > 0) grow[i] *= gd;
+      if (size[i] < 0.004) life[i] = 1;
+    }
+  }
+
+  /** Rebuild the live index, back-to-front when the pool is sorted. */
+  reindex(cam) {
+    const { life, pos, index } = this;
+    const n = this.count;
+    let live = 0;
+
+    if (!this.sorted) {
+      for (let i = 0; i < n; i++) if (life[i] < 1) index[live++] = i;
+    } else {
+      const keys = this.keys;
+      const counts = this.counts.fill(0);
+      const scale = SORT_BUCKETS / SORT_RANGE;
+      for (let i = 0; i < n; i++) {
+        if (life[i] >= 1) continue;
+        const i3 = i * 3;
+        const dx = pos[i3] - cam.x, dy = pos[i3 + 1] - cam.y, dz = pos[i3 + 2] - cam.z;
+        let k = Math.sqrt(dx * dx + dy * dy + dz * dz) * scale | 0;
+        if (k >= SORT_BUCKETS) k = SORT_BUCKETS - 1;
+        k = SORT_BUCKETS - 1 - k;             // bucket 0 = farthest, drawn first
+        keys[i] = k;
+        counts[k]++;
+        live++;
+      }
+      let acc = 0;
+      for (let b = 0; b < SORT_BUCKETS; b++) { const c = counts[b]; counts[b] = acc; acc += c; }
+      for (let i = 0; i < n; i++) if (life[i] < 1) index[counts[keys[i]]++] = i;
+    }
+
+    this.live = live;
+    this.geometry.setDrawRange(0, live);
+    if (live > 0) {
+      this.geometry.index.needsUpdate = true;
+      this.geometry.getAttribute('position').needsUpdate = true;
+      this.geometry.getAttribute('aVel').needsUpdate = true;
+      this.geometry.getAttribute('aSize').needsUpdate = true;
+      this.geometry.getAttribute('aLife').needsUpdate = true;
+      this.geometry.getAttribute('aColour').needsUpdate = true;
+      this.geometry.getAttribute('aSeed').needsUpdate = true;
+      this.geometry.getAttribute('aAlpha').needsUpdate = true;
+    }
+    this.points.visible = live > 0;
+  }
+
+  clear() {
+    this.life.fill(1);
+    this.live = 0;
+    this.geometry.setDrawRange(0, 0);
+    this.points.visible = false;
+  }
+
+  dispose() {
+    this.points.parent?.remove(this.points);
+    this.geometry.dispose();
+    this.material.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Particles
+// ---------------------------------------------------------------------------
+
+const _p = new THREE.Vector3();
+const _v = new THREE.Vector3();
+const _q = new THREE.Vector3();
+const _fwd = new THREE.Vector3();
+const _rgt = new THREE.Vector3();
+const _cam = new THREE.Vector3();
+const _sun = new THREE.Vector3();
+const _tmp = new THREE.Vector3();
+const _res = new THREE.Vector2();
+const _amb = new THREE.Color();
+
+/** Dust/dirt albedo per surface. Multiplied by scene lighting in the shader. */
+const SURFACE_DUST = {
+  track: [0.30, 0.295, 0.285],
+  kerb: [0.36, 0.34, 0.33],
+  runoff: [0.44, 0.42, 0.39],
+  gravel: [0.62, 0.48, 0.32],
+  grass: [0.33, 0.36, 0.19],
+};
+const SURFACE_CHIP = {
+  track: [0.10, 0.10, 0.11],
+  kerb: [0.24, 0.23, 0.23],
+  runoff: [0.34, 0.33, 0.31],
+  gravel: [0.50, 0.40, 0.28],
+  grass: [0.22, 0.30, 0.12],
+};
+
+export class Particles {
+  constructor(scene, o = {}) {
+    this.scene = scene;
+    this.rng = makeRng(hashSeed('particles'));
+    this.enabled = true;
+    this.time = 0;
+    this.wetness = 0;
+    this.windX = 0.9;
+    this.windZ = -0.4;
+    this.playerIndex = o.playerIndex ?? 0;
+    /** Ambient shimmer over hot tarmac; 0 disables. */
+    this.tarmacShimmer = o.tarmacShimmer ?? 1;
+    /** 3D wind streaks past the camera at speed; 0 disables. */
+    this.speedStreaks = o.speedStreaks ?? 1;
+
+    const puff = smokePuffAtlas();
+    const chips = debrisAtlas();
+    const swirl = swirlNormal();
+    this._textures = [puff, chips, swirl];
+
+    const A = THREE.AdditiveBlending;
+    const N = THREE.NormalBlending;
+
+    this.smoke = new Pool(scene, {
+      count: o.maxSmoke ?? 2400, map: puff, atlas: 2, blending: N, opacity: 1.0,
+      fadeIn: 0.07, fadeOut: 0.28, spin: 1.0, soft: 1.2, sorted: true,
+      turbulence: 1.7, turbScale: 0.30, wind: 1, growDecay: 1.15,
+      defines: ['LIT', 'SOFT'], renderOrder: 20,
+    });
+
+    this.dust = new Pool(scene, {
+      count: o.maxDust ?? 1400, map: puff, atlas: 2, blending: N, opacity: 1.0,
+      fadeIn: 0.06, fadeOut: 0.26, spin: 0.8, soft: 0.9, sorted: true,
+      turbulence: 1.1, turbScale: 0.5, wind: 0.7, growDecay: 1.4,
+      defines: ['LIT', 'SOFT'], renderOrder: 20,
+    });
+
+    this.spray = new Pool(scene, {
+      count: o.maxSpray ?? 1200, map: puff, atlas: 2, blending: N, opacity: 0.0,
+      fadeIn: 0.05, fadeOut: 0.28, spin: 1.2, soft: 0.8, sorted: true,
+      turbulence: 1.8, turbScale: 0.6, wind: 1, growDecay: 1.2,
+      defines: ['LIT', 'SOFT'], renderOrder: 21,
+    });
+
+    this.spark = new Pool(scene, {
+      count: o.maxSpark ?? 1100, map: puff, atlas: 2, blending: A, opacity: 1.0,
+      fadeIn: 0.02, fadeOut: 0.55, soft: 0.06, stretch: 0.030, bounce: 0.34,
+      defines: ['STRETCH', 'EMBER', 'SOFT', 'ADDITIVE'], renderOrder: 22,
+    });
+
+    this.debris = new Pool(scene, {
+      count: o.maxDebris ?? 500, map: chips, atlas: 2, blending: N, opacity: 1.0,
+      fadeIn: 0.01, fadeOut: 0.80, spin: 3.5, soft: 0.25, bounce: 0.30,
+      depthWrite: true,
+      defines: ['CHIP', 'LIT', 'SOFT'], renderOrder: 19,
+    });
+
+    this.haze = new Pool(scene, {
+      count: o.maxHaze ?? 300, map: swirl, atlas: 1, blending: N, opacity: 1.0,
+      fadeIn: 0.14, fadeOut: 0.30, spin: 0.4, refract: 0.013, turbulence: 0.55,
+      defines: ['REFRACT'], renderOrder: 23,
+    });
+
+    this.wind = new Pool(scene, {
+      count: o.maxWind ?? 420, map: puff, atlas: 2, blending: A, opacity: 0.0,
+      fadeIn: 0.14, fadeOut: 0.30, soft: 0.6, stretch: 0.055,
+      defines: ['STRETCH', 'SOFT', 'ADDITIVE'], renderOrder: 22,
+    });
+
+    this.pools = [this.debris, this.smoke, this.dust, this.spray, this.spark, this.wind, this.haze];
+
+    this._carState = new Map();
+    this._teleport = false;
+    this._speed01 = 0;
+    this._playerPos = new THREE.Vector3();
+    this._playerVel = new THREE.Vector3();
+    this._shimmerAcc = 0;
+    this._windAcc = 0;
+    this._refractOK = false;
+
+    /** Grading knobs — how much sun/ambient a puff receives vs a solid surface. */
+    this.sunScale = o.sunScale ?? 0.34;
+    this.ambientScale = o.ambientScale ?? 0.80;
+  }
+
+  // -- render context ------------------------------------------------------
+
+  /**
+   * Wire up the renderer-dependent features. Optional: without it the module
+   * still works, it just loses soft-particle depth fade and heat refraction.
+   * @param {THREE.WebGLRenderer} renderer
+   * @param {THREE.PerspectiveCamera} camera
+   * @param {import('../render/postfx.js').PostFX} [postfx] source of the depth G-buffer
+   */
+  attachRenderer(renderer, camera, postfx = null) {
+    this.renderer = renderer;
+    this.camera = camera;
+    this.postfx = postfx;
+    this._initRefraction();
+    return this;
+  }
+
+  _initRefraction() {
+    if (!this.renderer || this._sceneCopy) return;
+    const s = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    try {
+      this._sceneCopy = new THREE.WebGLRenderTarget(Math.max(2, s.x), Math.max(2, s.y), {
+        type: THREE.HalfFloatType,
+        format: THREE.RGBAFormat,
+        colorSpace: THREE.LinearSRGBColorSpace,
+        depthBuffer: false,
+        stencilBuffer: false,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+      });
+      this.renderer.initRenderTarget(this._sceneCopy);
+      this.haze.material.uniforms.uScene.value = this._sceneCopy.texture;
+      // Grab the framebuffer immediately before the haze sprites draw, so the
+      // copy already contains the car, the track and every other FX layer.
+      this.haze.points.onBeforeRender = (renderer) => {
+        if (!this._refractOK || this.haze.live === 0) return;
+        const rt = renderer.getRenderTarget();
+        if (rt && rt.samples > 0) return;              // cannot blit from an MSAA FBO
+        try {
+          renderer.copyFramebufferToTexture(this._sceneCopy.texture);
+        } catch {
+          this._refractOK = false;
+        }
+      };
+      this._refractOK = true;
+    } catch {
+      this._refractOK = false;
+    }
+  }
+
+  _resizeRefraction(w, h) {
+    if (!this._sceneCopy) return;
+    if (w === this._sceneCopy.width && h === this._sceneCopy.height) return;
+    this._sceneCopy.setSize(Math.max(2, w), Math.max(2, h));
+    try { this.renderer.initRenderTarget(this._sceneCopy); } catch { this._refractOK = false; }
+  }
+
+  // -- emission ------------------------------------------------------------
+
+  _j(v, amount) { return v + (this.rng() - 0.5) * amount; }
+
+  /**
+   * Tyre smoke. `opts.colour` overrides the tint, `opts.density` (0..1) scales
+   * opacity and lifetime, `opts.rise` the buoyancy.
+   */
+  emitSmoke(pos, vel, amount, o = {}) {
+    const n = this._count(amount);
+    const col = o.colour ?? [0.80, 0.805, 0.82];
+    const density = o.density ?? 1;
+    const scale = o.scale ?? 1;
+    for (let i = 0; i < n; i++) {
+      const r = this.rng();
+      _p.set(this._j(pos.x, 0.34), pos.y + r * 0.14, this._j(pos.z, 0.34));
+      _v.set(this._j(vel.x, 3.0), (o.rise ?? 1.0) * (0.7 + this.rng() * 1.5), this._j(vel.z, 3.0));
+      this.smoke.spawn(_p, _v, {
+        size: (0.15 + this.rng() * 0.16) * scale,
+        grow: (1.5 + this.rng() * 1.2) * scale,
+        lifetime: (1.3 + this.rng() * 1.5) * (0.6 + density * 0.7),
+        colour: col,
+        alpha: (0.15 + this.rng() * 0.13) * density,
+        seed: this.rng(), drag: 1.35, gravity: 0.30,
+      });
+    }
+  }
+
+  /**
+   * The pale-blue cloud that hangs in the air where a car locked up: almost no
+   * initial velocity, very long life, heavy growth. Anchored in world space, so
+   * the car drives out of its own smoke.
+   */
+  emitLockupHaze(pos, amount, o = {}) {
+    const n = this._count(amount);
+    for (let i = 0; i < n; i++) {
+      _p.set(this._j(pos.x, 1.0), pos.y + 0.12 + this.rng() * 0.5, this._j(pos.z, 1.0));
+      _v.set(this._j(0, 1.1), 0.30 + this.rng() * 0.55, this._j(0, 1.1));
+      this.smoke.spawn(_p, _v, {
+        size: 0.45 + this.rng() * 0.55,
+        grow: 1.3 + this.rng() * 1.0,
+        lifetime: 4.5 + this.rng() * 4.0,
+        colour: o.colour ?? [0.66, 0.72, 0.88],
+        alpha: 0.055 + this.rng() * 0.05,
+        seed: this.rng(), drag: 0.55, gravity: 0.16,
+      });
+    }
+  }
+
+  /** Dirt lifted off a surface. `opts.surface` selects the colour. */
+  emitDust(pos, vel, amount, o = {}) {
+    const n = this._count(amount);
+    const col = o.colour ?? SURFACE_DUST[o.surface ?? 'runoff'];
+    for (let i = 0; i < n; i++) {
+      _p.set(this._j(pos.x, 0.42), pos.y + this.rng() * 0.12, this._j(pos.z, 0.42));
+      _v.set(this._j(vel.x, 3.6), 1.0 + this.rng() * 2.4, this._j(vel.z, 3.6));
+      this.dust.spawn(_p, _v, {
+        size: 0.14 + this.rng() * 0.22,
+        grow: 1.2 + this.rng() * 1.1,
+        lifetime: 1.4 + this.rng() * 1.5,
+        colour: col,
+        alpha: (0.24 + this.rng() * 0.20) * (o.density ?? 1),
+        seed: this.rng(), drag: 1.5, gravity: -0.9,
+      });
+    }
+  }
+
+  /** Titanium plank / kerb sparks: stretched, black-body cooled, bouncing. */
+  emitSparks(pos, vel, amount, o = {}) {
+    const n = this._count(amount);
+    const floor = o.floor ?? pos.y;
+    for (let i = 0; i < n; i++) {
+      _p.set(this._j(pos.x, 0.16), pos.y + this.rng() * 0.03, this._j(pos.z, 0.16));
+      const spread = o.spread ?? 5.5;
+      _v.set(this._j(vel.x, spread), 0.9 + this.rng() * 3.4, this._j(vel.z, spread));
+      this.spark.spawn(_p, _v, {
+        size: 0.014 + this.rng() * 0.016,
+        grow: -0.004,
+        lifetime: 0.45 + this.rng() * 0.65,
+        colour: o.colour ?? [1, 1, 1],
+        alpha: 0.75 + this.rng() * 0.25,
+        seed: this.rng(), drag: 0.30, gravity: -15.5, floor,
+      });
+    }
+  }
+
+  /** Wet-weather rooster tail. */
+  emitSpray(pos, vel, amount, o = {}) {
+    const n = this._count(amount);
+    for (let i = 0; i < n; i++) {
+      _p.set(this._j(pos.x, 0.30), pos.y + 0.08, this._j(pos.z, 0.30));
+      _v.set(this._j(vel.x, 4.5), 1.6 + this.rng() * 3.6, this._j(vel.z, 4.5));
+      this.spray.spawn(_p, _v, {
+        size: 0.16 + this.rng() * 0.26,
+        grow: 1.5 + this.rng() * 1.1,
+        lifetime: 0.75 + this.rng() * 0.85,
+        colour: o.colour ?? [0.78, 0.83, 0.92],
+        alpha: 0.22 + this.rng() * 0.18,
+        seed: this.rng(), drag: 1.7, gravity: -2.4,
+      });
+    }
+  }
+
+  /** Solid tumbling bits: stones, marbles, grass, carbon. */
+  emitDebris(pos, vel, amount, o = {}) {
+    const n = this._count(amount);
+    const floor = o.floor ?? pos.y;
+    for (let i = 0; i < n; i++) {
+      _p.set(this._j(pos.x, o.jitter ?? 0.25), pos.y + 0.04 + this.rng() * 0.1, this._j(pos.z, o.jitter ?? 0.25));
+      _v.set(this._j(vel.x, o.spread ?? 5), (o.rise ?? 2.5) + this.rng() * 3.5, this._j(vel.z, o.spread ?? 5));
+      this.debris.spawn(_p, _v, {
+        size: (o.size ?? 0.030) * (0.6 + this.rng() * 0.9),
+        grow: 0,
+        lifetime: o.lifetime ?? (1.4 + this.rng() * 1.6),
+        colour: o.colour ?? SURFACE_CHIP.gravel,
+        alpha: 1,
+        seed: this.rng(), drag: o.drag ?? 0.30, gravity: -16, floor,
+      });
+    }
+  }
+
+  /** Rubber marbles flicked off a sliding tyre. */
+  emitMarbles(pos, vel, amount, o = {}) {
+    this.emitDebris(pos, vel, amount, {
+      colour: [0.075, 0.072, 0.070], size: 0.024, spread: 3.2, rise: 1.6,
+      lifetime: 2.4 + this.rng() * 1.6, floor: o.floor, drag: 0.5,
+    });
+  }
+
+  /** Carbon shards from a broken wing: light, flat, they flutter. */
+  emitCarbonShards(pos, vel, amount, o = {}) {
+    const n = this._count(amount);
+    const floor = o.floor ?? pos.y;
+    for (let i = 0; i < n; i++) {
+      _p.set(this._j(pos.x, 0.35), pos.y + 0.2 + this.rng() * 0.4, this._j(pos.z, 0.35));
+      _v.set(this._j(vel.x, 8), 1.5 + this.rng() * 5.5, this._j(vel.z, 8));
+      this.debris.spawn(_p, _v, {
+        size: 0.055 + this.rng() * 0.075,
+        grow: 0,
+        lifetime: 2.6 + this.rng() * 2.2,
+        colour: [0.055, 0.058, 0.065],
+        alpha: 1,
+        seed: 0.75 + this.rng() * 0.25,     // biased into the shard atlas cell
+        drag: 1.15, gravity: -9.5, floor,
+      });
+    }
+  }
+
+  /** Car-to-car or car-to-barrier contact: shards, dust and a burst of sparks. */
+  emitContact(pos, vel, severity = 1) {
+    const s = clamp(severity, 0, 1);
+    this.emitCarbonShards(pos, vel, 6 + s * 22);
+    this.emitSparks(pos, vel, 14 + s * 50, { spread: 9 });
+    this.emitDust(pos, vel, 4 + s * 12, { surface: 'track', density: 0.8 });
+  }
+
+  /** Refractive heat plume. Cheap: a handful of large, slow, low-alpha sprites. */
+  emitHeatHaze(pos, vel, amount, o = {}) {
+    if (!this._refractOK) return;
+    const n = this._count(amount);
+    for (let i = 0; i < n; i++) {
+      _p.set(this._j(pos.x, o.jitter ?? 0.18), pos.y + this.rng() * 0.12, this._j(pos.z, o.jitter ?? 0.18));
+      _v.set(this._j(vel.x, 1.6), (o.rise ?? 1.2) + this.rng() * 1.0, this._j(vel.z, 1.6));
+      this.haze.spawn(_p, _v, {
+        size: o.size ?? (0.16 + this.rng() * 0.20),
+        grow: o.grow ?? 0.55,
+        lifetime: o.lifetime ?? (0.7 + this.rng() * 0.7),
+        colour: o.colour ?? [1, 1, 1],
+        alpha: o.alpha ?? 1,
+        seed: this.rng(), drag: 1.1, gravity: 0.5,
+      });
+    }
+  }
+
+  /** Fractional amounts accumulate probabilistically so low rates still emit. */
+  _count(amount) {
+    if (amount <= 0) return 0;
+    const n = Math.floor(amount);
+    return n + (this.rng() < amount - n ? 1 : 0);
+  }
+
+  // -- car-driven emission -------------------------------------------------
+
+  /**
+   * Reads a car's physics state and emits everything it should be producing.
+   * @param {{vehicle:object, model:object, index:number}} car
+   * @param {number} dt
+   * @param {number} wetness 0..1 from the weather system
+   */
+  driveFromCar(car, dt, wetness = 0) {
+    if (!this.enabled) return;
+    const v = car.vehicle;
+    const speed = v.speed;
+
+    // A capture or a reset teleports the whole field; drop the stale trail once.
+    let st = this._carState.get(car);
+    if (!st) { st = { pos: new THREE.Vector3().copy(v.position), lockS: -1, lockT: 0, kerb: 0 }; this._carState.set(car, st); }
+    const moved = st.pos.distanceToSquared(v.position);
+    st.pos.copy(v.position);
+    if (moved > 36) {                     // > 6 m in one 1/60 step
+      if (!this._teleport) { this._teleport = true; this.reset(); }
+      return;
+    }
+
+    if (speed < 0.8) return;
+
+    // Distance LOD: cars the camera cannot see do not need a full FX budget.
+    let lod = 1;
+    if (this.camera) {
+      const d = this.camera.position.distanceTo(v.position);
+      if (d > 220) return;
+      lod = d > 130 ? 0.18 : d > 70 ? 0.5 : 1;
+    }
+
+    if (car.index === this.playerIndex) {
+      this._playerPos.copy(v.position);
+      this._speed01 = clamp(speed / 88, 0, 1);
+    }
+
+    const yaw = v.yaw;
+    _fwd.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+    _rgt.set(Math.cos(yaw), 0, -Math.sin(yaw));
+
+    const circuit = v.circuit;
+    const hw = circuit ? circuit.halfWidth : 6.7;
+    const lat = Math.abs(v.trackLateral ?? 0);
+    const kerbBand = lat > hw - 0.2 && lat < hw + 1.5;
+    let surface = 'track';
+    if (lat > hw + 1.5) {
+      const k = circuit ? Math.abs(circuit.curvatureAt(v.trackS)) : 0;
+      surface = lat < hw + 7 ? 'runoff' : (k > 0.0045 ? 'gravel' : 'grass');
+    } else if (kerbBand) surface = 'kerb';
+
+    const groundY = v.position.y;
+    const speedFade = clamp((speed - 8) / 18, 0, 1);
+    const backwash = -speed * 0.24;
+
+    // --- rear tyres: wheelspin, scrub haze, marbles, surface dirt ------------
+    for (let i = 2; i < 4; i++) {
+      const side = i === 2 ? -1 : 1;
+      _p.copy(v.position).addScaledVector(_fwd, -1.98).addScaledVector(_rgt, side * 0.80);
+      _p.y += 0.10;
+      _v.copy(_fwd).multiplyScalar(backwash).addScaledVector(_rgt, side * speed * 0.05);
+
+      const spin = clamp(v.slipRatio[i] - 0.22, 0, 1.4);
+      const slide = clamp(Math.abs(v.slipAngle[i]) - 0.14, 0, 0.8);
+      const heat = spin * 1.5 + slide * 2.2;
+
+      if (surface === 'track' || surface === 'kerb') {
+        if (heat > 0.02) {
+          const amt = heat * 34 * speedFade * lod * dt * 60;
+          this.emitSmoke(_p, _v, amt, {
+            density: clamp(0.28 + heat * 1.5, 0, 1.35),
+            scale: 1 + clamp(heat, 0, 1) * 0.5,
+            rise: 0.85,
+          });
+          if (heat > 0.45) this.emitLockupHaze(_p, heat * 1.4 * lod * dt * 60 * 0.10);
+          if (heat > 0.25 && this.rng() < heat * 5 * dt) {
+            this.emitMarbles(_p, _v, 1 + this.rng() * 2, { floor: groundY });
+          }
+        }
+        // Even a clean fast lap lifts a fine film of dust and rubber dust.
+        if (speed > 30 && lod > 0.4) {
+          this.emitDust(_p, _v, speed * 0.020 * lod * dt * 60, { surface: 'track', density: 0.35 });
+        }
+      } else {
+        const off = speed * (surface === 'gravel' ? 0.55 : 0.34) * lod * dt * 60;
+        this.emitDust(_p, _v, off, { surface, density: surface === 'gravel' ? 1.15 : 0.85 });
+        if (surface === 'gravel' || surface === 'grass') {
+          this.emitDebris(_p, _v, speed * 0.10 * lod * dt * 60, {
+            colour: SURFACE_CHIP[surface], floor: groundY,
+            size: surface === 'gravel' ? 0.032 : 0.026, spread: 6, rise: 2.5,
+          });
+        }
+      }
+
+      if (wetness > 0.12 && speed > 10) {
+        this.emitSpray(_p, _v, wetness * speed * 0.30 * lod * dt * 60);
+      }
+      // Brake dust off the rear ducts under heavy braking.
+      if (v.brakeTemp[i] > 620 && v.controls.brake > 0.4 && lod > 0.4) {
+        _q.copy(v.position).addScaledVector(_fwd, -1.98).addScaledVector(_rgt, side * 0.55);
+        _q.y += 0.30;
+        this.emitDust(_q, _v, 3.5 * lod * dt * 60, { colour: [0.20, 0.17, 0.16], density: 0.45 });
+      }
+    }
+
+    // --- front tyres: lockups (the money shot) -------------------------------
+    for (let i = 0; i < 2; i++) {
+      const side = i === 0 ? -1 : 1;
+      const lock = v.lockup[i];
+      _p.copy(v.position).addScaledVector(_fwd, 1.62).addScaledVector(_rgt, side * 0.83);
+      _p.y += 0.09;
+      _v.copy(_fwd).multiplyScalar(-speed * 0.16);
+
+      if (lock > 0.06 && speed > 10 && (surface === 'track' || surface === 'kerb')) {
+        const amt = lock * 60 * speedFade * lod * dt * 60;
+        this.emitSmoke(_p, _v, amt, {
+          colour: [0.84, 0.855, 0.90],
+          density: clamp(0.35 + lock * 1.6, 0, 1.5),
+          scale: 1.15, rise: 0.7,
+        });
+        // Leave a hanging cloud behind — this is what a lockup point looks like.
+        this.emitLockupHaze(_p, lock * 5.0 * lod * dt * 60 * 0.12);
+        if (this.rng() < lock * 3 * dt) this.emitMarbles(_p, _v, 1 + this.rng() * 2, { floor: groundY });
+      }
+      if (v.brakeTemp[i] > 700 && v.controls.brake > 0.45 && lod > 0.4) {
+        _q.copy(v.position).addScaledVector(_fwd, 1.62).addScaledVector(_rgt, side * 0.60);
+        _q.y += 0.28;
+        this.emitDust(_q, _v, 4 * lod * dt * 60, { colour: [0.22, 0.185, 0.17], density: 0.5 });
+        this.emitHeatHaze(_q, _v, 1.2 * lod * dt * 60, { size: 0.10, alpha: 0.55, rise: 0.9, lifetime: 0.4 });
+      }
+      if (wetness > 0.12 && speed > 10) this.emitSpray(_p, _v, wetness * speed * 0.16 * lod * dt * 60);
+    }
+
+    // --- titanium plank sparks ----------------------------------------------
+    // Real cars spark whenever the floor is loaded and the ride height collapses:
+    // over crests, under braking and across kerbs, not just on big compressions.
+    const compF = (v.suspension[0] + v.suspension[1]) * 0.5;
+    const compR = (v.suspension[2] + v.suspension[3]) * 0.5;
+    const load = Math.max(compF, compR);
+    const aero = clamp((speed - 38) / 45, 0, 1);
+    let sparkRate = clamp((load - 0.014) * 900, 0, 26) * aero;
+    if (kerbBand) {
+      st.kerb = Math.min(1, st.kerb + dt * 6);
+      sparkRate += st.kerb * 30 * clamp((speed - 22) / 30, 0, 1);
+    } else {
+      st.kerb = Math.max(0, st.kerb - dt * 4);
+    }
+    if (sparkRate > 0.02) {
+      // Under the plank, roughly mid-floor, trailing to the rear.
+      _p.copy(v.position).addScaledVector(_fwd, -(0.4 + this.rng() * 1.9))
+        .addScaledVector(_rgt, (this.rng() - 0.5) * 0.55);
+      _p.y += 0.035;
+      _v.copy(_fwd).multiplyScalar(-speed * 0.55);
+      this.emitSparks(_p, _v, sparkRate * lod * dt * 60, {
+        floor: groundY + 0.015,
+        spread: 3.0 + (kerbBand ? 4.0 : 0),
+      });
+      if (kerbBand && this.rng() < 8 * dt) {
+        this.emitDust(_p, _v, 2, { surface: 'kerb', density: 0.5 });
+      }
+    }
+
+    // --- exhaust heat haze ---------------------------------------------------
+    if (lod > 0.9 && this._refractOK) {
+      const throttle = v.controls.throttle ?? 0;
+      const plume = 0.35 + throttle * 0.9;
+      _p.copy(v.position).addScaledVector(_fwd, -2.52);
+      _p.y += 0.47;
+      _v.copy(_fwd).multiplyScalar(-2.5 - speed * 0.10);
+      this.emitHeatHaze(_p, _v, plume * 16 * dt, {
+        size: 0.13 + throttle * 0.10, jitter: 0.10, rise: 1.6, grow: 0.75,
+        lifetime: 0.55 + throttle * 0.35, alpha: 0.55 + throttle * 0.45,
+      });
+      // Brake-duct and radiator exit heat off the sidepods at low speed.
+      if (speed < 30) {
+        _p.copy(v.position).addScaledVector(_fwd, 0.2);
+        _p.y += 0.62;
+        this.emitHeatHaze(_p, _v, 5 * dt, { size: 0.22, jitter: 0.55, rise: 1.1, alpha: 0.35 });
+      }
+    }
+  }
+
+  // -- ambient effects -----------------------------------------------------
+
+  /** Shimmer over hot tarmac ahead of the camera, and wind streaks at speed. */
+  _ambient(dt) {
+    if (!this.camera) return;
+    const cam = this.camera;
+    cam.getWorldDirection(_tmp);
+
+    if (this.tarmacShimmer > 0 && this._refractOK) {
+      this._shimmerAcc += dt * 15 * this.tarmacShimmer;
+      const n = Math.floor(this._shimmerAcc);
+      this._shimmerAcc -= n;
+      for (let i = 0; i < n; i++) {
+        // A shallow layer over the mid-ground, where the road meets the horizon.
+        const dist = 30 + this.rng() * 90;
+        _p.copy(cam.position).addScaledVector(_tmp, dist);
+        _p.x += (this.rng() - 0.5) * dist * 0.24;
+        _p.z += (this.rng() - 0.5) * dist * 0.24;
+        _p.y = this._playerPos.y + 0.15 + this.rng() * 0.85;
+        _v.set(0, 0.35 + this.rng() * 0.35, 0);
+        this.haze.spawn(_p, _v, {
+          size: 0.8 + this.rng() * 1.6, grow: 0.45,
+          lifetime: 1.8 + this.rng() * 1.4,
+          colour: [1, 1, 1], alpha: 0.22,
+          seed: this.rng(), drag: 0.6, gravity: 0.2,
+        });
+      }
+    }
+
+    if (this.speedStreaks > 0 && this._speed01 > 0.45) {
+      const k = (this._speed01 - 0.45) / 0.55;
+      this._windAcc += dt * 190 * k * k * this.speedStreaks;
+      const n = Math.floor(this._windAcc);
+      this._windAcc -= n;
+      const vmag = 30 + this._speed01 * 70;
+      for (let i = 0; i < n; i++) {
+        // A ring of air ahead of the camera that rushes past its edges.
+        const a = this.rng() * Math.PI * 2;
+        const rad = 5.0 + this.rng() * 9.0;    // out at the frame edges, clear of the car
+        _p.copy(cam.position).addScaledVector(_tmp, 8 + this.rng() * 18);
+        _p.x += Math.cos(a) * rad;
+        _p.y += Math.sin(a) * rad * 0.62;
+        _p.z += Math.sin(a) * rad * 0.5;
+        _v.copy(_tmp).multiplyScalar(-vmag);
+        this.wind.spawn(_p, _v, {
+          size: 0.010 + this.rng() * 0.014, grow: 0,
+          lifetime: 0.28 + this.rng() * 0.22,
+          colour: [0.72, 0.80, 0.95],
+          alpha: 0.35 + this.rng() * 0.4,
+          seed: this.rng(), drag: 0.05, gravity: 0,
+        });
+      }
+      this.wind.material.uniforms.uOpacity.value = 0.16 * k;
+    } else {
+      this.wind.material.uniforms.uOpacity.value = 0;
+    }
+  }
+
+  // -- frame update --------------------------------------------------------
+
+  /** Keep point sizes physical when the viewport or FOV changes. */
+  setViewport(heightPx, fovDeg) {
+    // gl_PointSize is in DRAWING-BUFFER pixels, so fold the pixel ratio in.
+    const dpr = this.renderer ? this.renderer.getPixelRatio() : 1;
+    const scale = (heightPx * dpr) / (2 * Math.tan(THREE.MathUtils.degToRad(fovDeg) * 0.5));
+    for (const p of this.pools) p.material.uniforms.uPixelScale.value = scale;
+    return this;
+  }
+
+  setWetness(w) {
+    this.wetness = clamp(w, 0, 1);
+    this.spray.material.uniforms.uOpacity.value = clamp(this.wetness * 1.6, 0, 1);
+    // Wet tarmac cannot smoke and does not shed dust.
+    this.smoke.material.uniforms.uOpacity.value = 1 - this.wetness * 0.85;
+    this.dust.material.uniforms.uOpacity.value = 1 - this.wetness * 0.9;
+    return this;
+  }
+
+  /** Kill everything in flight (used when the field is teleported). */
+  reset() {
+    for (const p of this.pools) p.clear();
+    this._shimmerAcc = this._windAcc = 0;
+    return this;
+  }
+
+  update(dt) {
+    this._teleport = false;
+    this.time += dt;
+    this._ambient(dt);
+    this._syncLighting();
+
+    const cam = this.camera ? this.camera.position : _cam.set(0, 0, 0);
+    for (const p of this.pools) {
+      p.step(dt, this.time, this.windX, this.windZ);
+      p.reindex(cam);
+    }
+  }
+
+  /**
+   * Pull the sun, ambient, fog and depth buffer out of the live scene so the FX
+   * grade themselves without the engine having to push anything at us.
+   */
+  _syncLighting() {
+    const scene = this.scene;
+    if (!this._sunLight || !this._sunLight.parent) {
+      this._sunLight = scene.getObjectByProperty('isDirectionalLight', true) ?? null;
+      this._hemi = scene.getObjectByProperty('isHemisphereLight', true) ?? null;
+    }
+
+    let sunI = 3.0;
+    if (this._sunLight) {
+      _sun.copy(this._sunLight.position);
+      if (this._sunLight.target) _sun.sub(this._sunLight.target.position);
+      _sun.normalize();
+      sunI = this._sunLight.intensity;
+    } else {
+      _sun.set(0.4, 0.85, 0.3).normalize();
+    }
+    if (this.camera) _sun.transformDirection(this.camera.matrixWorldInverse);
+
+    const fog = scene.fog;
+    let depth = null;
+    if (this.postfx?.aoPass?.enabled) depth = this.postfx.aoPass.depthTexture ?? null;
+
+    let res = null;
+    if (this.renderer) {
+      res = this.renderer.getDrawingBufferSize(_res);
+      this._resizeRefraction(res.x, res.y);
+    }
+
+    // The engine keeps `scene.fog.color` locked to the sky radiance, which makes
+    // it the cheapest honest proxy for the ambient a smoke puff actually sees —
+    // the real ambient here is the PMREM sky, not the (weak) hemisphere fill.
+    if (fog) _amb.copy(fog.color).multiplyScalar(this.ambientScale);
+    else if (this._hemi) _amb.copy(this._hemi.color).multiplyScalar(this._hemi.intensity);
+    else _amb.setRGB(0.45, 0.52, 0.68);
+
+    for (const p of this.pools) {
+      const u = p.material.uniforms;
+      u.uSunDir.value.copy(_sun);
+      if (this._sunLight) {
+        // Smoke is optically thin: the direct term is a fraction of what a
+        // surface receives, or the puffs blow out to featureless white.
+        u.uSunColour.value.copy(this._sunLight.color).multiplyScalar(sunI * this.sunScale);
+      }
+      u.uAmbColour.value.copy(_amb);
+      if (this._hemi) u.uGroundColour.value.copy(this._hemi.groundColor).multiplyScalar(0.8);
+      if (fog) {
+        u.uFogColour.value.copy(fog.color);
+        u.uFogDensity.value = fog.density ?? 0;
+      } else {
+        u.uFogDensity.value = 0;
+      }
+      u.uTime.value = this.time;
+      u.uDepth.value = depth;
+      u.uSoftOn.value = depth ? 1 : 0;
+      if (res) {
+        u.uRes.value.set(res.x, res.y);
+        u.uHalfRes.value.set(res.x * 0.5, res.y * 0.5);
+      }
+      if (this.camera) {
+        u.uNear.value = this.camera.near;
+        u.uFar.value = this.camera.far;
+      }
+    }
+  }
+
+  dispose() {
+    for (const p of this.pools) p.dispose();
+    for (const t of this._textures) t.dispose();
+    this._sceneCopy?.dispose();
+    this._carState.clear();
+  }
+}
