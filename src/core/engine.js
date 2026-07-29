@@ -76,8 +76,18 @@ export class Engine {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.opts.maxPixelRatio ?? 2));
     this.renderer.setSize(width, height);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.95;
+    // TONE MAPPING IS OWNED BY PostFX, NOWHERE ELSE.
+    //
+    // Every pass in the post stack renders into a render target, and three only
+    // applies `renderer.toneMapping` / `outputColorSpace` when drawing to the
+    // canvas — so leaving ACESFilmic here did nothing for the normal path but
+    // silently double tone-mapped anything that ever drew straight to screen.
+    // `postfx.js` runs the single ACES fit and the single sRGB encode, on
+    // scene-referred linear values, after applying the exposure below exactly
+    // once. `toneMappingExposure` survives purely as the shared scalar that
+    // `lighting.js` meters into and `postfx.js` reads.
+    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.toneMappingExposure = 1.0;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.shadowMap.autoUpdate = true;
@@ -140,6 +150,9 @@ export class Engine {
       lighting: this.lighting,
       circuit: this.circuit,
       scene: this.scene,
+      camera: this.camera,
+      rig: this.rig,
+      particles: this.particles,
       carMaterials: this.field.cars.map((c) => c.model.materials),
       trackMaterial: assets.items.get('mat:track/asphalt'),
     });
@@ -217,6 +230,12 @@ export class Engine {
     if (q.has('env')) this.lighting.setEnvironmentIntensity(num('env', 1));
     if (q.has('exposure')) this.renderer.toneMappingExposure = num('exposure', 0.95);
     if (q.has('fog') && q.get('fog') === '0') this.scene.fog = null;
+    // `?weather=heavyRain` — pins the weather state for the live game AND for
+    // every capture shot (see `capture()`), so the wet look can be reviewed.
+    if (q.has('weather')) {
+      this._weatherFlag = q.get('weather');
+      this.weather.setState(this._weatherFlag, { immediate: true });
+    }
   }
 
   _bindEvents() {
@@ -493,7 +512,7 @@ export class Engine {
 
     // Default look: mid-afternoon, dry, HUD off.
     this.sky.setTimeOfDay(15.2);
-    this.weather.setState('dry', { immediate: true });
+    this.weather.setState(this._weatherFlag ?? 'dry', { immediate: true });
     this.hud.setVisible(false);
     this.postfx.settings.dof.enabled = false;
     this.postfx.settings.bloom.strength = 0.42;

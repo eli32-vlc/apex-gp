@@ -17,9 +17,22 @@
  *   9  SMAA          display-referred edge AA
  *  10  FINISH        CAS sharpen, vignette, exposure-scaled grain, dither
  *
- * SCENE-REFERRED UNITS. `bloom.threshold` is linear: sky radiance sits around
- * 1.0-1.5 and the sun disc at 30, so anything below ~2 blooms the sky and
- * washes the frame out.
+ * THE EXPOSURE PATH (there is exactly one, do not add another)
+ *
+ *   lighting.js meters the scene -> renderer.toneMappingExposure
+ *     -> PostFX.render() reads it ONCE as `exposure`
+ *       -> bloom prefilter   (threshold/clamp are therefore in EXPOSED units)
+ *       -> composite         (col = scene * exposure, then ACES, then sRGB)
+ *
+ *   `renderer.toneMapping` is NoToneMapping and `outputColorSpace` never
+ *   applies inside this stack (three only encodes when drawing to the canvas,
+ *   and every pass here targets a render target). The composite owns the one
+ *   tone map and the one sRGB encode; the LDR targets are NoColorSpace so SMAA
+ *   and the finish pass cannot encode a second time.
+ *
+ * Bloom is authored in exposed units: `threshold = 1.25` means "25% above
+ * diffuse white". The up chain is weighted by `bloom.scatter` and normalised by
+ * `1 - scatter` so it is energy-preserving — see `_bloomGain()`.
  *
  * The velocity buffer is per-object: every renderable gets a cached prepass
  * material carrying its previous world matrix, so a spinning wheel or a car
@@ -400,8 +413,12 @@ const MOTION_BLUR_FRAG = /* glsl */ `
     // Radial component: a small amount of vanishing-point smear reads as speed
     // even when the geometry velocity is small (cockpit, low-detail distance).
     vec2 toC = vUv - uRadialCentre;
-    vc += toC * uRadial * smoothstep( 0.05, 0.9, length( toC ) );
-    vn += toC * uRadial * smoothstep( 0.05, 0.9, length( toC ) );
+    vec2 radial = toC * uRadial * smoothstep( 0.05, 0.9, length( toC ) );
+    // Re-clamp AFTER the radial term: without this the vanishing-point smear
+    // stacks on top of an already-maxed geometry velocity and the tarmac at the
+    // bottom of a chase frame turns into unreadable streaks.
+    vc = clampVel( vc + radial );
+    vn = clampVel( vn + radial );
 
     float lenC = length( vc * uResolution );
     lenN = length( vn * uResolution );
@@ -444,13 +461,25 @@ const MOTION_BLUR_FRAG = /* glsl */ `
 const BLOOM_PREFILTER_FRAG = /* glsl */ `
   uniform sampler2D tDiffuse;
   uniform vec2  uTexel;
-  uniform float uThreshold;
+  uniform float uExposure;    // THE single exposure, same value the composite uses
+  uniform float uThreshold;   // EXPOSED units: 1.0 == diffuse white
   uniform float uKnee;
-  uniform float uClamp;
+  uniform float uClamp;       // firefly ceiling, EXPOSED units
   varying vec2 vUv;
   ${LUMA_GLSL}
 
-  vec3 fetch( vec2 uv ) { return min( texture( tDiffuse, uv ).rgb, vec3( uClamp ) ); }
+  // Everything the bloom sees is already exposed, so the threshold and the
+  // firefly clamp are expressed relative to the tone map's white point instead
+  // of floating around with whatever the meter picked this frame. The clamp is
+  // a soft (Reinhard) knee, not a hard min(): a hard cut makes the sun disc a
+  // flat plateau and the bloom around it a disc rather than a falloff.
+  vec3 fetch( vec2 uv ) {
+    vec3 c = max( texture( tDiffuse, uv ).rgb, vec3( 0.0 ) ) * uExposure;
+    float m = max( c.r, max( c.g, c.b ) );
+    // m -> m / (1 + m/clamp): identity for small m, asymptotic to uClamp.
+    float soft = m / ( 1.0 + m / uClamp );
+    return c * ( soft / max( m, 1e-5 ) );
+  }
 
   void main() {
     // Karis average over a 2x2 box: weights each sample by 1/(1+luma) so a
@@ -507,6 +536,7 @@ const BLOOM_UP_FRAG = /* glsl */ `
   uniform sampler2D tDiffuse;
   uniform vec2  uTexel;
   uniform float uRadius;
+  uniform float uScatter;    // per-level energy weight; see the note in render()
   varying vec2 vUv;
   void main() {
     vec2 r = uTexel * uRadius;
@@ -519,7 +549,7 @@ const BLOOM_UP_FRAG = /* glsl */ `
     s += texture( tDiffuse, vUv + vec2( -r.x, -r.y ) ).rgb;
     s += texture( tDiffuse, vUv + vec2( 0.0, -r.y ) ).rgb * 2.0;
     s += texture( tDiffuse, vUv + vec2(  r.x, -r.y ) ).rgb;
-    gl_FragColor = vec4( s * 0.0625, 1.0 );
+    gl_FragColor = vec4( s * 0.0625 * uScatter, 1.0 );
   }
 `;
 
@@ -597,7 +627,11 @@ const COMPOSITE_FRAG = /* glsl */ `
   }
 
   void main() {
-    vec3 col = sampleScene( vUv );
+    // THE exposure, applied exactly once, to scene-referred linear radiance.
+    // The bloom chain has already had the identical scalar applied in its own
+    // prefilter, so it is added here in the same exposed space and is NOT
+    // multiplied again.
+    vec3 col = sampleScene( vUv ) * uExposure;
 
     vec3 bloom = texture( tBloom, warp( vUv, uDistortion ) ).rgb;
     vec3 dirt = texture( tDirt, vUv ).rgb;
@@ -618,13 +652,14 @@ const COMPOSITE_FRAG = /* glsl */ `
     }
 
     // --- scene-referred grade (ASC CDL) ------------------------------------
-    col *= uExposure;
     col = pow( max( col * uSlope + uOffset, vec3( 0.0 ) ), uPower );
     // Gentle highlight desaturation before the tone map: keeps sun-lit carbon
     // and white paint from clipping to a flat sheet.
     float l = luma( col );
     col = mix( col, vec3( l ), clamp( ( l - 1.0 ) * uHighlightRolloff, 0.0, 0.6 ) );
 
+    // THE tone map. Exactly one, here, on exposed scene-referred linear values.
+    // renderer.toneMapping is NoToneMapping precisely so this is the only one.
     col = acesFitted( col );
 
     // --- display-referred grade -------------------------------------------
@@ -858,13 +893,24 @@ export class PostFX {
 
     /** Live tunables. Mutate freely; `applySettings()` pushes them to the GPU. */
     this.settings = {
-      // NOTE: the threshold is in LINEAR SCENE-REFERRED units. Sky radiance in this
-      // game sits around 1.0-1.5 and the sun disc at 30, so anything below ~2.0
-      // makes the sky bloom and washes the whole frame out.
-      bloom: { enabled: true, strength: 0.42, radius: 0.85, threshold: 2.6, knee: 0.9, clamp: 60, dirt: 0.20 },
+      // BLOOM IS AUTHORED IN *EXPOSED* UNITS. The prefilter multiplies the scene
+      // by the same single exposure the composite uses, so 1.0 here means
+      // "diffuse white after exposure" — the tone map's shoulder starts around
+      // there. Threshold must sit ABOVE it or ordinary sunlit paint blooms.
+      //   threshold  where the soft knee starts (1.0 = diffuse white)
+      //   knee       width of the quadratic shoulder below the threshold
+      //   clamp      firefly ceiling, soft; a 40x sun disc contributes like a 6x one
+      //   scatter    per-mip energy weight of the upsample chain (see render())
+      bloom: {
+        enabled: true, strength: 0.80, radius: 0.85,
+        threshold: 1.25, knee: 0.55, clamp: 6.0, scatter: 0.70, dirt: 0.10,
+      },
       ao: { enabled: true, intensity: 0.85, radius: 0.9, samples: 16, thickness: 0.55, distanceFallOff: 0.9 },
       dof: { enabled: false, focus: 12, aperture: 0.0006, maxblur: 0.006, bokehScale: 1 },
-      motionBlur: { enabled: true, strength: 0, maxStrength: 0.030, shutter: 0.62, maxPixels: 42 },
+      // A 1/60 s frame at 70 m/s puts hundreds of pixels of ground velocity on
+      // screen. `maxPixels` is what keeps the tarmac legible: ~14 px of sweep
+      // reads as speed, 40 px reads as a smeared mess.
+      motionBlur: { enabled: true, strength: 0, maxStrength: 0.0075, shutter: 0.42, maxPixels: 14 },
       taa: { enabled: true, blend: 0.90, jitter: 1.0, clampScale: 1.25 },
       aberration: 0.005,
       distortion: 0.022,
@@ -1044,13 +1090,15 @@ export class PostFX {
 
     this.bloomPreMat = mat(BLOOM_PREFILTER_FRAG, {
       tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
-      uThreshold: { value: 2.6 }, uKnee: { value: 0.9 }, uClamp: { value: 60 },
+      uExposure: { value: 1 },
+      uThreshold: { value: 1.25 }, uKnee: { value: 0.55 }, uClamp: { value: 6 },
     });
     this.bloomDownMat = mat(BLOOM_DOWN_FRAG, {
       tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2() },
     });
     this.bloomUpMat = mat(BLOOM_UP_FRAG, {
       tDiffuse: { value: null }, uTexel: { value: new THREE.Vector2() }, uRadius: { value: 1.0 },
+      uScatter: { value: 0.70 },
     }, { blending: THREE.AdditiveBlending, transparent: true });
 
     this.lut = makeLookLUT(32);
@@ -1060,7 +1108,7 @@ export class PostFX {
       tDirt: { value: this.dirt }, tDepth: { value: this.depthTexture },
       uLut: { value: this.lut },
       uNear: { value: 0.25 }, uFar: { value: 6000 },
-      uExposure: { value: 1 }, uBloom: { value: 0.42 }, uDirt: { value: 0.2 },
+      uExposure: { value: 1 }, uBloom: { value: 0.19 }, uDirt: { value: 0.1 },
       uAberration: { value: 0.0016 }, uDistortion: { value: 0.02 },
       uSunScreen: { value: new THREE.Vector3(0.5, 0.5, 0) }, uFlare: { value: 0.32 },
       uAspect: { value: w / h }, uLutSize: { value: 32 }, uLutMix: { value: 1 },
@@ -1124,17 +1172,42 @@ export class PostFX {
     return this;
   }
 
+  /** Per-level weight of the additive upsample chain, clamped to stay stable. */
+  _bloomScatter() {
+    return THREE.MathUtils.clamp(this.settings.bloom.scatter ?? 0.70, 0.0, 0.92);
+  }
+
+  /**
+   * ENERGY NORMALISATION — the single most important number in this file.
+   *
+   * The up chain is additive: `mip[i-1] += k * blur(mip[i])`, so after it
+   * unrolls `mip0 = sum( k^i * prefiltered_i )`. A box downsample preserves the
+   * mean, so every `prefiltered_i` has the SAME average as `prefiltered_0` —
+   * which means an unweighted chain (k = 1) hands the composite `levels` times
+   * the energy that was thresholded out. With six levels that is a 6x gain that
+   * nothing downstream accounts for, and the result is not a glow, it is fog.
+   *
+   * Weighting by k and dividing by the geometric sum 1/(1-k) makes the chain
+   * energy-preserving, so `bloom.strength` genuinely means "fraction of the
+   * over-threshold energy scattered back into the frame".
+   */
+  _bloomGain() {
+    const k = this._bloomScatter();
+    return (this.settings.bloom.strength ?? 0.6) * (1 - k);
+  }
+
   applySettings() {
     const s = this.settings;
     const w = this.width, h = this.height;
 
     // Bloom.
     this.bloomPreMat.uniforms.uThreshold.value = s.bloom.threshold;
-    this.bloomPreMat.uniforms.uKnee.value = Math.max(0.05, s.bloom.knee ?? 0.9);
-    this.bloomPreMat.uniforms.uClamp.value = s.bloom.clamp ?? 60;
+    this.bloomPreMat.uniforms.uKnee.value = Math.max(0.05, s.bloom.knee ?? 0.55);
+    this.bloomPreMat.uniforms.uClamp.value = Math.max(1.0, s.bloom.clamp ?? 6);
     this.bloomUpMat.uniforms.uRadius.value = 0.55 + (s.bloom.radius ?? 0.85) * 1.1;
-    this.compositeMat.uniforms.uBloom.value = s.bloom.enabled ? s.bloom.strength : 0;
-    this.compositeMat.uniforms.uDirt.value = s.bloom.dirt ?? 0.2;
+    this.bloomUpMat.uniforms.uScatter.value = this._bloomScatter();
+    this.compositeMat.uniforms.uBloom.value = s.bloom.enabled ? this._bloomGain() : 0;
+    this.compositeMat.uniforms.uDirt.value = s.bloom.dirt ?? 0.1;
 
     // AO.
     this.aoPass.enabled = s.ao.enabled && this._enabled.ao;
@@ -1448,8 +1521,14 @@ export class PostFX {
     }
 
     // --- 7. bloom -----------------------------------------------------------
+    // ONE exposure value for the whole frame, resolved here and handed to both
+    // the bloom prefilter and the composite. Nothing else in the stack scales
+    // radiance: `renderer.toneMapping` is NoToneMapping, so this is it.
+    const exposure = r.toneMappingExposure * s.exposureTrim;
+
     if (s.bloom.enabled && this._enabled.bloom) {
       this.bloomPreMat.uniforms.tDiffuse.value = src.texture;
+      this.bloomPreMat.uniforms.uExposure.value = exposure;
       this.bloomPreMat.uniforms.uTexel.value.set(1 / w, 1 / h);
       this._blit(this.bloomPreMat, this.bloomRT[0]);
       const n = this.bloomLevels;
@@ -1459,6 +1538,7 @@ export class PostFX {
         this.bloomDownMat.uniforms.uTexel.value.set(1 / from.width, 1 / from.height);
         this._blit(this.bloomDownMat, this.bloomRT[i]);
       }
+      this.bloomUpMat.uniforms.uScatter.value = this._bloomScatter();
       for (let i = n - 1; i > 0; i--) {
         const from = this.bloomRT[i];
         this.bloomUpMat.uniforms.tDiffuse.value = from.texture;
@@ -1469,9 +1549,9 @@ export class PostFX {
 
     // --- 8. composite -------------------------------------------------------
     this.compositeMat.uniforms.tDiffuse.value = src.texture;
-    this.compositeMat.uniforms.uExposure.value = r.toneMappingExposure * s.exposureTrim;
+    this.compositeMat.uniforms.uExposure.value = exposure;
     this.compositeMat.uniforms.uBloom.value =
-      (s.bloom.enabled && this._enabled.bloom) ? s.bloom.strength : 0;
+      (s.bloom.enabled && this._enabled.bloom) ? this._bloomGain() : 0;
     this._blit(this.compositeMat, this.ldrA);
 
     // --- 9/10. SMAA + finish ------------------------------------------------

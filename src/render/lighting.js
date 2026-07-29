@@ -177,16 +177,30 @@ export class Lighting {
     this.environmentIntensity = opts.environmentIntensity ?? 1.0;
 
     // -- exposure ----------------------------------------------------------
-    this.exposureBias = opts.exposureBias ?? 3.05;
+    //
+    // CALIBRATION. `exposureBias` is not a taste knob, it is the constant that
+    // makes the metered EV land on the tone map, so it is only meaningful
+    // against measured scene radiances. At 15:20 with the sky fixed: asphalt
+    // 0.06-0.24, white kerb paint 0.55, sunlit cumulus 0.3-2.8, sun disc 19.
+    // An 18% grey in that light is ~0.19, and the ACES fit wants it near 0.21
+    // exposed to print as a 0.40 mid-tone — hence ~2.3x at the reference EV.
+    //
+    // (It was 3.05 while the cloud march was handing the PMREM bake a 20x-too-
+    // bright sky; the ambient that inflated made everything look correctly lit
+    // at half this exposure. Fixing the sky is what moved this number.)
+    this.exposureBias = opts.exposureBias ?? 4.85;
     this.adaptation = opts.adaptation ?? 0.72;   // 1 = full auto-exposure, 0 = fixed
     this.referenceEV = opts.referenceEV ?? 1.35; // metered EV100 of a clear noon
-    this.exposureRange = [0.20, 4.2];
+    this.exposureRange = [0.35, 6.0];
     this.exposureOverride = null;
 
     // -- aerial perspective -------------------------------------------------
-    this.aerialStrength = opts.aerialStrength ?? 1.55;
+    // 1.55 put ~75% haze on a 2 km hill at a low sun, which erased the sky's
+    // own colour and left golden hour looking overcast. 0.90 lands nearer the
+    // 30-40% a photograph shows at that range, so the distance keeps contrast.
+    this.aerialStrength = opts.aerialStrength ?? 0.90;
     this.aerialHeightScale = opts.aerialHeightScale ?? 850;
-    this.aerialSunGlow = opts.aerialSunGlow ?? 0.09;
+    this.aerialSunGlow = opts.aerialSunGlow ?? 0.13;
 
     const q = new URLSearchParams(typeof location !== 'undefined' ? location.search : '');
     if (q.has('exposure')) this.exposureOverride = parseFloat(q.get('exposure'));

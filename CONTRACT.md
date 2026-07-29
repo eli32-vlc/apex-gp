@@ -462,13 +462,70 @@ WEATHER_STATES
 ```
 
 ### `game/race.js`
+Race control (the session) **and** the game's front end. The constructor
+signature is unchanged, so `core/engine.js` needs no edit; everything else is
+additive. Optional constructor keys: `field, environment, weather, engine,
+sessionType, format, difficulty, ui, seed`. Anything not passed is resolved
+lazily from `window.__APEX__.engine` on the first `update()`.
+
 ```js
 const session = new RaceSession({ circuit, cars, totalLaps, playerIndex });
-session.start() / session.update(dt) / session.setFlag(f)
+session.start()                          // arm a grand prix + lights sequence
+session.update(dt)                       // ONE FIXED STEP; call after field.update()
 session.snapshot(index?)   // HUD-ready: lap, sector status, deltas, standings
 session.carDots()          // minimap positions
-session.standings / session.phase / session.flag / session.drsEnabled
+
+// weekend
+session.beginWeekend(format?, opts?)     // 'quick'|'grandPrix'|'sprint'|'timeTrial'
+session.beginSession(type, opts?)        // 'practice'|'q1'|'q2'|'q3'|'race'|'timeTrial'
+session.advanceWeekend() / session.nextSessionType
+session.classify()                       // -> [{ position, code, timeText, points, ... }]
+session.setDifficulty('rookie'|'amateur'|'pro'|'expert'|'legend')
+
+// race control
+session.setFlag(f) / session.localFlag(sector, kind, seconds)
+session.deployVSC(s) / session.endVSC()
+session.deploySafetyCar(laps) / session.endSafetyCar()
+session.throwRedFlag(reason) / session.resumeFromRed()
+session.requestPit(index?, { compound }) / session.cancelPit(index?)
+session.addPenalty(index, seconds, reason) / session.retire(index, reason)
+session.skipFormation() / session.seedReferenceTimes()
+
+session.standings / .phase / .flag / .sectorFlags / .drsEnabled
+session.classification / .fastestLap / .messages / .frontEnd
 ```
+`phase` ∈ `formation | grid | countdown | green | running | red | finished |
+classified`. `flag` ∈ `green | yellow | double | blue | red | sc | vsc |
+chequered`.
+
+**It writes to the sim**, in three documented places only: `_kinematic()` poses
+a car along the circuit where the tyre model cannot help (formation lap, pit
+lane, garage); SC/VSC/limiter clamp `vehicle.u/v` *after* `field.update()` has
+stepped physics; and `cfg.mass` / `cfg.tyreWearRate` track fuel and compound
+(`_deriveGeometry()` is re-run so the static corner loads stay consistent).
+It also publishes `telemetry.{fuelKg, compound, tyreAge, tyreLife}` for the HUD,
+drives `environment.setStartLights(n)` for the five-red-lights sequence, and
+rewrites the `aCell` attribute of the `MarshalPosts` flag instances so local
+yellow/blue/chequered flags actually fly.
+
+Exports: `RaceSession` (default too), `RaceFrontEnd`, `POINTS`, `TYRES`,
+`DRY_COMPOUNDS`, `DIFFICULTIES`, `SESSION_DEFS`, `WEEKEND_FORMATS`,
+`PIT_SPEED_LIMIT`, `formatDelta`, `formatClock`, `formatSector`.
+
+**Front end.** `RaceFrontEnd` mounts `#apex-frontend` (z-index 40) into `#app`
+and owns the title, setup, pause, settings and results screens, styled to the
+HUD's design language. It drives the engine only through documented API
+(`engine.frozen`, `rig.setMode`, `hud.setVisible/setGlass`, `weather.setState`,
+`audio.setMasterVolume`, `vehicle.setAssists`). **It removes itself the instant
+`engine.captureShot` is set and never mounts under `navigator.webdriver`**, so
+`tools/shot.mjs` output is untouched. Query flags: `?ui=0` force off,
+`?ui=1` force on (which is how the shell itself can be screenshotted).
+
+Race control likewise gets out of the way during a capture: it observes timing
+and standings but never steers, and `seedReferenceTimes()` gives the staged
+field a coherent set of lap/sector times derived from the AI speed profile so
+the `hud` shot shows a real timing tower instead of dashes. The `grid` shot gets
+five red lights on the gantry.
 
 ---
 

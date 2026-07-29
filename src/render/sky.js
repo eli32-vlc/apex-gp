@@ -24,9 +24,12 @@
  * CONVENTIONS
  *   `sunDirection` is a UNIT vector pointing FROM the origin TOWARD the sun.
  *   +Y is up. Azimuth 0 = +Z ("north"), increasing toward +X ("east").
- *   Radiance is scene-referred linear; noon zenith sits near 1.0 and the sun
- *   disc is clamped to `uMaxRadiance` (30) so bloom has something to grab
- *   without the PMREM integrator eating a 19000x spike.
+ *   Radiance is scene-referred linear and ABSOLUTE — the numbers this file
+ *   emits are the numbers the exposure meter and the bloom threshold reason
+ *   about, so they have to be internally consistent. Measured at 15:20:
+ *   zenith ~0.18, horizon ~0.42, sunlit cumulus ~1-2, sun disc ~24. Output is
+ *   SOFT-clamped toward `uMaxRadiance` (x/(1+x/M)) rather than hard-clipped, so
+ *   the disc keeps a gradient and the PMREM integrator never eats a spike.
  */
 
 import * as THREE from 'three';
@@ -335,7 +338,14 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, out float transmittance, out float
   float mu = dot( rd, sun );
   // Two-lobe phase: forward lobe for the silver lining, mild back lobe for the
   // glow on the shadowed side.
-  float phase = mix( hgPhase( mu, 0.78 ), hgPhase( mu, -0.22 ), 0.32 ) * 4.0;
+  //
+  // g = 0.78 gave a forward peak of ~11.7x. Every cloud within ~20 degrees of
+  // the sun therefore rendered at 4-10 radiance against a 0.18 sky — a 50:1
+  // ratio that no tone map can hold, and the reason a camera pointed at the sun
+  // washed out while one pointed away from it looked fine. g = 0.60 peaks ~2.2x
+  // and redistributes that energy to the sides, which is what a real cumulus
+  // does anyway.
+  float phase = mix( hgPhase( mu, 0.60 ), hgPhase( mu, -0.22 ), 0.32 ) * 4.0;
 
   vec3 sunT = sunTransmittance( ro + vec3( 0.0, uCloudBase, 0.0 ), sun );
   vec3 sunCol = sunT * uSunIrradiance * 11.0 * uCloudGain;
@@ -355,13 +365,30 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, out float transmittance, out float
       // a cumulus read as a solid volume instead of a cotton ball.
       float powder = 1.0 - exp( -ld * uCloudAbsorption * 2.4 );
       vec3 direct = sunCol * beer * ( 0.35 + 0.65 * powder ) * phase;
-      vec3 ambient = mix( uSkyHorizon * 0.55, uSkyZenith * 1.25, alt ) * ( 0.25 + 0.75 * alt ) * 2.4;
+      // AMBIENT ON THE CLOUD = the sky the cloud can see, times its albedo.
+      // uSkyZenith/uSkyHorizon are raw radiances, so the only honest gain here
+      // is <= 1. The old ( x1.25 zenith ) x 2.4 was a ~3.5x invention on top of
+      // a horizon probe that points at the sun — which is why golden hour was
+      // 30x brighter than mid-afternoon instead of dimmer, and why the PMREM
+      // baked off this sky lifted the whole scene's ambient with it.
+      vec3 ambient = mix( uSkyHorizon * 0.60, uSkyZenith, alt ) * ( 0.35 + 0.65 * alt ) * 0.85;
 
       float ext = d * uCloudAbsorption;
       float stepT = exp( -ext * ds );
-      // Energy-conserving analytic integration over the segment.
-      vec3 S = ( direct + ambient ) * d;
-      acc += transmittance * ( S - S * stepT ) / max( ext, 1e-6 );
+      // ENERGY CONSERVATION. The previous form built the source as
+      // ( direct + ambient ) * d and then divided by ext = d * uCloudAbsorption,
+      // which cancels the density and leaves a single-scattering albedo of
+      // 1 / uCloudAbsorption = 182. A cloud cannot scatter 182x what falls on
+      // it; that factor is where a sunlit cumulus at 24 scene-referred radiance
+      // (against a 0.18 sky) came from, and it scaled with the step length, so
+      // grazing horizon rays — exactly the ones a chase camera looks along —
+      // got the worst of it.
+      //
+      // The correct segment integral for a source radiance S is S * (1 - T),
+      // which saturates at S: an opaque cloud reaches the radiance actually
+      // incident on it and no more. uCloudGain is now a real albedo-ish scale.
+      vec3 S = direct + ambient;
+      acc += transmittance * S * ( 1.0 - stepT );
       transmittance *= stepT;
     }
     t += ds;
@@ -441,7 +468,13 @@ void main() {
     sky = sky * cloudT + cloud;
   }
 
-  sky = clamp( sky * uIntensity, vec3( 0.0 ), vec3( uMaxRadiance ) );
+  // SOFT clamp, not a hard one. A hard min() turns the sun disc into a flat
+  // plateau, which the bloom downsampler then reads as a uniform bright DISC
+  // instead of a peak with falloff. x/(1+x/M) is the identity for small x and
+  // asymptotic to uMaxRadiance, so the disc keeps its limb gradient while the
+  // PMREM integrator never sees an unbounded spike.
+  sky = max( sky * uIntensity, vec3( 0.0 ) );
+  sky = sky / ( 1.0 + sky / uMaxRadiance );
   gl_FragColor = vec4( sky, 1.0 );
 }
 `;
@@ -542,7 +575,12 @@ const FOG_FRAGMENT = /* glsl */ `
     vec3 apexScatter = mix( apexAerialHorizon, apexAerialZenith, apexUp );
     apexScatter += apexAerialSunHaze * apexPhase * apexAerialParams.z;
 
-    gl_FragColor.rgb = mix( gl_FragColor.rgb, apexScatter * fogColor, apexAmount );
+    // apexScatter is ALREADY an absolute radiance (the sky's own probes, times
+    // the sky's intensity), so it is the answer on its own. Multiplying it by
+    // fogColor — a hue-normalised colour scaled by whatever the caller felt
+    // like — tinted the haze twice and detached its brightness from the sky it
+    // is supposed to fade into. fogColor stays declared for other readers.
+    gl_FragColor.rgb = mix( gl_FragColor.rgb, apexScatter, apexAmount );
   }
 #endif
 `;
@@ -616,11 +654,16 @@ export class Sky {
       uMieG: { value: opts.mieG ?? 0.76 },
       uGroundColour: { value: new THREE.Vector3(0.14, 0.13, 0.11) },
       uIntensity: { value: opts.intensity ?? 0.21 },
-      uMaxRadiance: { value: opts.maxRadiance ?? 30 },
+      uMaxRadiance: { value: opts.maxRadiance ?? 40 },
       uViewAltitude: { value: opts.altitude ?? 220 },
 
       uSunAngularRadius: { value: 0.0055 },
-      uSunDiscIntensity: { value: opts.sunDiscIntensity ?? 26 },
+      // The disc has to be the unambiguously brightest thing in any frame it is
+      // in — 26 put it at 5.5 scene units, level with a sunlit cloud, so the
+      // bloom could not tell them apart. 220 lands it at ~21 after the soft
+      // ceiling — comfortably the hottest thing in any frame — and the post
+      // stack's firefly clamp is what bounds its bloom contribution.
+      uSunDiscIntensity: { value: opts.sunDiscIntensity ?? 220 },
 
       uCloudCoverage: { value: opts.cloudCoverage ?? 0.42 },
       uCloudDensity: { value: opts.cloudDensity ?? 0.95 },
@@ -629,7 +672,18 @@ export class Sky {
       uCloudScale: { value: opts.cloudScale ?? 1.0 },
       uCloudOffset: { value: new THREE.Vector3() },
       uCloudAbsorption: { value: opts.cloudAbsorption ?? 0.0055 },
-      uCloudGain: { value: opts.cloudGain ?? 0.42 },
+      // CLOUD RADIANCE. The march multiplies uSunIrradiance by a bare 11.0 and
+      // the phase by another 4.0, so a sunlit cumulus was leaving here at 4-24
+      // scene-referred radiance against a 0.18 zenith and a 0.42 horizon — a
+      // 60:1 cloud-to-sky ratio when a photograph shows about 3:1. Every one of
+      // those pixels sat above any sane bloom threshold, over a huge area, and
+      // that is what turned a camera pointed near the sun into a white sheet.
+      // With the march made energy-conserving this is the cloud's effective
+      // scattering albedo scale: an opaque sunlit face saturates at
+      // sunTransmittance * uSunIrradiance * 11 * gain * phase, so 0.032 lands a
+      // mid-afternoon cumulus a few times the sky's own radiance rather than
+      // sixty times it: white on screen, with shading left in it.
+      uCloudGain: { value: opts.cloudGain ?? 0.22 },
       uSkyZenith: { value: new THREE.Vector3(0.12, 0.2, 0.38) },
       uSkyHorizon: { value: new THREE.Vector3(0.5, 0.6, 0.75) },
 
