@@ -995,16 +995,20 @@ export class WheelSet {
       band.scale.x = c.side;
       spinGroup.add(band);
 
+      // SHADOW BUDGET. Everything from here to the brake duct lives INSIDE the
+      // tyre or immediately behind it, so its shadow is entirely contained in the
+      // tyre's own. With four cascades and twenty cars each of these cost four
+      // extra draw calls per frame for a silhouette nobody can see: the wheels
+      // alone were ~1900 of the ~3600 calls in the `front` frame. The tyre casts,
+      // the rest do not.
       // --- rim -----------------------------------------------------------
       if (high) {
         const barrel = new THREE.Mesh(assets.geometry(geoKey(`barrel/${hw}`), () => buildRimBarrelGeometry(hw)), materials.darkMetal);
         barrel.scale.x = c.side;
-        barrel.castShadow = true;
         spinGroup.add(barrel);
 
         const cover = new THREE.Mesh(assets.geometry(geoKey(`cover/${hw}`), () => buildWheelCoverGeometry(hw)), this._coverMaterial());
         cover.scale.x = c.side;
-        cover.castShadow = true;
         spinGroup.add(cover);
 
         const nut = new THREE.Mesh(assets.geometry(geoKey(`nut/${hw}`), () => buildWheelNutGeometry(hw)), materials.titanium);
@@ -1015,7 +1019,6 @@ export class WheelSet {
           buildRimBarrelGeometry(hw), buildWheelCoverGeometry(hw), buildWheelNutGeometry(hw),
         ])), materials.darkMetal);
         rim.scale.x = c.side;
-        rim.castShadow = true;
         spinGroup.add(rim);
       }
 
@@ -1038,21 +1041,18 @@ export class WheelSet {
         materials.titanium
       );
       upright.position.x = -c.side * 0.055;
-      upright.castShadow = true;
       steerPivot.add(upright);
 
       const caliper = new THREE.Mesh(
         assets.geometry(geoKey(`caliper/${c.side}`), () => buildCaliperGeometry(c.side)),
         materials.caliper
       );
-      caliper.castShadow = true;
       steerPivot.add(caliper);
 
       const duct = new THREE.Mesh(
         assets.geometry(geoKey(`duct/${c.side}/${c.front}/${high}`), () => buildBrakeDuctGeometry(c.side, c.front, high, hw)),
         materials.brakeDuct
       );
-      duct.castShadow = true;
       steerPivot.add(duct);
 
       // --- marbles + rotation blur (player detail only) -------------------
@@ -1060,7 +1060,6 @@ export class WheelSet {
       if (high) {
         const MARBLES = 34;
         marbles = new THREE.InstancedMesh(marbleGeo, this._marbleMaterial(), MARBLES);
-        marbles.castShadow = true;
         marbles.frustumCulled = false;
         const rng = makeRng(hashSeed(`marbles/${c.front}/${c.side}`));
         marbles.userData.slots = [];
@@ -1091,7 +1090,14 @@ export class WheelSet {
       if (high) {
         const linkGeo = (chord, thick) => assets.geometry(geoKey(`link/${chord}/${thick}`), () => buildAeroLinkGeometry(chord, thick));
         linkMeshes = links.map((l) => {
-          const m = new THREE.Mesh(linkGeo(l.chord, l.thick), l.dark ? materials.carbonMatte : materials.titanium);
+          // SUSPENSION LINKS ARE CARBON, NOT BARE METAL. `titanium` is a
+          // roughness-0.9 metal tinted 0x9a9188; on a 60 mm aerofoil under a
+          // bright sky IBL it integrates to a pale warm grey and the wishbones,
+          // track rod and pushrod read as wooden dowels bolted to the car — the
+          // one detail that made every close shot look like a toy. On a real car
+          // every one of these is a carbon fairing. `l.bare` is left as the hook
+          // for anything that genuinely is exposed metal.
+          const m = new THREE.Mesh(linkGeo(l.chord, l.thick), l.bare ? materials.titanium : materials.carbonMatte);
           m.castShadow = true;
           this.group.add(m);
           return m;
@@ -1265,7 +1271,9 @@ export class WheelSet {
       }
       return mergeGeometries(parts);
     });
-    const m = new THREE.Mesh(geo, this.materials.titanium);
+    // Same material as the per-corner links above, or the LOD swap changes the
+    // colour of the suspension as a car crosses 70 m.
+    const m = new THREE.Mesh(geo, this.materials.carbonMatte);
     m.castShadow = true;
     this.group.add(m);
   }

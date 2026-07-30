@@ -131,6 +131,21 @@ const TRACK_LIMIT_MARGIN = 0.95;
 /** Sustained excursion that becomes an official warning. */
 const TRACK_LIMIT_HOLD = 0.22;
 
+/**
+ * Every car keeps a ring buffer of (progress, time) so a gap can be answered
+ * the way a real timing loop answers it — "how long ago was the car ahead
+ * standing where I am now?" — instead of dividing metres by a speed that is
+ * changing under braking. 2048 samples at 30 Hz is 68 s of history, about one
+ * lap, which is exactly as far back as a gap is ever meaningful (beyond that
+ * the car is lapped and the tower says so).
+ */
+const TRACE_N = 2048;
+const TRACE_DT = 1 / 30;
+/** A jump larger than this is a restage, not driving: rebaseline, don't integrate. */
+const TELEPORT_M = 45;
+/** Seconds behind the car ahead, at the detection point, that grants the flap. */
+const DRS_WINDOW = 1.0;
+
 const _v = new THREE.Vector3();
 const _q = new THREE.Quaternion();
 const _m = new THREE.Matrix4();
@@ -172,6 +187,20 @@ export function formatClock(seconds) {
 /** Sector time, ss.sss with no minute field (they are always < 60 s here). */
 export function formatSector(t) {
   return isFinite(t) && t > 0 ? t.toFixed(3) : '--.---';
+}
+
+/**
+ * A race distance, not a lap. `formatLapTime` has no hours field, so a full
+ * grand prix classified through it reads "63:12.480" instead of "1:03:12.480".
+ * Hours appear only once there are any, exactly as a results sheet prints them.
+ */
+export function formatRaceTime(seconds) {
+  if (!isFinite(seconds) || seconds <= 0) return '--:--.---';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds - h * 3600) / 60);
+  const s = seconds - h * 3600 - m * 60;
+  const mm = h > 0 && m < 10 ? `0${m}` : `${m}`;
+  return `${h > 0 ? `${h}:` : ''}${mm}:${s < 10 ? '0' : ''}${s.toFixed(3)}`;
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -260,8 +289,16 @@ export class RaceSession {
 
   _makeState(c, i) {
     const L = this.circuit.length;
-    const s = c.vehicle.trackS;
+    const s = isFinite(c.vehicle.trackS) ? c.vehicle.trackS : 0;
+    // Reuse the ring buffers across `beginSession()` so a weekend does not
+    // allocate 650 kB per session; `_resetTrace` just empties them.
+    const trace = this.state?.[i]?.trace ?? {
+      p: new Float64Array(TRACE_N), t: new Float64Array(TRACE_N),
+      head: -1, count: 0, last: -1e9,
+    };
+    trace.head = -1; trace.count = 0; trace.last = -1e9;
     return {
+      trace,
       index: i,
       code: c.entry.driver.code,
       name: c.entry.driver.name,
@@ -307,6 +344,9 @@ export class RaceSession {
       pitRequests: 0,
       pitStops: 0,
       pitState: null,
+      drs: false,
+      drsOpen: false,
+      drsArmed: -1,                // index of the zone this car has been granted
       penalty: 0,
       penaltyServed: 0,
       penalties: [],
@@ -318,6 +358,8 @@ export class RaceSession {
       finished: false,
       finishTime: Infinity,
       jumpStart: false,
+      parkS: null,                 // where a parked/retired car is held
+      parkLat: 0,
       startProgress: 0,
       grid: i + 1,
       points: 0,
@@ -474,8 +516,71 @@ export class RaceSession {
     return this;
   }
 
+  /**
+   * A grid nobody qualified for.
+   *
+   * The AI's personas already carry a pecking order — `paceScale` spreads the
+   * field over about 1.6 s a lap — so ordering by pace alone reproduces the
+   * entry list exactly, teams in pairs, which is the one thing a real starting
+   * grid never looks like. What breaks that up in reality is driver form on the
+   * day, and the two effects are calibrated against each other: a real
+   * qualifying sheet spans roughly 2 s from pole to P20 while a driver's
+   * session-to-session scatter is only a couple of tenths. So `QUALI_SPREAD`
+   * scales the race-pace deficit up to a qualifying deficit and `scatter` stays
+   * deliberately small — big enough to shuffle team-mates and the cars inside a
+   * performance bracket, far too small to move a midfield car onto the front
+   * row. Deterministic from the master seed.
+   *
+   * `playerSlot` (1-based) forces the player into a slot after the sort, which
+   * is what the setup screen's GRID row asks for; without it the player is
+   * seeded from their team-mate's pace, so the grid honours the car they are
+   * actually driving.
+   */
+  seedGrid({ scatter = 0.20, playerSlot = null } = {}) {
+    const ref = this._reference();
+    const lap = ref?.lap ?? 68;
+    const QUALI_SPREAD = 1.15;
+    const rng = makeRng(hashSeed(`grid:${this.format}:${this.cars.length}`));
+    const paceOf = (index) => this.cars[index].ai?.persona?.paceScale ?? NaN;
+    const paces = this.cars.map((_, i) => paceOf(i)).filter(isFinite).sort((a, b) => a - b);
+    const median = paces.length ? paces[paces.length >> 1] : 1;
+    // The player has no persona. Their team-mate is in the same car, so that is
+    // the honest performance estimate; fall back to the field median.
+    const mate = this.cars.findIndex((c, i) => i !== this.playerIndex
+      && c.entry.team === this.cars[this.playerIndex]?.entry.team && isFinite(paceOf(i)));
+    const playerPace = mate >= 0 ? paceOf(mate) : median;
+
+    const rows = this.state.map((st) => {
+      const pace = isFinite(paceOf(st.index)) ? paceOf(st.index) : playerPace;
+      const t = (1 / clamp(pace, 0.5, 1) - 1) * lap * QUALI_SPREAD + (rng() - 0.5) * 2 * scatter;
+      return { index: st.index, t };
+    });
+    rows.sort((a, b) => a.t - b.t);
+
+    let order = rows.map((r) => r.index);
+    if (playerSlot != null) {
+      const want = clamp(Math.round(playerSlot), 1, order.length) - 1;
+      order = order.filter((i) => i !== this.playerIndex);
+      order.splice(want, 0, this.playerIndex);
+    }
+    this.gridOrder = order;
+    // The timesheet that would have produced this grid, pole-relative. The
+    // player's own entry is only meaningful when they were not forced into a
+    // slot, so it is reported as NaN when it would be a fiction.
+    const t0 = rows[0].t;
+    const byIndex = new Map(rows.map((r) => [r.index, r.t - t0]));
+    this.gridTimes = order.map((i) => (playerSlot != null && i === this.playerIndex
+      ? NaN : byIndex.get(i)));
+    return this;
+  }
+
   /** Put the field on the grid in classification order and arm the start. */
   _stageGrid(opts = {}) {
+    // No qualifying result to work from (a quick race, or a restart before the
+    // weekend has run its Saturday) — invent a believable one.
+    if (opts.seedGrid !== false && !this.qualifyingResult) {
+      this.seedGrid({ playerSlot: opts.playerSlot ?? this.playerSlot ?? null });
+    }
     const order = this.gridOrder;
     order.forEach((carIndex, slotIndex) => {
       const slot = this.circuit.gridSlot(slotIndex);
@@ -749,10 +854,27 @@ export class RaceSession {
   seedReferenceTimes({ spread = true } = {}) {
     const ref = this._reference();
     if (!ref) return this;
+
+    // The timesheet has to agree with the running order. Seeding each driver's
+    // pace purely from their persona does not: the field is dropped wherever the
+    // harness put it, so the leader can end up a second a lap slower than the
+    // car fourth on the road, which is the one thing that makes a timing tower
+    // read as fake. So the deficit is mostly a function of *position* — the car
+    // in front is, on average, the quicker car — with the persona and a seeded
+    // jitter supplying the rest, so it is not a perfect staircase either.
+    const byRoad = [...this.state].sort((a, b) => b.progress - a.progress);
+    const rank = new Map(byRoad.map((st, i) => [st.index, i]));
+    const n = Math.max(1, byRoad.length - 1);
+    const rng = makeRng(hashSeed(`sheet:${this.sessionType}`));
+    const jitter = new Map(this.state.map((st) => [st.index, (rng() - 0.5) * 2]));
     const paceOf = (st) => {
-      const ai = this.cars[st.index].ai;
-      const p = ai?.persona?.paceScale ?? 1.0;
-      return spread ? clamp(1 / p, 0.985, 1.045) : 1;
+      if (!spread) return 1;
+      const pos = (rank.get(st.index) ?? 0) / n;                       // 0 = leader
+      const persona = 1 / clamp(this.cars[st.index].ai?.persona?.paceScale ?? 1, 0.5, 1);
+      // 0 → +2.4% over the field, plus a quarter of the persona's own deficit
+      // and ±0.25% of scatter. Roughly a 1.7 s spread over a 68 s lap.
+      const k = 1 + pos * 0.024 + (persona - 1) * 0.25 + jitter.get(st.index) * 0.0025;
+      return clamp(k, 0.99, 1.06);
     };
     let bestSeen = Infinity, bestBy = null;
     for (const st of this.state) {
@@ -776,7 +898,13 @@ export class RaceSession {
       if (st.bestLap < bestSeen) { bestSeen = st.bestLap; bestBy = st; }
     }
     this.bestLapOverall = bestSeen;
-    this.bestSectors = [0, 1, 2].map((i) => Math.min(...this.state.map((s) => s.bestSectorTimes[i])));
+    // Session best has to include the splits banked on the lap in progress,
+    // otherwise a sector graded 'purple' below is quicker than the session best
+    // it was graded against.
+    this.bestSectors = [0, 1, 2].map((i) => Math.min(
+      ...this.state.map((s) => s.bestSectorTimes[i]),
+      ...this.state.map((s) => (s.currentSectors[i] > 0 ? s.currentSectors[i] : Infinity)),
+    ));
     for (const st of this.state) {
       for (let i = 0; i < 3; i++) {
         if (st.currentSectors[i] <= 0) continue;
@@ -785,7 +913,10 @@ export class RaceSession {
       }
     }
     if (bestBy) {
-      this.fastestLap = { code: bestBy.code, index: bestBy.index, time: bestBy.bestLap, colour: bestBy.colour, lap: 1 };
+      this.fastestLap = {
+        code: bestBy.code, index: bestBy.index, time: bestBy.bestLap,
+        colour: bestBy.colour, lap: Math.max(1, bestBy.lapsDone),
+      };
     }
     return this;
   }
@@ -800,13 +931,27 @@ export class RaceSession {
       this.lights = 5;
       this.countdown = 1.2;
       this.banner = 'GRID';
+      this.messages.length = 0;
       this.environment?.setStartLights?.(5);
+      // The harness stages the grid by CAR INDEX, which is the entry list — so
+      // the photograph came out with both cars of every team side by side in all
+      // ten rows, the one thing a real grid never looks like. `gridOrder` is the
+      // authority on who starts where, so put them where they qualified. This
+      // runs from the capture watchdog, i.e. after the harness's own staging.
       this.gridOrder.forEach((carIndex, slot) => {
         const st = this.state[carIndex];
         st.grid = slot + 1;
         st.position = slot + 1;
+        const box = this.circuit.gridSlot(slot);
+        const car = this.cars[carIndex];
+        car.vehicle.reset({ s: box.s, lateral: box.lateral, speed: 0 });
+        st.lastS = box.s;
+        st.lapsDone = 0;
+        st.progress = box.s - this.circuit.length;
+        if (this.field) { car.distance = 0; car.lastS = box.s; car.lap = 1; car.inPit = false; }
       });
       this._rank();
+      this.field?.syncModels?.();
       return;
     }
     // Every other shot is a car at racing pace: green flag, mid-race.
@@ -814,18 +959,57 @@ export class RaceSession {
     this.flag = 'green';
     this.sectorFlags = ['green', 'green', 'green'];
     this.banner = null;
-    this.raceStart = this.raceStart || this.time;
+    // `banner` falls back to the newest race-control message, and the staging
+    // messages ('FORMATION LAP', 'LIGHTS') are still in the feed — they would
+    // caption a green-flag frame with the wrong thing.
+    this.messages.length = 0;
+    this.incidents.length = 0;
+    // `this.time` is 0 on the frame a capture is armed, so `||` would leave the
+    // race start at zero and every elapsed time with it.
+    if (!(this.raceStart > 0)) this.raceStart = Math.max(1e-3, this.time);
     this.drsEnabled = true;
     this.environment?.setStartLights?.(0);
     for (const st of this.state) {
       st.pitState = null;
       st.pit = false;
       st.pitRequested = false;
-      st.lapsDone = Math.max(st.lapsDone, 1);
+      // Mid-race means the third lap or later: DRS is only armed from lap 3, and
+      // the `hud` shot is specified as a run down a DRS straight.
+      st.lapsDone = Math.max(st.lapsDone, 2);
+      st.tyreFittedLap = st.lapsDone - 2;
     }
     // The harness drops the field mid-circuit with no history: rebuild one.
+    // Order matters — `seedReferenceTimes` seeds each driver's pace from where
+    // they are on the road, so the monotonic distance has to be true first.
+    this._rebaseline();
+    // The harness drops the field on a straight, i.e. past the detection loop it
+    // would have had to cross to get there — so re-run that decision rather than
+    // leaving every car un-armed and the DRS panel dark.
+    const zones = this.circuit.drsZones;
+    for (const st of this.state) {
+      st.drsArmed = -1;
+      const z = zones.indexOf(this.circuit.drsZoneAt(this.cars[st.index].vehicle.trackS));
+      if (z >= 0) this._armDRS(st, z);
+    }
     this.seedReferenceTimes();
     this._rank();
+  }
+
+  /**
+   * Re-derive the monotonic distance from where the cars actually are. Anything
+   * that moves the field without driving it there — a capture restage, a resume,
+   * a red-flag grid — has to call this or `progress` (and every gap built on it)
+   * describes the old positions.
+   */
+  _rebaseline() {
+    const L = this.circuit.length;
+    for (const st of this.state) {
+      const s = this.cars[st.index].vehicle.trackS;
+      st.lastS = s;
+      st.progress = st.lapsDone * L + s;
+      st.trace.head = -1; st.trace.count = 0; st.trace.last = -1e9;
+    }
+    return this;
   }
 
   get capturing() { return !!(this.engine?.captureShot); }
@@ -885,13 +1069,39 @@ export class RaceSession {
     v._updateTelemetry?.();
   }
 
+  /**
+   * Put a car in its garage and leave it there.
+   *
+   * NOTE: this must NOT set `car.inPit`. `OpponentField.update` treats that flag
+   * as "a pit stop is in progress" and hands the car straight to `_stepPit`,
+   * which dereferences `ai._pit` — an object only the field itself creates. Race
+   * control setting the flag on its own crashed the whole sim on the first
+   * qualifying segment that eliminated anybody. Parked cars are held by
+   * `_updateParked` instead, which is race control's own documented mechanism.
+   */
   _parkInGarage(car, st) {
     const c = this.circuit;
-    const box = c.wrapS(-150 + Math.floor(st.index / 2) * 15);
-    const lat = -(c.halfWidth + 10.5);
-    this._kinematic(car, box, lat, 0, 1 / 60);
+    st.parkS = c.wrapS(-150 + Math.floor(st.index / 2) * 15);
+    st.parkLat = -(c.halfWidth + 10.5);
     st.out = true;
-    if (this.field) car.inPit = true;
+    this._kinematic(car, st.parkS, st.parkLat, 0, 1 / 60);
+  }
+
+  /**
+   * Hold every parked car still. The field steps its AI and physics for eliminated
+   * and retired cars regardless, so without this they simply drive out of the
+   * garage again on the next frame. Race control runs after `field.update()`, so
+   * re-posing here is the last word.
+   */
+  _updateParked(dt) {
+    for (const st of this.state) {
+      if (!st.out && !st.retired) continue;
+      if (st.parkS == null) continue;
+      const car = this.cars[st.index];
+      if (car.inPit) continue;                 // a real pit stop owns the car
+      this._kinematic(car, st.parkS, st.parkLat ?? 0, 0, dt);
+      if (car.ai) { car.ai.launched = false; car.ai.launchTimer = 0; }
+    }
   }
 
   // ── main update ─────────────────────────────────────────────────────────
@@ -937,6 +1147,7 @@ export class RaceSession {
 
     this._updateStrategy(dt);
     this._updatePits(dt);
+    this._updateParked(dt);
     this._updateSafetyCar(dt);
     this._rank();
     this._updateFlags(dt);
@@ -956,14 +1167,24 @@ export class RaceSession {
     const s = v.trackS;
 
     const ds = wrapDelta(st.lastS, s, L);
-    st.progress += ds;
     const prevS = st.lastS;
     st.lastS = s;
+    // A teleport (a capture restaging the field, a red-flag restage) must not
+    // fake a lap — and must not corrupt `progress` either. `wrapDelta` caps the
+    // step at half a lap, so integrating it would leave the monotonic distance
+    // permanently wrong; rebuild it from laps completed instead and throw away
+    // the history, which no longer describes anything the car actually did.
+    const teleport = Math.abs(ds) > TELEPORT_M;
+    if (teleport) {
+      st.progress = st.lapsDone * L + s;
+      st.trace.head = -1; st.trace.count = 0; st.trace.last = -1e9;
+    } else {
+      st.progress += ds;
+    }
+    this._pushTrace(st);
 
     // Nothing to time for a parked or retired car.
     if (st.out || st.retired) return;
-    // A teleport (a capture restaging the field) must not fake a lap.
-    const teleport = Math.abs(ds) > 45;
 
     if (!teleport && ds > 0) {
       // ── timing lines, crossed with sub-frame interpolation ───────────────
@@ -974,6 +1195,16 @@ export class RaceSession {
           const tCross = t0 + dt * (d / ds);
           this._onTimingLine(car, st, k, tCross);
         }
+      }
+      // ── DRS detection loops ───────────────────────────────────────────────
+      // Being within a second HERE is what grants the flap for the zone that
+      // follows. Measuring it continuously once the car is already on the
+      // straight — which is what this used to do — grants DRS to everyone in a
+      // train and takes it away again the instant the driver closes up, which is
+      // both wrong and the reason every car in the field lit up its DRS pill.
+      const zones = this.circuit.drsZones;
+      for (let z = 0; z < zones.length; z++) {
+        if (forwardDelta(prevS, zones[z].detectS, L) < ds) this._armDRS(st, z);
       }
     }
 
@@ -1008,7 +1239,17 @@ export class RaceSession {
       // lap is already running (F1 times lap 1 from lights out).
       st.timingArmed = true;
       st.lapStart = this.sessionType === 'race' && this.raceStart > 0 ? this.raceStart : tCross;
-      if (this.sessionType === 'race') {
+      // A LAP IS A LAP'S WORTH OF ROAD, not just a crossing.
+      //
+      // F1 does time lap 1 from lights out, and on a real circuit that works
+      // because the grid sits ON the timing line. `_stageGrid` puts the field a
+      // few tens of metres BEHIND it, so the first crossing happened about a
+      // second after the lights went out and was banked as a complete lap: a
+      // 13-second "fastest lap of the race" that then poisoned every delta, every
+      // gap and the purple/green grading on the tower for the rest of the session.
+      // `startProgress` is already the monotonic distance at the start, so ask it.
+      const covered = st.progress - (st.startProgress ?? st.progress);
+      if (this.sessionType === 'race' && covered > this.circuit.length * 0.5) {
         st.lapsDone += 1;
         this._recordLap(st, tCross - st.lapStart, tCross);
       }
@@ -1229,7 +1470,8 @@ export class RaceSession {
     if (this.sessionType === 'race') {
       // Restart from a standing grid in current order.
       this.gridOrder = this.standings.filter((s) => !s.retired && !s.out).map((s) => s.index);
-      this._stageGrid({ formation: false });
+      // The restart order is the order they were running in — never re-seeded.
+      this._stageGrid({ formation: false, seedGrid: false });
     } else {
       this.phase = 'running';
       this.flag = 'green';
@@ -1283,7 +1525,18 @@ export class RaceSession {
       vsc.timer -= dt;
       if (vsc.ending > 0) {
         vsc.ending -= dt;
-        if (vsc.ending <= 0) { vsc.active = false; this._restorePace(); this._say('GREEN FLAG', 'VSC ending — green flag', 'ok'); }
+        if (vsc.ending <= 0) {
+          vsc.active = false;
+          this._restorePace();
+          this._say('GREEN FLAG', 'VSC ending — green flag', 'ok');
+          // MUST return. Falling through to the capping loop below re-applied
+          // `_scalePace(VSC_PACE)` on this very frame, which re-captured the
+          // already-restored pace as the new baseline — so a single VSC left the
+          // entire field permanently pegged at 62% of racing pace for the rest of
+          // the grand prix, and nothing ever restored it because `vsc.active` was
+          // now false. The safety-car branch below is already ordered correctly.
+          return;
+        }
       } else if (vsc.timer <= 0) this.endVSC();
       const cap = SC_SPEED * 1.35;
       for (const c of this.cars) {
@@ -1366,8 +1619,41 @@ export class RaceSession {
   // ── DRS ─────────────────────────────────────────────────────────────────
 
   /**
-   * DRS is enabled from lap 3, disabled under yellow/SC/VSC, and only usable
-   * within a second of the car ahead at the detection point.
+   * The car immediately in front on the road — which is what a DRS detection
+   * loop measures against, so it counts lapped traffic and cars out of sequence,
+   * not just the next name up the timing screen.
+   */
+  _carAheadOnRoad(st) {
+    const L = this.circuit.length;
+    const s = this.cars[st.index].vehicle.trackS;
+    let best = null, bestD = Infinity;
+    for (const other of this.state) {
+      if (other === st || other.out || other.retired || other.pit) continue;
+      const d = forwardDelta(s, this.cars[other.index].vehicle.trackS, L);
+      if (d > 0.5 && d < bestD) { bestD = d; best = other; }
+    }
+    return best ? { st: best, distance: bestD } : null;
+  }
+
+  /**
+   * A car has just crossed the detection loop for zone `z`. Latch the
+   * entitlement — it holds for that zone and nothing else, and is re-decided at
+   * every detection point, exactly as the rule works.
+   */
+  _armDRS(st, z) {
+    if (this.sessionType !== 'race') { st.drsArmed = z; return; }
+    const ahead = this._carAheadOnRoad(st);
+    if (!ahead) { st.drsArmed = -1; return; }
+    const va = this.cars[st.index].vehicle.speed;
+    const vb = this.cars[ahead.st.index].vehicle.speed;
+    const gap = ahead.distance / Math.max(30, (va + vb) * 0.5);
+    st.drsArmed = gap < DRS_WINDOW ? z : -1;
+    st.drsDetectGap = gap;
+  }
+
+  /**
+   * DRS is enabled from lap 3, disabled under yellow/SC/VSC, and usable only in
+   * the zone the car was granted at the preceding detection point.
    */
   _updateDRS() {
     const leader = this.standings[0];
@@ -1380,25 +1666,17 @@ export class RaceSession {
     this.drsEnabled = armed && !blocked;
     if (this.field) this.field.drsEnabled = this.drsEnabled;
 
-    const L = this.circuit.length;
+    const zones = this.circuit.drsZones;
     for (const st of this.state) {
-      const car = this.cars[st.index];
-      const v = car.vehicle;
+      const v = this.cars[st.index].vehicle;
       const zone = this.circuit.drsZoneAt(v.trackS);
-      if (!this.drsEnabled || !zone || st.pit || st.out || st.retired) {
-        st.drs = false;
-        v.drsAvailable = st.drs;
-        continue;
-      }
-      // Detection: was the car within 1.0 s of the one ahead at `detectS`?
-      const ahead = this.standings[Math.max(0, st.position - 2)];
-      let within = false;
-      if (ahead && ahead !== st) {
-        const d = forwardDelta(v.trackS, this.cars[ahead.index].vehicle.trackS, L);
-        within = d < 1.0 * Math.max(30, v.speed);
-      }
-      st.drs = within || this.sessionType !== 'race';
+      const z = zone ? zones.indexOf(zone) : -1;
+      st.drs = this.drsEnabled && z >= 0 && st.drsArmed === z
+        && !st.pit && !st.out && !st.retired;
       v.drsAvailable = st.drs;
+      // A timing tower's DRS pill means the flap is OPEN, not that the driver is
+      // entitled to open it — so it reads off what the car is actually doing.
+      st.drsOpen = st.drs && (v.telemetry?.drs ?? v.controls?.drs ?? 0) > 0.5;
     }
   }
 
@@ -1416,12 +1694,15 @@ export class RaceSession {
     this._fuelBurnRate = this._fuelPerLap / Math.max(45, (ref?.lap ?? 90));
     this._fuelKgPerUnit = (laps * 1.85) / 103;
 
+    const startRng = makeRng(hashSeed(`start:${this.sessionType}:${laps}`));
     for (const st of this.state) {
       const car = this.cars[st.index];
       const isRace = this.sessionType === 'race';
       st.fuelStart = isRace ? 103 : 62;
       st.fuel = st.fuelStart;
-      st.compound = car.compound ?? car.ai?.compound ?? 'medium';
+      st.compound = isRace
+        ? this._startingCompound(st, laps, startRng)
+        : (car.compound ?? car.ai?.compound ?? 'soft');
       st.tyreFittedLap = 0;
       st.tyreLife = 1;
       st.pitStops = 0;
@@ -1431,6 +1712,38 @@ export class RaceSession {
       car.vehicle.cfg.tyreWearRate = (car.vehicle.cfg._baseWear ?? car.vehicle.cfg.tyreWearRate)
         * TYRES[st.compound].wear * (st.index === this.playerIndex ? d.wear : 1);
     }
+  }
+
+  /**
+   * What a driver starts the race on.
+   *
+   * Taking whatever compound the entry list happened to carry gave a grid
+   * stratified in blocks — the first eight cars on softs, the next eight on
+   * mediums, the last four on hards — which is the tell that nobody chose
+   * anything. A real grid correlates with qualifying without being sorted by it:
+   * the front runners take the medium for a long first stint and the flexibility
+   * of a soft finish, a handful of cars gamble on a soft start to attack into
+   * the first stops, and the cars with nothing to lose at the back go long on
+   * the hard. Weather overrides everything.
+   */
+  _startingCompound(st, laps, rng) {
+    const wet = this.weather?.wetness ?? 0;
+    if (wet > 0.55) return 'wet';
+    if (wet > 0.22) return 'inter';
+    const slot = Math.max(0, this.gridOrder.indexOf(st.index));
+    const front = slot / Math.max(1, this.gridOrder.length - 1);   // 0 = pole
+    const r = rng();
+    // A short race is a sprint: almost everyone starts on the softest thing
+    // that will last, and the strategy spread collapses.
+    if (laps <= 8) return r < 0.72 ? 'soft' : 'medium';
+    // Chance of the aggressive option falls, and of the long option rises, as
+    // you go down the grid — but neither ever reaches zero, so no contiguous
+    // block of one compound can form.
+    const pSoft = lerp(0.34, 0.14, front);
+    const pHard = lerp(0.08, 0.42, front);
+    if (r < pSoft) return 'soft';
+    if (r > 1 - pHard) return 'hard';
+    return 'medium';
   }
 
   /** A believable one- or two-stop plan for a driver. */
@@ -1754,12 +2067,18 @@ export class RaceSession {
     const leader = rows[0];
     rows.forEach((r, i) => {
       r.position = i + 1;
+      const down = Math.max(0, leader.laps - r.laps);
+      // A gap is only a time when BOTH cars have one. Subtracting two Infinities
+      // — which is what a field that never took the flag produces — put a
+      // literal "+NaN" in every row of the classification.
+      const timed = isFinite(r.elapsed) && isFinite(leader.elapsed);
       r.gap = i === 0 ? 0
-        : (race
-          ? (r.laps < leader.laps ? -(leader.laps - r.laps) : r.elapsed - leader.elapsed)
+        : (race ? (down > 0 ? -down : (timed ? r.elapsed - leader.elapsed : NaN))
           : r.best - leader.best);
       r.timeText = race
-        ? (i === 0 ? formatLapTime(r.elapsed) : r.laps < leader.laps ? `+${leader.laps - r.laps} LAP${leader.laps - r.laps > 1 ? 'S' : ''}` : `+${(r.elapsed - leader.elapsed).toFixed(3)}`)
+        ? (i === 0 ? formatRaceTime(r.elapsed)
+          : down > 0 ? `+${down} LAP${down > 1 ? 'S' : ''}`
+            : timed ? `+${(r.elapsed - leader.elapsed).toFixed(3)}` : '--')
         : formatLapTime(r.best);
       if (r.retired) r.timeText = 'DNF';
       if (r.out && !isFinite(r.best)) r.timeText = 'NO TIME';
@@ -1802,6 +2121,14 @@ export class RaceSession {
     if (!st || st.retired) return this;
     st.retired = true;
     st.retireReason = reason;
+    // Park it where it expired, pulled toward the barrier so it is off the
+    // racing line — which is also what makes the local double yellow honest.
+    const v = this.cars[index]?.vehicle;
+    if (v && st.parkS == null) {
+      st.parkS = v.trackS;
+      const side = Math.sign(v.trackLateral) || 1;
+      st.parkLat = side * (this.circuit.halfWidth + 1.6);
+    }
     this._say('RETIREMENT', `${st.code} is out — ${reason}`, 'danger');
     return this;
   }
@@ -1825,13 +2152,70 @@ export class RaceSession {
     }
   }
 
+  // ── the timing trace ────────────────────────────────────────────────────
+
+  /** Bank (progress, time) at 30 Hz. `progress` is monotonic, so the ring is sorted. */
+  _pushTrace(st) {
+    const tr = st.trace;
+    if (this.time - tr.last < TRACE_DT) return;
+    tr.last = this.time;
+    tr.head = (tr.head + 1) % TRACE_N;
+    tr.p[tr.head] = st.progress;
+    tr.t[tr.head] = this.time;
+    if (tr.count < TRACE_N) tr.count++;
+  }
+
+  /**
+   * When was `st` at monotonic distance `p`? This is the whole of gap
+   * computation: a gap is `now - _traceTimeAt(carAhead, myProgress)`. Because
+   * the ring is sorted by construction it is a binary search, and the answer is
+   * interpolated between samples so it is good to a millisecond.
+   *
+   * Returns NaN when the trace does not reach back that far (a fresh session, a
+   * restage, or a car more than a lap down) — callers fall back to metres.
+   */
+  _traceTimeAt(st, p) {
+    const tr = st.trace;
+    const n = tr.count;
+    if (n < 2) return NaN;
+    const at = (k) => (tr.head - k + TRACE_N * 2) % TRACE_N;
+    // k counts backwards in time, so p[at(k)] DECREASES as k grows.
+    if (tr.p[at(0)] <= p) return tr.t[at(0)];        // ahead of the newest sample
+    if (tr.p[at(n - 1)] > p) return NaN;             // older than the ring holds
+    let lo = 0, hi = n - 1;                          // p[at(lo)] > p >= p[at(hi)]
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (tr.p[at(mid)] > p) lo = mid; else hi = mid;
+    }
+    const a = at(hi), b = at(lo);                    // p[a] <= p < p[b]
+    const span = tr.p[b] - tr.p[a];
+    const f = span > 1e-6 ? (p - tr.p[a]) / span : 0;
+    return tr.t[a] + (tr.t[b] - tr.t[a]) * f;
+  }
+
+  /**
+   * Seconds `behind` is adrift of `ahead`, right now. The trace is the truth;
+   * when it cannot answer (first seconds of a session, straight after a
+   * restage) fall back to metres over the *pair's* mean speed, which at least
+   * does not jitter as one of the two brakes.
+   */
+  _gapBetween(ahead, behind) {
+    const t = this._traceTimeAt(ahead, behind.progress);
+    if (isFinite(t)) return Math.max(0, this.time - t);
+    const d = ahead.progress - behind.progress;
+    const va = this.cars[ahead.index].vehicle.speed;
+    const vb = this.cars[behind.index].vehicle.speed;
+    return Math.max(0, d / Math.max(22, (va + vb) * 0.5));
+  }
+
   // ── standings ───────────────────────────────────────────────────────────
 
   /**
    * Rank the field and produce the two numbers television actually shows: the
-   * gap to the leader and the interval to the car in front. Both are converted
-   * from metres to seconds at the *following* car's speed, which is what makes
-   * them stable through a corner instead of jittering with the leader's pace.
+   * gap to the leader and the interval to the car in front. Both come from the
+   * timing trace — the time at which the car ahead stood where this car is now
+   * — which is the real definition and is stable through a braking zone, where
+   * dividing metres by an instantaneous speed swings by tenths.
    */
   _rank() {
     const race = this.sessionType === 'race';
@@ -1858,14 +2242,20 @@ export class RaceSession {
     for (let i = 0; i < list.length; i++) {
       const st = list[i];
       st.position = i + 1;
-      const v = this.cars[st.index].vehicle;
-      const speed = Math.max(22, v.speed);
       if (race || this.phase !== 'running') {
         const dd = leader.progress - st.progress;
-        st.gap = i === 0 ? 0 : dd / speed;
         st.lapped = dd > this.circuit.length * 0.98;
-        const ahead = list[i - 1];
-        st.interval = i === 0 ? 0 : Math.max(0, (ahead.progress - st.progress) / speed);
+        if (i === 0) { st.gap = 0; st.interval = 0; }
+        else {
+          // Gap to the leader is the measured quantity; the interval is its
+          // first difference. Deriving it that way is what makes the tower
+          // telescope — the intervals sum to the gap, exactly as they do on a
+          // real timing screen — and it costs one lookup per car, not two.
+          // `max` with the car ahead only guards the frame in which a pass
+          // completes, where two independent lookups can cross over.
+          st.gap = Math.max(this._gapBetween(leader, st), list[i - 1].gap);
+          st.interval = st.gap - list[i - 1].gap;
+        }
         if (st.lapped) st.gapText = `+${Math.floor(dd / this.circuit.length)} LAP`;
         else st.gapText = i === 0 ? 'LEADER' : formatGap(st.gap);
       } else {
@@ -1979,13 +2369,17 @@ export class RaceSession {
         number: s.number,
         colour: s.colour,
         position: s.position,
-        gap: s.gap,
-        interval: s.interval,
+        // NULL, not NaN, when there is no time to compare. In practice and
+        // qualifying a driver who has not set a lap has no gap, and the HUD's
+        // tower does `typeof e.interval === 'number'` before formatting it — NaN
+        // passes that test and printed a literal "+NaN" down the timing tower.
+        gap: isFinite(s.gap) ? s.gap : null,
+        interval: isFinite(s.interval) ? s.interval : null,
         gapText: s.position === 1 ? (this.sessionType === 'race' ? 'LEADER' : s.gapText) : s.gapText,
         compound: s.compound,
         tyreAge: s.tyreAge,
         pit: !!s.pit,
-        drs: !!s.drs && this.drsEnabled,
+        drs: !!s.drsOpen,
         blue: !!s.blue,
         retired: s.retired,
         out: s.out,
@@ -2019,6 +2413,12 @@ export class RaceSession {
 // ═══════════════════════════════════════════════════════════════════════════
 // RaceFrontEnd — the game's shell
 // ═══════════════════════════════════════════════════════════════════════════
+
+/** The attract shot's orbit angle, framed by eye. See `_enterAttract`. */
+const ATTRACT_ANGLE = 1.30;
+/** Bounded sway around it: alive, but never wanders out of composition. */
+const ATTRACT_SWAY = 0.085;
+const ATTRACT_RATE = 0.085;
 
 const F_NUM = '"DIN Condensed","Oswald","Avenir Next Condensed","Arial Narrow","Helvetica Neue",sans-serif';
 const F_UI = '"DIN Alternate","Roboto Condensed","Helvetica Neue",Helvetica,Arial,sans-serif';
@@ -2153,7 +2553,7 @@ const CSS = `
 #apex-frontend table{border-collapse:collapse;width:100%;font-size:13px}
 #apex-frontend th{font-size:9px;letter-spacing:2px;color:rgba(223,233,243,.38);font-weight:700;
   text-align:left;padding:0 8px 8px;text-transform:uppercase}
-#apex-frontend td{padding:5px 8px;border-top:1px solid rgba(255,255,255,.05)}
+#apex-frontend td{padding:4px 8px;border-top:1px solid rgba(255,255,255,.05)}
 #apex-frontend tr.me td{background:linear-gradient(90deg,rgba(255,255,255,.17),rgba(255,255,255,.06) 55%,rgba(255,255,255,.03));
   box-shadow:inset 0 1px 0 rgba(255,255,255,.16),inset 0 -1px 0 rgba(255,255,255,.10)}
 #apex-frontend tr.me td.p{color:#fff}
@@ -2165,7 +2565,7 @@ const CSS = `
 #apex-frontend td.pts{font-family:${F_NUM};font-size:15px;color:#22e07c;width:44px}
 #apex-frontend td.c{width:5px;padding:0}
 #apex-frontend td.c span{display:block;width:5px;height:19px;box-shadow:0 0 8px -1px currentColor}
-#apex-frontend .scroll{max-height:52vh;overflow-y:auto;padding:0 24px 14px;
+#apex-frontend .scroll{max-height:66vh;overflow-y:auto;padding:0 24px 14px;
   -webkit-mask-image:linear-gradient(180deg,#000 0,#000 calc(100% - 26px),transparent 100%);
   mask-image:linear-gradient(180deg,#000 0,#000 calc(100% - 26px),transparent 100%)}
 #apex-frontend .purple{color:#c264ff}
@@ -2230,6 +2630,7 @@ export class RaceFrontEnd {
       weather: 'dry',
       difficulty: 'pro',
       laps: session.totalLaps,
+      gridSlot: 0,          // 0 = whatever the seeded qualifying gave you
       camera: 'chase',
       hud: true,
       glass: true,
@@ -2274,12 +2675,23 @@ export class RaceFrontEnd {
 
   /** The shell owns its own rAF: the engine's loop stops while we are up. */
   _loop() {
-    const tick = () => {
+    let last = 0;
+    const tick = (now) => {
       this._raf = requestAnimationFrame(tick);
       // Bail out of the shell entirely the moment a capture starts.
       const capturing = typeof window !== 'undefined' && window.__APEX__?.engine?.captureShot;
       if (capturing && this._root) { this._root.remove(); this._root = null; this.visible = false; return; }
-      if (!this.engine) this.onEngineReady();
+      if (!this.engine) { this.onEngineReady(); last = now; return; }
+      const dt = Math.min(0.1, last ? (now - last) / 1000 : 0);
+      last = now;
+      // The sim is frozen behind the menu but the engine keeps rendering, so the
+      // orbit is the only motion in the shot. Sway it around the framed angle
+      // rather than letting the rig integrate away from the composition.
+      if (this.visible && this._attractT != null && this.engine.rig?.mode === 'hero') {
+        this._attractT += dt;
+        this.engine.rig.orbitAngle = ATTRACT_ANGLE
+          + Math.sin(this._attractT * ATTRACT_RATE) * ATTRACT_SWAY;
+      }
     };
     this._raf = requestAnimationFrame(tick);
   }
@@ -2312,19 +2724,27 @@ export class RaceFrontEnd {
       });
       e.field.syncModels();
       e.rig.setMode('hero');
-      // Three-quarter front from the car's right, lifted well above the hero
-      // shot's beltline framing so the grid behind the pole car reads as the
-      // backdrop rather than the pit wall filling the frame.
-      e.rig.orbitAngle = 0.42;
-      e.rig.orbitAngleTrim = 0.20;
-      e.rig.orbitRadius = 14.5;
-      e.rig.orbitHeight = 3.1;
-      e.rig.orbitDolly = 0.35;
-      e.rig.orbitSpeed = 0.028;
-      // Aim well ahead of the nose so the car sits in the right-hand third and
-      // the menu column has clean, empty frame to live in.
-      e.rig.orbitLead = 0.30;
-      e.rig.orbitFov = 36;
+      // Nearly head-on to the pole car (a ≈ π/2 is dead ahead of the nose), at
+      // wing height, on a long lens. Framed by eye: this puts the hero car in
+      // the right two thirds with the second column of the grid receding
+      // diagonally away behind the menu — depth rather than clutter — and leaves
+      // the left column of the frame completely clean for the menu to live on.
+      // A lifted, wide three-quarter (the previous 14.5 m / 3.1 m / 36°) instead
+      // pointed the lens across the track at the pit garages and cropped the car
+      // into the bottom-left corner.
+      e.rig.orbitAngleTrim = 0.30;
+      e.rig.orbitAngle = ATTRACT_ANGLE;
+      e.rig.orbitRadius = 11.5;
+      e.rig.orbitHeight = 1.55;
+      e.rig.orbitDolly = 0.25;
+      // `orbitLead` shifts the subject the OPPOSITE way to what its name
+      // suggests from this angle: negative pushes the car right, off the menu.
+      e.rig.orbitLead = -0.28;
+      e.rig.orbitFov = 29;
+      // The rig's own drift accumulates without bound, which would rotate this
+      // composition right round inside a minute. The sway below owns the angle.
+      e.rig.orbitSpeed = 0;
+      this._attractT = 0;
       e.rig.snap();
       e.rig.update(1 / 60);
       e.environment?.setStartLights?.(0);
@@ -2455,6 +2875,12 @@ export class RaceFrontEnd {
             <div class="opts" data-group="laps">
               ${[5, 10, 15, 24, 36, 50].map((n) => opt(n, `${n} LAPS`, n === c.laps)).join('')}
             </div></div>
+
+          <div class="row"><div class="lab">STARTING GRID</div>
+            <div class="opts" data-group="gridSlot">
+              ${[[0, 'AS QUALIFIED'], [1, 'POLE'], [5, 'P5'], [10, 'P10'], [16, 'P16'], [20, 'LAST']]
+                .map(([v, l]) => opt(v, l, v === c.gridSlot)).join('')}
+            </div></div>
         </div>
         <div class="foot">
           <div class="btn" data-act="title">BACK</div>
@@ -2470,28 +2896,47 @@ export class RaceFrontEnd {
   _pause() {
     const s = this.session;
     const snap = s.snapshot();
+    const st = s.state[s.playerIndex];
+    const me = snap.standings.find((x) => x.index === s.playerIndex);
     const items = [
       ['RESUME', 'resume'],
       ['SETTINGS', 'settings'],
       ['RESTART SESSION', 'restart'],
       ['QUIT TO TITLE', 'title'],
     ];
+    const tyre = TYRES[st.compound] ?? TYRES.medium;
+    const laps = Math.max(1, s.totalLaps);
+    // Laps of fuel in hand. This uses the burn rate race control actually
+    // calibrated (`_fuelPerLap`, which carries a 0.8-lap reserve) rather than the
+    // flat `103 / laps` the HUD assumes, so the number is the truth: you leave
+    // the grid with a real margin instead of exactly nothing.
+    const perLap = s._fuelPerLap || (103 / laps);
+    const margin = st.fuel / perLap - (laps - snap.lapsDone);
+    const row = (label, value, colour) => `
+      <div class="row" style="grid-template-columns:1fr auto">
+        <div class="lab">${label}</div>
+        <div class="num" style="font-size:21px${colour ? `;color:${colour}` : ''}">${value}</div>
+      </div>`;
+    const outstanding = Math.max(0, st.penalty - st.penaltyServed);
     return `
       <div class="panel pause">
         <div class="rule"></div>
         <div class="head"><h2>PAUSED</h2><div class="sub">${snap.sessionLabel}</div></div>
-        <div class="body" style="gap:10px;padding:18px 20px 6px">
-          <div class="row" style="grid-template-columns:1fr auto">
-            <div class="lab">POSITION</div>
-            <div class="num" style="font-size:24px">P${snap.standings.find((x) => x.index === s.playerIndex)?.position ?? 1}</div>
-          </div>
-          <div class="row" style="grid-template-columns:1fr auto">
-            <div class="lab">LAP</div><div class="num" style="font-size:24px">${snap.lap} / ${snap.totalLaps}</div>
-          </div>
-          <div class="row" style="grid-template-columns:1fr auto">
-            <div class="lab">BEST LAP</div><div class="num" style="font-size:24px">${snap.bestLapText}</div>
-          </div>
-          <div class="menu" style="width:auto;margin-top:12px">
+        <div class="body" style="gap:9px;padding:18px 20px 6px">
+          ${row('POSITION', `P${me?.position ?? 1}`)}
+          ${row('LAP', `${snap.lap} / ${snap.totalLaps}`)}
+          ${row('INTERVAL', me && me.position > 1 && isFinite(me.interval)
+            ? `+${me.interval.toFixed(3)}` : '—')}
+          ${row('BEST LAP', snap.bestLapText)}
+          ${row('TYRES', `<span style="color:${tyre.colour}">${tyre.label}</span>`
+            + `<span style="color:rgba(223,233,243,.5);font-size:14px"> ${st.tyreAge}L`
+            + ` · ${Math.round(st.tyreLife * 100)}%</span>`)}
+          ${row('FUEL', `${st.fuel.toFixed(1)}<span style="font-size:12px;color:rgba(223,233,243,.5)">kg</span>`
+            + `<span style="font-size:14px;color:${margin >= 0 ? '#22e07c' : '#ff2d37'}">`
+            + ` ${margin >= 0 ? '+' : ''}${margin.toFixed(2)}L</span>`)}
+          ${outstanding > 0 ? row('PENALTY', `+${outstanding.toFixed(0)}s`, '#ff9a17') : ''}
+          ${st.warnings > 0 ? row('TRACK LIMITS', `${st.warnings} / 3`, '#ff9a17') : ''}
+          <div class="menu" style="width:auto;margin-top:10px">
             ${items.map(([t, act], i) => `<div class="item${i === 0 ? ' sel' : ''}" data-act="${act}" data-i="${i}"><span class="t">${t}</span></div>`).join('')}
           </div>
         </div>
@@ -2558,7 +3003,7 @@ export class RaceFrontEnd {
                   <td style="font-weight:700;letter-spacing:1.2px">${r.code}<span style="color:rgba(223,233,243,.42);font-weight:600;letter-spacing:.6px"> ${r.name}</span>${r.penalty ? `<span style="color:#ff9a17;font-size:10px;letter-spacing:1.4px"> +${r.penalty}s</span>` : ''}</td>
                   <td style="color:rgba(223,233,243,.55);font-size:11px;letter-spacing:1.1px">${r.team.toUpperCase()}</td>
                   <td class="t">${r.timeText}</td>
-                  <td class="t ${fl && fl.index === r.index ? 'purple' : ''}">${race ? r.bestText : (r.position === 1 ? '—' : `+${(r.gap || 0).toFixed(3)}`)}${fl && fl.index === r.index ? '<span class="fl"></span>' : ''}</td>
+                  <td class="t ${fl && fl.index === r.index ? 'purple' : ''}">${race ? r.bestText : (r.position === 1 ? '—' : isFinite(r.gap) ? `+${r.gap.toFixed(3)}` : '—')}${fl && fl.index === r.index ? '<span class="fl"></span>' : ''}</td>
                   <td class="t">${race ? r.stops : r.laps}</td>
                   <td class="pts">${r.points || ''}</td>
                 </tr>`).join('')}
@@ -2605,7 +3050,7 @@ export class RaceFrontEnd {
   }
 
   _set(group, value, el) {
-    const numeric = ['driver', 'livery', 'circuit', 'laps'];
+    const numeric = ['driver', 'livery', 'circuit', 'laps', 'gridSlot'];
     this.config[group] = numeric.includes(group) ? parseInt(value, 10)
       : (group === 'hud' || group === 'glass' || group === 'assists') ? value === '1'
         : value;
@@ -2675,16 +3120,19 @@ export class RaceFrontEnd {
       // Hand the hero rig its own defaults back after attract mode borrowed it.
       if (e.rig) {
         e.rig.orbitSpeed = 0.22;
+        e.rig.orbitAngleTrim = 0.42;
         e.rig.orbitRadius = 9.4;
         e.rig.orbitHeight = 0.66;
         e.rig.orbitDolly = 1;
         e.rig.orbitLead = 0.06;
         e.rig.orbitFov = 33;
       }
+      this._attractT = null;
       e.audio?.setMasterVolume?.(c.volume);
       e.audio?.resume?.();
     }
-    s.beginWeekend(c.format, { laps: c.laps });
+    s.playerSlot = c.gridSlot > 0 ? c.gridSlot : null;
+    s.beginWeekend(c.format, { laps: c.laps, playerSlot: s.playerSlot });
     this.hide();
     this._flashIntro(s.def.label);
   }

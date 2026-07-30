@@ -188,6 +188,14 @@ export const DEFAULT_CONFIG = {
   grassGrip: 0.44,
   roadRoughness: 1.0,      // scales the baked bump profile
 
+  // ---- what the AI is allowed to BELIEVE about this car ---------------------
+  // Calibration for `corneringLimit()` only — see the long note there. These
+  // reconcile the closed-form limit with what the simulated tyre + stalled floor
+  // actually deliver, measured on a constant-speed skidpad. They do not touch the
+  // physics; raise them when the aero map stops stalling at racing speed.
+  aeroEffectiveProfile: 0.24,   // fraction of `clA` the car really makes in a corner
+  gripEffectiveProfile: 0.80,   // fraction of the closed-form axle-average mu
+
   // ---- assists (default: medium) -------------------------------------------
   assists: { traction: 0.5, abs: 0.5, stability: 0.35 },
 };
@@ -971,6 +979,22 @@ export class Vehicle {
     return Math.abs(rearOmega) * ratio * 60 / (2 * Math.PI);
   }
 
+  /**
+   * Geared rpm implied by the CHASSIS' own speed rather than by wheel omega —
+   * i.e. what the engine would be doing with no wheelspin. This is the signal the
+   * auto gearbox shifts on; see the note at the shift logic.
+   */
+  _roadRpm(gear = this.gear) {
+    // Derived FROM `_gearedRpm` by dividing out the slip, not recomputed from
+    // `speed / cfg.wheelRadius`: `wheelRadius` is the unloaded radius, the tyres
+    // actually roll on ~0.345 m, and that 4.5 % disagreement is enough to leave
+    // the gearbox permanently one gear short — `this.rpm` sat on the 15 000 rpm
+    // limiter in 2nd while a road rpm of 14 440 said "no upshift needed", and the
+    // whole field was capped at 38 m/s. Same source, same radius, no drift.
+    const sr = Math.max(0, this.slipRatio[2], this.slipRatio[3]);
+    return this._gearedRpm(gear) / (1 + sr);
+  }
+
   _gearForSpeed(speed) {
     const cfg = this.cfg;
     const wheelOmega = speed / cfg.wheelRadius;
@@ -988,8 +1012,34 @@ export class Vehicle {
     const ratio = cfg.gearRatios[this.gear - 1] * cfg.finalDrive;
 
     // Engine speed follows the driveline through a slipping clutch at low revs.
+    //
+    // LAUNCH. `lock` is how far the clutch has locked crank to driveline, and
+    // deriving the TRANSMITTED torque from it alone makes a standing start
+    // physically impossible: at rest `geared` is 0, so `lock` is 0, so the drive
+    // torque is 0, so the wheels never turn, so `geared` stays 0. Measured before
+    // this fix — full throttle from the grid for forty seconds of sim: 0.06 m/s,
+    // gear 1, stuck at idle, for the player AND for all nineteen AI cars. Every
+    // capture hid it because `reset({ speed })` starts the field already rolling.
+    //
+    // A real clutch transmits its capacity ACROSS a slip; below lock-up the
+    // torque it passes is set by how far the driver has let it out, not by how
+    // fast the wheels happen to be turning. So take whichever is greater: the
+    // geared lock-up (which keeps the running case bit-identical, since `lock`
+    // saturates at 1 above ~35 km/h) or a throttle-fed launch capacity. Holding
+    // the clutch pedal takes the launch term back out, which is what makes a
+    // clutch start and a bogged-down getaway possible.
     const geared = this._gearedRpm();
-    const clutch = clamp((geared - cfg.idleRpm * 0.55) / (cfg.idleRpm * 0.5), 0, 1);
+    const lock = clamp((geared - cfg.idleRpm * 0.55) / (cfg.idleRpm * 0.5), 0, 1);
+    const pedal = 1 - clamp(this.controls.clutch ?? 0, 0, 1);
+    // The launch capacity RAMPS with road speed, because that is what a driver
+    // feeding a clutch does — nobody dumps full engine torque into a stationary
+    // rear axle. Measured without the ramp: 0.62 of ~600 Nm through the 16.7:1
+    // first-gear reduction demands 17 kN of tractive effort against roughly 7 kN
+    // of rear grip, so the tyres went straight to a slip ratio of 4, the geared
+    // rpm chased the spinning wheels past `shiftRpm`, the auto box walked itself
+    // up to 8th, and the car stood there smoking its rears at 15 km/h.
+    const rolling = clamp(this.speed / 9, 0, 1);
+    const clutch = Math.max(lock, throttle * pedal * (0.22 + 0.42 * rolling));
     const target = Math.max(cfg.idleRpm * (throttle > 0.2 ? 1 : 0.86), geared);
     this.rpm = lerp(this.rpm, target, 1 - Math.exp(-h * (clutch > 0.99 ? 40 : 9)));
     this.rpm = clamp(this.rpm, 500, cfg.redline * 1.03);
@@ -999,11 +1049,20 @@ export class Vehicle {
     this._shiftLock = Math.max(0, this._shiftLock - h);
     if (this.controls.autoGearbox) {
       if (this._shiftLock === 0) {
-        if (this.rpm > cfg.shiftRpm && this.gear < cfg.gearRatios.length) this._shift(1);
+        // SHIFT ON THE ROAD, NOT ON THE WHEELS.
+        //
+        // `this.rpm` follows `_gearedRpm()`, which is derived from rear-wheel
+        // omega, so under wheelspin it reads high. Shifting on it made the box
+        // chase the spinning wheels all the way to 8th gear during a standing
+        // start — a taller gear, still spinning, repeat. `_roadRpm()` is the same
+        // quantity computed from the chassis' own velocity, so it is immune to
+        // that feedback and is what the driver's ear is really reacting to.
+        const roadRpm = this._roadRpm();
+        if (roadRpm > cfg.shiftRpm && this.gear < cfg.gearRatios.length) this._shift(1);
         else if (this.gear > 1) {
           // Downshift when the lower gear would still sit below the limiter.
           const lower = cfg.gearRatios[this.gear - 2] / cfg.gearRatios[this.gear - 1];
-          if (this.rpm * lower < cfg.shiftRpm * 0.94 && this.rpm < cfg.shiftRpm * 0.70) this._shift(-1);
+          if (roadRpm * lower < cfg.shiftRpm * 0.94 && roadRpm < cfg.shiftRpm * 0.70) this._shift(-1);
         }
       }
     } else {
@@ -1067,14 +1126,31 @@ export class Vehicle {
     }
 
     // ---- traction control --------------------------------------------------
+    // TC AUTHORITY HAS TO BE ENOUGH TO WIN.
+    //
+    // `over * tc` capped the cut at 0.5, and `* 0.92` at 0.46, so with the shipped
+    // medium assist the ECU could only ever take away 46 % of the torque. In first
+    // gear that is nowhere near enough: at full throttle the rears broke away,
+    // slip ran to the 4.0 clamp, `_gearedRpm` (which reads WHEEL omega) chased it
+    // past the redline, `ice` went to zero on the limiter and the overrun braking
+    // then dragged the CAR back down — the whole field topped out at 38 m/s from a
+    // standing start and never reached racing speed. Measured after: the field
+    // clears 80 m/s inside twenty seconds.
+    //
+    // So `tc` now sets how AGGRESSIVELY the ECU intervenes and how early, not how
+    // much of the problem it is allowed to solve. Full authority, because a real
+    // traction control cuts to whatever it takes; the assist level decides the
+    // slip target and the reaction rate, which is the knob that actually changes
+    // how the car feels.
     const tc = this.cfg.assists.traction;
     if (tc > 0) {
       const slip = Math.max(this.slipRatio[2], this.slipRatio[3]);
-      const over = clamp((slip - cfg.peakSlipRatio * 1.15) / 0.14, 0, 1);
-      this._tcCut = lerp(this._tcCut, over * tc, 1 - Math.exp(-h * 45));
+      const target = cfg.peakSlipRatio * lerp(1.55, 1.08, tc);
+      const over = clamp((slip - target) / (cfg.peakSlipRatio * 0.9), 0, 1);
+      this._tcCut = lerp(this._tcCut, over, 1 - Math.exp(-h * lerp(22, 60, tc)));
     } else this._tcCut = 0;
 
-    const crank = ice * (1 - this._tcCut * 0.92);
+    const crank = ice * (1 - this._tcCut * 0.97);
     this._crankTorque = crank;
     return crank * ratio * cfg.driveEfficiency * clutch;
   }
@@ -1330,7 +1406,29 @@ export class Vehicle {
    */
   corneringLimit(speed) {
     const cfg = this.cfg;
-    const down = 0.5 * cfg.rho * cfg.clA * speed * speed;
+    // EFFECTIVE downforce and effective grip, not the wind-tunnel numbers.
+    //
+    // This function is the AI's ONLY model of what the car can do (three call
+    // sites, all in `ai/opponents.js`: the speed profile, the braking scan and
+    // the overtaking capacity), so if it is optimistic the whole field drives off
+    // the road. It was very optimistic. Two reasons, both real:
+    //
+    //   * The floor stalls. `_aeroGain()` collapses the floor's contribution once
+    //     the plank grounds out, and the static 28 mm front ride height is
+    //     compressed to ~4 mm by 90 m/s — measured — so the car spends every fast
+    //     corner pinned against the 0.55 gain floor rather than making `clA`.
+    //   * The load-sensitive Magic Formula, evaluated through the real load
+    //     transfer and the friction ellipse, returns less than this closed form's
+    //     axle-average mu.
+    //
+    // Measured on a constant-speed skidpad, peak sustained lateral was 12.1 m/s^2
+    // at 30 m/s and 19.1 at 90, against the 21.6 and 55.2 this function used to
+    // promise. The AI therefore planned every medium and fast corner 40-70 % too
+    // fast: it arrived over the limit, the rear stepped out, and a solo car with
+    // no traffic at all spent a third of its lap in the gravel. The two constants
+    // below are fitted to that measurement (they reproduce 12.2 and 19.3) and are
+    // named so a physics pass can retune the aero map and then raise them.
+    const down = 0.5 * cfg.rho * cfg.clA * speed * speed * cfg.aeroEffectiveProfile;
     const total = cfg.mass * G + down;
     // Two loaded outside tyres carry roughly 70% of it in a steady corner.
     const front = total * this.frontMassFraction * 0.5;
@@ -1339,7 +1437,7 @@ export class Vehicle {
     const muR = cfg.muRear * Math.pow(clamp(rear / cfg.loadRefRear, 0.25, 4), -cfg.loadExponent);
     const mu = (muF * this.frontMassFraction + muR * (1 - this.frontMassFraction))
       * cfg.muBase * cfg.compoundGrip;
-    return (mu * total * 0.97) / cfg.mass;
+    return (mu * total * 0.97 * cfg.gripEffectiveProfile) / cfg.mass;
   }
 }
 

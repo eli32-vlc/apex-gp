@@ -42,7 +42,7 @@ import * as THREE from 'three';
 import { assets, mergeGeometries, setShadows } from '../core/assets.js';
 import {
   grass, gravel, concrete, asphalt, brushedMetal,
-  crowdSprite, CROWD_COLS, CROWD_ROWS, foliageSprite,
+  crowdSprite, CROWD_COLS, CROWD_ROWS,
   mapsToMaterial, setRepeat, cloneMaps,
 } from '../textures/procedural.js';
 import { makeRng, hashSeed, clamp, lerp, smoothstep, fbm, ridged } from '../core/rng.js';
@@ -78,6 +78,8 @@ const VERGE_DROP = CARVE_DEPTH - 0.035;
 
 const _v = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
+const _qb = new THREE.Quaternion();
 const _fa = new THREE.Vector3();
 const _fb = new THREE.Vector3();
 const _m = new THREE.Matrix4();
@@ -532,19 +534,25 @@ function flagTexture() {
  * strokes so the silhouette keeps a point at the tip when it mips down.
  */
 function bladeCardTexture(key, dry) {
-  return canvasTexture(key, 256, 256, (ctx, w, h) => {
+  // Wide, so every instance can take its own narrow WINDOW of it. Showing the
+  // same 34 blades on all 130 000 cards is what turned a dense verge into a
+  // regular knitted corduroy — the cards were geometrically varied but
+  // texturally identical, and at 20 m that is what you see.
+  return canvasTexture(key, 1024, 256, (ctx, w, h) => {
     ctx.clearRect(0, 0, w, h);
     const r = makeRng(hashSeed(key, 17));
-    const blades = 34;
+    const blades = 150;
     const order = [];
     for (let i = 0; i < blades; i++) order.push(r());
     order.sort();
     for (let i = 0; i < blades; i++) {
       const depth = i / (blades - 1);              // back to front
-      const x0 = w * (0.06 + r() * 0.88);
-      const lean = (r() - 0.5) * w * 0.55;
+      // Absolute pixel metrics: the atlas is windowed, so a blade's lean and
+      // width must be sized against the WINDOW (about 174 px), not the sheet.
+      const x0 = w * (0.02 + r() * 0.96);
+      const lean = (r() - 0.5) * 96;
       const len = h * (0.30 + Math.pow(r(), 0.7) * 0.66);
-      const wide = w * (0.014 + r() * 0.020);
+      const wide = 2.4 + r() * 3.6;
       // Yellow-green: G leads, R close behind, B far back. Depth darkens.
       const v = (0.30 + r() * 0.30) * (0.55 + depth * 0.55);
       const d = clamp(dry + (r() - 0.5) * 0.35, 0, 1);
@@ -567,13 +575,205 @@ function bladeCardTexture(key, dry) {
     }
     // A little litter at the base so the card does not float on the ground.
     ctx.globalAlpha = 0.55;
-    for (let i = 0; i < 26; i++) {
+    for (let i = 0; i < 104; i++) {
       const bx = w * r(), by = h - h * 0.05 * r();
       ctx.fillStyle = `rgb(${70 + Math.floor(r() * 40)},${70 + Math.floor(r() * 45)},${36 + Math.floor(r() * 24)})`;
       ctx.fillRect(bx, by, 2 + r() * 5, 1 + r() * 2);
     }
     ctx.globalAlpha = 1;
   }, { wrapS: THREE.ClampToEdgeWrapping });
+}
+
+/**
+ * A treeline — one card of *woodland mass*, not a tree.
+ *
+ * At 400 m a copse has no branches and no trunks: it is a lumpy dark silhouette
+ * with a lit crown, a shadowed underside and a ragged top edge, and that is
+ * exactly what a distant landscape is made of. Drawing that directly (instead
+ * of instancing ten thousand tree cards and letting them mip into mush) is what
+ * lets the hills carry forest cover for 700 triangles.
+ */
+function treeMassTexture(key, o = {}) {
+  const dark = o.dark ?? [26, 34, 20];
+  const litC = o.lit ?? [92, 104, 58];
+  // `solid` = fraction of the canopy height that is opaque undergrowth. A field
+  // hedge is nearly solid (0.9); a woodland edge is mostly crown (0.4).
+  const solid = o.solid ?? 0.42;
+  const chew = o.chew ?? 190;
+  const blobs = o.blobs ?? 900;
+  const relief = o.relief ?? 1.0;
+  return canvasTexture(key, 512, 256, (ctx, w, h) => {
+    ctx.clearRect(0, 0, w, h);
+    const r = makeRng(hashSeed(key, 23));
+    // Canopy height profile: three octaves so the skyline has both big stands
+    // and individual emergent crowns.
+    const COLS = 96;
+    const prof = new Float32Array(COLS + 1);
+    for (let i = 0; i <= COLS; i++) {
+      const u = i / COLS;
+      prof[i] = 1.0 - relief * (0.50
+        - 0.26 * Math.sin(u * 6.283 * 1.7 + 1.1)
+        - 0.16 * Math.sin(u * 6.283 * 4.3 + 2.7)
+        - 0.10 * Math.sin(u * 6.283 * 9.1 + 0.4));
+    }
+    const at = (x) => {
+      const f = (x / w) * COLS;
+      const i = Math.min(COLS - 1, Math.floor(f));
+      return lerp(prof[i], prof[i + 1], f - i);
+    };
+    // Solid trunk/undergrowth mass at the base — a treeline is opaque low down.
+    for (let x = 0; x < w; x++) {
+      const top = h * (1 - at(x) * solid);
+      ctx.fillStyle = `rgb(${dark[0] * 0.72 | 0},${dark[1] * 0.72 | 0},${dark[2] * 0.72 | 0})`;
+      ctx.fillRect(x, top, 1, h - top);
+    }
+    // Crown blobs.
+    for (let i = 0; i < blobs; i++) {
+      const cx = r() * w;
+      const ceil = h * (1 - at(cx));
+      const cy = ceil + Math.pow(r(), 0.7) * (h - ceil) * 1.05;
+      const rad = 5 + r() * 15;
+      // Lit toward the crown, shadowed toward the floor.
+      const t = clamp(1 - (cy - ceil) / Math.max(1, h - ceil), 0, 1);
+      const j = 0.78 + r() * 0.44;
+      const cr = lerp(dark[0], litC[0], t * t) * j;
+      const cg = lerp(dark[1], litC[1], t * t) * j;
+      const cb = lerp(dark[2], litC[2], t * t) * j;
+      const g = ctx.createRadialGradient(cx - rad * 0.25, cy - rad * 0.3, rad * 0.1, cx, cy, rad);
+      g.addColorStop(0, `rgb(${cr * 1.22 | 0},${cg * 1.22 | 0},${cb * 1.18 | 0})`);
+      g.addColorStop(0.65, `rgb(${cr | 0},${cg | 0},${cb | 0})`);
+      g.addColorStop(1, `rgb(${cr * 0.62 | 0},${cg * 0.62 | 0},${cb * 0.66 | 0})`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Chew a few gaps into the crown so the top edge is not a solid felt line.
+    ctx.globalCompositeOperation = 'destination-out';
+    for (let i = 0; i < chew; i++) {
+      const cx = r() * w;
+      const cy = h * (1 - at(cx)) - 2 + (r() - 0.5) * 14;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 3 + r() * 11, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Taper the ends to nothing. Without this every card is a hard-edged
+    // rectangle and a row of them reads as a chain of dark bricks rather than
+    // one continuous boundary — the whole reason to overlap them at all.
+    for (let x = 0; x < w; x++) {
+      const e = Math.min(x, w - 1 - x) / (w * 0.16);
+      if (e >= 1) continue;
+      // Ragged, not linear, so the join between two cards is not a straight cut.
+      const ragged = e * (0.80 + 0.34 * Math.sin(x * 0.37 + 1.7) * Math.sin(x * 0.11));
+      ctx.globalAlpha = clamp(1.0 - ragged, 0, 1);
+      ctx.fillRect(x, 0, 1, h);
+      ctx.globalAlpha = 1;
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }, { wrapS: THREE.ClampToEdgeWrapping });
+}
+
+/**
+ * 2x2 atlas of broadleaf crowns.
+ *
+ * `foliageSprite` is a generic alpha blob: on a 7 m card it reads as a spiky
+ * bottle-brush, because its edge detail is high-frequency in texture space and
+ * the card is huge in world space. A crown wants the opposite — a few big lobes
+ * with a lit upper-left, a shadowed underside, and an edge broken at the scale
+ * of a BRANCH (about 1 m), not a leaf.
+ */
+function crownAtlas() {
+  return canvasTexture('env/crowns', 1024, 1024, (ctx, w, h) => {
+    ctx.clearRect(0, 0, w, h);
+    const r = makeRng(hashSeed('crowns', 41));
+    const C = w / 2;
+    for (let cell = 0; cell < 4; cell++) {
+      const ox = (cell % 2) * C, oy = ((cell >> 1) & 1) * C;
+      // Envelope: a slightly squashed ellipse, different proportion per cell.
+      const rx = C * (0.40 + 0.06 * (cell % 2));
+      const ry = C * (0.36 + 0.08 * ((cell >> 1) & 1));
+      const cx = ox + C * 0.5, cy = oy + C * 0.52;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(ox, oy, C, C);
+      ctx.clip();
+      // Lobes first (big), then twigs (small) to break the outline. The radii are
+      // a fraction of the CELL and must stay small against the envelope: at 0.46
+      // a single lobe covers the whole quadrant and the tree renders as a slab.
+      for (const [count, sMin, sMax] of [[22, 0.115, 0.190], [72, 0.055, 0.105], [150, 0.022, 0.048]]) {
+        for (let i = 0; i < count; i++) {
+          const a = r() * Math.PI * 2;
+          const rad = Math.pow(r(), 0.55);
+          const bx = cx + Math.cos(a) * rx * rad;
+          const by = cy + Math.sin(a) * ry * rad;
+          const br = C * lerp(sMin, sMax, r());
+          // Light from upper-left: the top of each lobe catches sky.
+          const up = clamp(1 - (by - (cy - ry)) / (2 * ry), 0, 1);
+          const j = 0.80 + r() * 0.40;
+          const base = [34, 44, 24], tip = [118, 132, 66];
+          const cr = lerp(base[0], tip[0], up * up) * j;
+          const cg = lerp(base[1], tip[1], up * up) * j;
+          const cb = lerp(base[2], tip[2], up * up) * j;
+          const g = ctx.createRadialGradient(bx - br * 0.32, by - br * 0.36, br * 0.08, bx, by, br);
+          g.addColorStop(0, `rgb(${cr * 1.28 | 0},${cg * 1.28 | 0},${cb * 1.20 | 0})`);
+          g.addColorStop(0.6, `rgb(${cr | 0},${cg | 0},${cb | 0})`);
+          g.addColorStop(1, `rgb(${cr * 0.50 | 0},${cg * 0.52 | 0},${cb * 0.58 | 0})`);
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(bx, by, br, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      // Two visible branch stubs into the crown — the tell that it is a tree.
+      ctx.strokeStyle = 'rgba(48,38,28,0.85)';
+      for (let i = 0; i < 3; i++) {
+        ctx.lineWidth = C * (0.020 - i * 0.005);
+        ctx.beginPath();
+        ctx.moveTo(cx + (r() - 0.5) * rx * 0.2, oy + C * 0.98);
+        ctx.lineTo(cx + (r() - 0.5) * rx * 1.0, cy + (r() - 0.4) * ry * 0.5);
+        ctx.stroke();
+      }
+      ctx.restore();
+      // Erode the cell border so neighbouring cells never bleed at low mips.
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.fillStyle = '#000';
+      const m = C * 0.035;
+      ctx.fillRect(ox, oy, C, m); ctx.fillRect(ox, oy + C - m, C, m);
+      ctx.fillRect(ox, oy, m, C); ctx.fillRect(ox + C - m, oy, m, C);
+      ctx.restore();
+    }
+  }, { wrapS: THREE.ClampToEdgeWrapping });
+}
+
+/** Simple spectator car: enough silhouette to read at 120 m, 5 boxes. */
+function carParkGeometry() {
+  return assets.geometry('env/parkcar', () => {
+    const k = new Kit(0.5);
+    k.box(1.78, 0.62, 4.28, { y: 0.66 });                       // body
+    k.box(1.66, 0.52, 2.35, { y: 1.20, z: 0.10, colour: 0x5c6469 }); // glass house
+    k.box(1.72, 0.10, 2.10, { y: 1.46, z: 0.10, colour: 0xdadedb }); // roof highlight
+    for (const [x, z] of [[-0.82, -1.42], [0.82, -1.42], [-0.82, 1.42], [0.82, 1.42]]) {
+      k.cyl(0.31, 0.20, 8, { x, y: 0.31, z, rz: Math.PI / 2, colour: 0x1c1e20 });
+    }
+    return k.build();
+  });
+}
+
+/** Team/spectator coach. */
+function coachGeometry() {
+  return assets.geometry('env/coach', () => {
+    const k = new Kit(0.35);
+    k.box(2.55, 2.35, 12.0, { y: 1.85 });
+    k.box(2.58, 0.90, 9.6, { y: 2.35, z: -0.6, colour: 0x39434a });  // window band
+    k.box(2.30, 0.90, 0.10, { y: 2.35, z: -5.95, colour: 0x2f3a42 }); // screen
+    k.box(2.62, 0.16, 12.1, { y: 3.02, colour: 0xd6dad6 });
+    for (const z of [-4.2, 3.4, 4.6]) {
+      k.cyl(0.50, 0.28, 10, { x: -1.15, y: 0.50, z, rz: Math.PI / 2, colour: 0x1a1c1e });
+      k.cyl(0.50, 0.28, 10, { x: 1.15, y: 0.50, z, rz: Math.PI / 2, colour: 0x1a1c1e });
+    }
+    return k.build();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -662,6 +862,7 @@ void main() {
 const TUFT_VERT = /* glsl */ `
 attribute vec3 aTint;
 attribute float aPhase;
+attribute vec2 aWin;
 uniform float uTime;
 uniform vec2 uFade;
 varying vec2 vUv;
@@ -669,7 +870,9 @@ varying vec3 vTint;
 varying float vShade;
 #include <fog_pars_vertex>
 void main() {
-  vUv = uv;
+  // Per-instance window into a wide blade atlas: aWin = (u0, u1). u1 < u0
+  // mirrors the card, which doubles the apparent variety for nothing.
+  vUv = vec2( mix( aWin.x, aWin.y, uv.x ), uv.y );
   vec4 root = instanceMatrix * vec4( 0.0, 0.0, 0.0, 1.0 );
   float dist = -( modelViewMatrix * root ).z;
   float keep = 1.0 - smoothstep( uFade.x, uFade.y, dist );
@@ -680,17 +883,30 @@ void main() {
   p.z += w * 0.10 * bend;
   p *= keep;
   vec4 mvPosition = modelViewMatrix * instanceMatrix * vec4( p, 1.0 );
-  // Blades are dark at the root and catch the sky at the tip.
-  vShade = 0.34 + 0.66 * uv.y;
+  // Blades are dark at the root and catch the sky at the tip. The floor used to
+  // be 0.34, which made every card's lower half darker than any ground pixel.
+  vShade = 0.74 + 0.30 * uv.y;
   vTint = aTint;
   gl_Position = projectionMatrix * mvPosition;
   #include <fog_vertex>
 }
 `;
 
+/**
+ * The card texture supplies STRUCTURE, the turf ramp supplies COLOUR.
+ *
+ * This is the same trick `turfGrade` plays on the ground, and it is the reason
+ * the cards can no longer read as a rash of dark spots on a bright sheet: both
+ * layers are now driven by one pair of turf colours, so a tuft is guaranteed to
+ * land inside the ground's own hue and value range whatever the exposure does.
+ * `0.115` is the mean linear luminance of the baked blade card — dividing by it
+ * makes the ramp lookup unit-mean.
+ */
 const TUFT_FRAG = /* glsl */ `
 uniform sampler2D uMap;
 uniform vec3 uLight;
+uniform vec3 uTurf;
+uniform vec3 uTurfDry;
 varying vec2 vUv;
 varying vec3 vTint;
 varying float vShade;
@@ -698,7 +914,9 @@ varying float vShade;
 void main() {
   vec4 t = texture2D( uMap, vUv );
   if ( t.a < 0.42 ) discard;
-  gl_FragColor = vec4( t.rgb * vTint * uLight * vShade, 1.0 );
+  float bl = dot( t.rgb, vec3( 0.32, 0.55, 0.13 ) ) / 0.115;
+  vec3 turf = mix( uTurf, uTurfDry, clamp( ( bl - 0.90 ) * 1.1, 0.0, 1.0 ) );
+  gl_FragColor = vec4( turf * clamp( bl, 0.58, 1.20 ) * vTint * uLight * vShade, 1.0 );
   #include <fog_fragment>
 }
 `;
@@ -745,18 +963,28 @@ function turfGrade(mat, o = {}) {
   const shadow = new THREE.Color(o.shadow ?? 0x39441f);
   const mid = new THREE.Color(o.mid ?? 0x66703a);
   const dry = new THREE.Color(o.dry ?? 0xa1a267);
+  const dirt = new THREE.Color(o.dirt ?? 0x6d5f45);
   const stripeM = o.stripeMetres ?? 0;
   const stripeAxis = o.stripeAxis ?? 0;
   const stripeAmt = o.stripeAmount ?? 0.11;
   const uvPerMetre = o.uvPerMetre ?? (1 / 3);
+  const stripeWorld = !!o.stripeWorld;
+  const stripeAngle = o.stripeAngle ?? 0.0;
   const macroA = o.macroA ?? 0.0135;
   const macroB = o.macroB ?? 0.0018;
+  // Field parcels: agricultural land is a mosaic of 80–200 m plots, each cut or
+  // grazed on its own schedule. Quantising the far-field tone per cell is the
+  // single cheapest thing that stops open country reading as one green card.
+  const parcelM = o.parcelMetres ?? 0;
+  const parcelAmt = o.parcelAmount ?? 0.0;
+  const fine = o.fine ?? 0.10;
   const key = `turf-${o.key ?? 'a'}`;
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTurfShadow = { value: shadow };
     shader.uniforms.uTurfMid = { value: mid };
     shader.uniforms.uTurfDry = { value: dry };
+    shader.uniforms.uTurfDirt = { value: dirt };
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 vTurfW;')
       .replace('#include <project_vertex>', '#include <project_vertex>\n\tvTurfW = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
@@ -765,7 +993,11 @@ function turfGrade(mat, o = {}) {
 uniform vec3 uTurfShadow;
 uniform vec3 uTurfMid;
 uniform vec3 uTurfDry;
+uniform vec3 uTurfDirt;
 varying vec3 vTurfW;
+float turfHash( vec2 i ) {
+  return fract( sin( dot( i, vec2( 127.1, 311.7 ) ) ) * 43758.5453 );
+}
 float turfNoise( vec2 p ) {
   vec2 i = floor( p ), f = fract( p );
   f = f * f * ( 3.0 - 2.0 * f );
@@ -784,27 +1016,71 @@ float turfNoise( vec2 p ) {
   // without a second texture and without washing the blade detail out.
   turfL = mix( turfL, dot( texture2D( map, vMapUv * 0.1730 ).rgb, vec3( 0.32, 0.55, 0.13 ) ), 0.42 );
   turfL *= 0.80 + 0.40 * dot( texture2D( map, vMapUv * 0.0410 ).rgb, vec3( 0.32, 0.55, 0.13 ) ) * 3.0;
-  float t = clamp( turfL * 3.0, 0.0, 1.0 );
+  // The baked albedo's luminance sits around 0.09; centre the ramp on THAT so
+  // the median lands on the mid tone. (It used to be turfL * 3.0, which pinned
+  // most of the field to the top of the ramp — the flat chartreuse sheet.)
+  float t = clamp( 0.5 + ( turfL - 0.092 ) * 4.6, 0.0, 1.0 );
   vec3 turf = t < 0.5
     ? mix( uTurfShadow, uTurfMid, t * 2.0 )
     : mix( uTurfMid, uTurfDry, ( t - 0.5 ) * 2.0 );
 
-  // Two octaves of patchiness: parched crowns, damp hollows, mower misses.
+  // Patchiness: parched crowns, damp hollows, mower misses. The two pushes are
+  // SYMMETRIC about 0.5 — an asymmetric pair biases the whole field one way.
   float m1 = turfNoise( vTurfW.xz * ${macroA.toFixed(5)} );
   float m2 = turfNoise( vTurfW.xz * ${macroB.toFixed(5)} + 31.7 );
   float m3 = turfNoise( vTurfW.xz * 0.115 + 7.3 );
-  turf = mix( turf, uTurfDry, clamp( ( m1 * 0.80 + m2 * 0.70 - 0.52 ) * 1.9, 0.0, 0.80 ) );
-  turf = mix( turf, uTurfShadow, clamp( ( 0.52 - m1 * 0.60 - m2 * 0.55 ) * 1.7, 0.0, 0.62 ) );
-  turf *= 0.86 + 0.28 * m3;
+  float mm = clamp( m1 * 0.58 + m2 * 0.42, 0.0, 1.0 );
+  turf = mix( turf, uTurfDry, smoothstep( 0.54, 0.96, mm ) * 0.72 );
+  turf = mix( turf, uTurfShadow, smoothstep( 0.46, 0.06, mm ) * 0.58 );
+  turf *= 0.88 + 0.24 * m3;
+  // Tuft-scale value break (0.6 m and 2 m). Cheap, and it is what keeps the
+  // ground from going perfectly smooth the moment the grass cards fade out.
+  // Both octaves are sampled on ROTATED axes: value noise on a world-aligned
+  // lattice quilts, and at a grazing angle that quilt reads as corduroy.
+  vec2 fr = vec2( vTurfW.x * 0.802 - vTurfW.z * 0.597, vTurfW.x * 0.597 + vTurfW.z * 0.802 );
+  float f1 = turfNoise( fr * 1.70 + 4.1 );
+  float f2 = turfNoise( fr.yx * 0.52 + 19.3 );
+  turf *= 1.0 + ${fine.toFixed(3)} * ( f1 - 0.5 ) * 2.0 + ${(fine * 0.8).toFixed(3)} * ( f2 - 0.5 ) * 2.0;
+${parcelM > 0 ? `
+  // Parcel mosaic. Each cell gets its own value/dryness, and every fourth-ish
+  // one is bare tilled earth, which is what a real aerial of race country is.
+  {
+    vec2 pq = vTurfW.xz / ${parcelM.toFixed(2)};
+    vec2 pi = floor( pq );
+    float ph = turfHash( pi );
+    float ph2 = turfHash( pi + 71.3 );
+    float ph3 = turfHash( pi * 1.37 + 11.9 );
+    vec2 pf = abs( fract( pq ) - 0.5 );
+    // Soften the seam so the mosaic is not a hard checkerboard from the air.
+    float edgeSoft = smoothstep( 0.50, 0.36, max( pf.x, pf.y ) );
+    float amt = ${parcelAmt.toFixed(3)} * mix( 0.55, 1.0, edgeSoft );
+    float plough = smoothstep( 0.70, 0.97, ph2 );
+    turf = mix( turf, uTurfDry, amt * smoothstep( 0.38, 1.0, ph ) );
+    turf = mix( turf, uTurfDirt, amt * plough * 0.95 );
+    turf *= 1.0 + amt * ( ph2 - 0.5 ) * 0.50;
+    // Per-parcel corduroy: every field is cut, drilled or grazed on its own
+    // bearing, and it is the CHANGE of bearing across a boundary — not the
+    // stripe itself — that reads as farmland from an elevated camera.
+    float pang = ph3 * 3.14159;
+    float ppitch = mix( 5.5, 17.0, ph );
+    float cord = sin( dot( vTurfW.xz, vec2( cos( pang ), sin( pang ) ) ) * 6.28318 / ppitch );
+    turf *= 1.0 + amt * mix( 0.085, 0.20, plough ) * cord;
+    // A second, much broader land-use scale so the mosaic itself has regions.
+    float bh = turfNoise( vTurfW.xz * ${(1 / (parcelM * 4.2)).toFixed(7)} + 5.7 );
+    turf *= 0.90 + 0.22 * bh;
+  }
+` : ''}
   diffuseColor.rgb = turf;
 ${stripeM > 0 ? `
-  float sAxis = ${stripeAxis ? 'vMapUv.x' : 'vMapUv.y'} / ${uvPerMetre.toFixed(6)};
-  float band = floor( sAxis / ${stripeM.toFixed(3)} );
-  float edge = fract( sAxis / ${stripeM.toFixed(3)} );
-  float lit = mod( band, 2.0 ) < 1.0 ? 1.0 : -1.0;
-  // Soft roll at the stripe edge: a cylinder mower leaves a blurred join.
-  float soft = smoothstep( 0.0, 0.10, edge ) * ( 1.0 - smoothstep( 0.90, 1.0, edge ) );
-  diffuseColor.rgb *= 1.0 + lit * ${stripeAmt.toFixed(3)} * ( 0.35 + 0.65 * soft );
+  float sAxis = ${stripeWorld
+        ? `dot( vTurfW.xz, vec2( ${Math.cos(stripeAngle).toFixed(5)}, ${Math.sin(stripeAngle).toFixed(5)} ) )`
+        : `${stripeAxis ? 'vMapUv.x' : 'vMapUv.y'} / ${uvPerMetre.toFixed(6)}`};
+  // Flattened sine, not a hard band pair. A square wave at a grazing angle
+  // aliases into fine corduroy the moment the stripe pitch falls below a few
+  // pixels; a rounded profile mips down to its own mean instead.
+  float sp = sin( sAxis * ${(Math.PI / stripeM).toFixed(6)} );
+  float lit = sign( sp ) * pow( abs( sp ), 0.42 );
+  diffuseColor.rgb *= 1.0 + lit * ${stripeAmt.toFixed(3)};
 ` : ''}
 }`);
   };
@@ -860,8 +1136,14 @@ export class Environment {
     this.group.add(this._buildSignage());
     this.group.add(this._buildMarshalPosts());
     this.group.add(this._buildTowers());
+    // Paddock clutter and the spectator estate. `_buildTracksideFurniture` was
+    // written but never wired into build(), which is why the space behind every
+    // barrier was bare grass.
+    this.group.add(this._buildTracksideFurniture());
+    this.group.add(this._buildSpectatorEstate());
     this.group.add(this._buildGrassTufts());
     this.group.add(this._buildTrees());
+    this.group.add(this._buildFarLandscape());
     this.group.add(this._buildDistantBuildings());
     return this.group;
   }
@@ -1192,8 +1474,13 @@ export class Environment {
       dithering: true,
     }), {
       key: 'field',
-      shadow: 0x323c1c, mid: 0x5b6533, dry: 0x929259,
+      shadow: 0x293118, mid: 0x454f28, dry: 0x6f7243, dirt: 0x655840,
       macroA: 0.0125, macroB: 0.0016,
+      // Broad contractor's mowing pass across the infield, cut on a diagonal so
+      // it never lines up with the track and reads at any camera angle.
+      stripeMetres: 9.5, stripeAmount: 0.055, stripeWorld: true, stripeAngle: 0.62,
+      parcelMetres: 158, parcelAmount: 0.85,
+      fine: 0.065,
     }));
     mat.normalScale.set(0.85, 0.85);
     const mesh = new THREE.Mesh(g, mat);
@@ -1238,7 +1525,9 @@ export class Environment {
           blend.push(gravelHere, paintHere, pAmt < 0 ? 1 : 0, 0);
 
           const dust = clamp(1 - (tt * w) / 6, 0, 1);
-          const shade = (0.80 + macro * 0.30) * lerp(1.0, 1.16, dust);
+          // The apron is dusty asphalt, not concrete: 1.16 x a 1.10 macro put it
+          // within a stop of white, and it clipped the moment the meter moved.
+          const shade = (0.74 + macro * 0.28) * lerp(1.0, 1.07, dust);
           col.push(shade * 1.02, shade, shade * 0.98);
         }
       }
@@ -1356,7 +1645,10 @@ varying vec4 vBlend;`)
           // unkempt band in the barrier's own shadow — the real gradient.
           const dirt = 1 - smoothstep(0.0, 0.11, t);
           const shadowed = smoothstep(0.62, 1.0, t);
-          const shade = stripe * (0.80 + macro * 0.40)
+          // Matched to the open field's own vertex-colour mean (~0.86). The
+          // verge used to sit ~13 % brighter, which put a hard bright band along
+          // every barrier line in any elevated shot.
+          const shade = stripe * (0.70 + macro * 0.36)
             * lerp(1.06, 0.93, clamp(t * 1.4, 0, 1))
             * lerp(1.0, 0.74, shadowed);
           col.push(
@@ -1393,11 +1685,12 @@ varying vec4 vBlend;`)
     }), {
       key: 'verge',
       // Kept turf: greener and a shade darker than the open field.
-      shadow: 0x2e3a19, mid: 0x556031, dry: 0x848a52,
+      shadow: 0x27301b, mid: 0x46502a, dry: 0x6e7242, dirt: 0x655840,
       // uv.x = lat / 3, so stripes here are lateral bands running ALONG the
       // track: exactly what a ride-on mower driving the verge leaves behind.
-      stripeMetres: 2.6, stripeAxis: 1, stripeAmount: 0.125, uvPerMetre: 1 / 3,
+      stripeMetres: 2.9, stripeAxis: 1, stripeAmount: 0.150, uvPerMetre: 1 / 3,
       macroA: 0.021, macroB: 0.0028,
+      fine: 0.075,
     }));
     mat.normalScale.set(1.4, 1.4);
     const mesh = new THREE.Mesh(g, mat);
@@ -1622,17 +1915,44 @@ varying vec4 vBlend;`)
     // What was actually wrong before was the texture, not the blend: 4.4 px
     // wire on a 32 px cell in a near-white tint, i.e. a quarter of the screen
     // covered in the brightest value in the frame.
-    const fenceMat = assets.material('env/fenceMat', () => new THREE.MeshStandardMaterial({
-      // NO alphaMap. `alphaMap` samples the GREEN channel, and this texture's
-      // green channel is the wire's *colour* (~0.2 after sRGB decode), so
-      // pairing it with `map` multiplied the wire's own alpha by 0.2 and left
-      // the whole fence at a fifth of the opacity it was authored for. `map`
-      // already carries a correct alpha channel; that is the whole of it.
-      map: fenceTex, alphaTest: 0.012,
-      transparent: true, depthWrite: false, opacity: 1.0,
-      side: THREE.DoubleSide, roughness: 0.66, metalness: 0.35,
-      color: 0x6e747a, envMapIntensity: 0.34,
-    }));
+    const fenceMat = assets.material('env/fenceMat', () => {
+      const m = new THREE.MeshStandardMaterial({
+        // NO alphaMap. `alphaMap` samples the GREEN channel, and this texture's
+        // green channel is the wire's *colour* (~0.2 after sRGB decode), so
+        // pairing it with `map` multiplied the wire's own alpha by 0.2 and left
+        // the whole fence at a fifth of the opacity it was authored for. `map`
+        // already carries a correct alpha channel; that is the whole of it.
+        map: fenceTex, alphaTest: 0.012,
+        transparent: true, depthWrite: false, opacity: 1.0,
+        side: THREE.DoubleSide, roughness: 0.66, metalness: 0.35,
+        color: 0x6e747a, envMapIntensity: 0.34,
+      });
+      // NEAR FADE — this is the defocus the post stack cannot do for us.
+      //
+      // A debris fence a few metres in front of a long lens is so far outside the
+      // depth of field that a photograph records it as a faint loss of contrast
+      // and nothing more; that is the entire reason a world feed reads *through* a
+      // fence at all. The engine's DOF is depth-buffer driven, and this material
+      // is blended with `depthWrite: false` (per the render-order contract), so
+      // every fence pixel carries the depth of the ROAD behind it — in focus. The
+      // result was a razor-sharp black lattice across the bottom of every `tv`
+      // frame while everything genuinely at that distance was correctly soft.
+      // Approximate the missing defocus analytically instead: the closer a wire is
+      // to the lens, the less of it survives. Beyond ~34 m the fence is fully
+      // present, which is where it belongs — a grey veil over the far side of the
+      // circuit.
+      m.onBeforeCompile = (shader) => {
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', '#include <common>\nvarying float vApexCamDist;')
+          .replace('#include <project_vertex>', '#include <project_vertex>\nvApexCamDist = -mvPosition.z;');
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', '#include <common>\nvarying float vApexCamDist;')
+          .replace('#include <alphatest_fragment>',
+            'diffuseColor.a *= 0.12 + 0.88 * smoothstep( 5.0, 34.0, vApexCamDist );\n#include <alphatest_fragment>');
+      };
+      m.customProgramCacheKey = () => 'apex-catchfence-nearfade';
+      return m;
+    });
 
     const per = Math.ceil(n / CHUNKS);
     const posts = [], tec = [];
@@ -2289,7 +2609,9 @@ varying vec4 vBlend;`)
       _v2.copy(_v).addScaledVector(sm.right, 0.02).addScaledVector(UP, 6.25);
       _m.compose(_v2, _q, _one);
       bands.setMatrixAt(i, _m);
-      _col.setHSL(teamHue[i], 0.68, 0.48);
+      // S 0.68 read as a row of candy blocks from the grid. A printed vinyl
+      // fascia in daylight is a mid-value, mid-chroma colour, not a primary.
+      _col.setHSL(teamHue[i], 0.44, 0.40);
       bands.setColorAt(i, _col);
     }
     garages.instanceMatrix.needsUpdate = true;
@@ -2492,10 +2814,38 @@ varying vec4 vBlend;`)
     group.add(bar);
 
     const lightGeo = new THREE.SphereGeometry(0.26, 12, 8);
-    const lightMat = assets.material('env/startlight', () => new THREE.MeshStandardMaterial({
-      color: 0xffffff, vertexColors: true, roughness: 0.25, metalness: 0.1,
-      emissive: new THREE.Color(0xff2000), emissiveIntensity: 3.0,
-    }));
+    // A LIT LAMP IS AN EMISSIVE LAMP, AND `instanceColor` DOES NOT REACH IT.
+    //
+    // three folds `instanceColor` into `vColor`, and `vColor` only multiplies
+    // `diffuseColor` — `totalEmissiveRadiance` never sees it. So `setStartLights`
+    // was dimming the plastic of the lens while all ten lamps kept glowing
+    // 0xff2000 at intensity 3 regardless: the gantry could not be switched off,
+    // and `race.js` driving the five-red-lights sequence had no visible effect at
+    // all. Patch the emissive by the same per-instance colour and the whole
+    // sequence — five on, then all out at the green — works as documented.
+    const lightMat = assets.material('env/startlight', () => {
+      const m = new THREE.MeshStandardMaterial({
+        // NO `vertexColors`. The lens is a plain SphereGeometry with no `color`
+        // attribute, so `vertexColors: true` defines USE_COLOR, three emits
+        // `vColor *= color`, the missing attribute reads as zero and vColor
+        // collapses to black. `instanceColor` alone defines USE_INSTANCING_COLOR,
+        // which declares the same varying and is the channel `setStartLights`
+        // actually writes — asking for both is what put ten dead lamps on the
+        // gantry the moment the emissive started respecting vColor.
+        color: 0xffffff, roughness: 0.25, metalness: 0.1,
+        emissive: new THREE.Color(0xff1a06), emissiveIntensity: 3.6,
+      });
+      m.onBeforeCompile = (shader) => {
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <emissivemap_fragment>',
+          // `.rgb` because three declares vColor as a vec4 whenever the alpha
+          // variant is in play; the swizzle is valid on a vec3 too.
+          '#include <emissivemap_fragment>\n\t#ifdef USE_COLOR\n\ttotalEmissiveRadiance *= vColor.rgb;\n\t#endif',
+        );
+      };
+      m.customProgramCacheKey = () => 'apex-startlight-emissive';
+      return m;
+    });
     const lights = new THREE.InstancedMesh(lightGeo, lightMat, 10);
     lights.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(30), 3);
     for (let i = 0; i < 10; i++) {
@@ -2518,7 +2868,9 @@ varying vec4 vBlend;`)
     if (!inst || !inst.instanceColor) return;
     for (let i = 0; i < 10; i++) {
       const on = (i % 5) < n;
-      _col.setRGB(on ? 1 : 0.05, on ? 0.05 : 0.012, on ? 0.02 : 0.012);
+      // Multiplies BOTH the lens albedo and (via the shader patch above) the
+      // emissive, so an unlit lamp is dark red plastic and a lit one is a lamp.
+      _col.setRGB(on ? 1 : 0.055, on ? 0.09 : 0.014, on ? 0.05 : 0.014);
       inst.setColorAt(i, _col);
     }
     inst.instanceColor.needsUpdate = true;
@@ -2688,26 +3040,68 @@ varying vec4 vBlend;`)
     const group = new THREE.Group();
     group.name = 'Towers';
 
+    /**
+     * Broadcast camera scaffold.
+     *
+     * The old one was a white ladder-box: every member inherited vertex colour
+     * 0xffffff on a metalness-0.8 material, so an 11 m tower of 160 mm tube read
+     * as a bright solid slab from 200 m. A real one is galvanised tube (mid grey,
+     * about 0.42 albedo), the deck is dark ply, the guard rail is open, and the
+     * whole thing carries a black shade canopy over the operator. Value is what
+     * makes it read as a lattice — not more geometry.
+     */
     const tvGeo = assets.geometry('env/tvtower', () => {
       const k = new Kit(0.5);
       const H = 11;
+      const TUBE = 0x7c8288, DECK = 0x2e3237, RAIL = 0x6d7379;
+      // Concrete ballast under each leg.
       for (const [dx, dz] of [[-0.9, -0.9], [0.9, -0.9], [-0.9, 0.9], [0.9, 0.9]]) {
-        k.box(0.16, H, 0.16, { x: dx, y: H / 2, z: dz });
+        k.box(0.16, H, 0.16, { x: dx, y: H / 2, z: dz, colour: TUBE });
+        k.box(0.52, 0.22, 0.52, { x: dx, y: 0.11, z: dz, colour: 0x8d8d87 });
       }
       for (let i = 1; i * 1.5 < H; i++) {
         const y = i * 1.5;
-        k.box(1.95, 0.1, 0.1, { y, z: -0.9 });
-        k.box(1.95, 0.1, 0.1, { y, z: 0.9 });
-        k.box(0.1, 0.1, 1.95, { y, x: -0.9 });
-        k.box(0.1, 0.1, 1.95, { y, x: 0.9 });
-        k.box(0.09, 2.2, 0.09, { y: y + 0.75, z: -0.9, rz: 0.62 * (i % 2 ? 1 : -1) });
+        k.box(1.95, 0.09, 0.09, { y, z: -0.9, colour: TUBE });
+        k.box(1.95, 0.09, 0.09, { y, z: 0.9, colour: TUBE });
+        k.box(0.09, 0.09, 1.95, { y, x: -0.9, colour: TUBE });
+        k.box(0.09, 0.09, 1.95, { y, x: 0.9, colour: TUBE });
+        // Braces on all four faces, alternating hand — a real scaffold is
+        // triangulated on every bay, and the X pattern is its whole silhouette.
+        const sgn = i % 2 ? 1 : -1;
+        k.box(0.075, 2.3, 0.075, { y: y + 0.75, z: -0.9, rz: 0.62 * sgn, colour: TUBE });
+        k.box(0.075, 2.3, 0.075, { y: y + 0.75, z: 0.9, rz: -0.62 * sgn, colour: TUBE });
+        k.box(0.075, 2.3, 0.075, { y: y + 0.75, x: -0.9, rx: 0.62 * sgn, colour: TUBE });
+        k.box(0.075, 2.3, 0.075, { y: y + 0.75, x: 0.9, rx: -0.62 * sgn, colour: TUBE });
       }
-      k.box(2.8, 0.14, 2.8, { y: H, colour: 0xd6dade });
-      k.box(2.8, 0.95, 0.1, { y: H + 0.48, z: 1.4, colour: 0xb9bec3 });
-      k.box(2.8, 0.95, 0.1, { y: H + 0.48, z: -1.4, colour: 0xb9bec3 });
-      k.box(0.55, 0.42, 1.05, { y: H + 1.15, z: -0.5, colour: 0x24272b });
-      k.cyl(0.13, 0.55, 10, { y: H + 1.15, z: -1.25, rx: Math.PI / 2, colour: 0x15171a });
-      k.box(0.1, 1.1, 0.1, { y: H + 0.55, z: -0.5, colour: 0x3a3e43 });
+      // Deck + toe boards.
+      k.box(2.9, 0.10, 2.9, { y: H, colour: DECK });
+      k.box(2.9, 0.22, 0.06, { y: H + 0.14, z: 1.42, colour: 0x3d4147 });
+      k.box(2.9, 0.22, 0.06, { y: H + 0.14, z: -1.42, colour: 0x3d4147 });
+      // Open guard rail: two rails and four stanchions, not a solid parapet.
+      for (const zz of [-1.42, 1.42]) {
+        k.box(2.9, 0.07, 0.07, { y: H + 1.05, z: zz, colour: RAIL });
+        k.box(2.9, 0.07, 0.07, { y: H + 0.55, z: zz, colour: RAIL });
+      }
+      for (const xx of [-1.42, 1.42]) {
+        k.box(0.07, 0.07, 2.9, { y: H + 1.05, x: xx, colour: RAIL });
+        k.box(0.07, 0.07, 2.9, { y: H + 0.55, x: xx, colour: RAIL });
+      }
+      for (const [dx, dz] of [[-1.42, -1.42], [1.42, -1.42], [-1.42, 1.42], [1.42, 1.42]]) {
+        k.box(0.08, 1.12, 0.08, { x: dx, y: H + 0.56, z: dz, colour: RAIL });
+      }
+      // Black shade canopy on four posts.
+      for (const [dx, dz] of [[-1.2, -1.2], [1.2, -1.2], [-1.2, 1.2], [1.2, 1.2]]) {
+        k.box(0.07, 1.25, 0.07, { x: dx, y: H + 1.7, z: dz, colour: 0x33373c });
+      }
+      k.box(3.05, 0.07, 3.05, { y: H + 2.36, colour: 0x1d1f22 });
+      // Camera: box body, hood, lens, tripod, plus the operator's stool.
+      k.box(0.52, 0.40, 1.00, { y: H + 1.30, z: -0.55, colour: 0x22252a });
+      k.box(0.60, 0.10, 0.66, { y: H + 1.53, z: -0.62, colour: 0x191b1e });
+      k.cyl(0.135, 0.62, 12, { y: H + 1.28, z: -1.28, rx: Math.PI / 2, colour: 0x101215 });
+      k.cyl(0.155, 0.06, 12, { y: H + 1.28, z: -1.60, rx: Math.PI / 2, colour: 0x2b3d4a });
+      k.box(0.11, 1.12, 0.11, { y: H + 0.56, z: -0.55, colour: 0x3a3e43 });
+      k.box(0.34, 0.06, 0.34, { y: H + 0.62, z: 0.55, colour: 0x2a2d31 });
+      k.box(0.05, 0.55, 0.05, { y: H + 0.33, z: 0.55, colour: 0x2a2d31 });
       return k.build();
     });
     const metalMat = assets.material('env/towerMat', () => new THREE.MeshStandardMaterial({
@@ -2847,7 +3241,7 @@ varying vec4 vBlend;`)
 
     // kind -> matrices. Each site gets a coherent little compound.
     const sets = { cabin: [], marquee: [], truck: [], stack: [] };
-    const SITES = 26;
+    const SITES = 72;
     for (let k = 0; k < SITES; k++) {
       const s = c.wrapS((k + 0.42) * (c.length / SITES) + (rng() - 0.5) * 60);
       const i = c.sampleIndex(s);
@@ -2926,20 +3320,27 @@ varying vec4 vBlend;`)
     const n = c.samples.length;
     const rng = this.rng;
     const tex = bladeCardTexture('env/blade', 0.34);
-    const FADE = new THREE.Vector2(34, 62);
+    const FADE = new THREE.Vector2(26, 52);
 
+    // Two crossed quads. Three at 60° gave the star 60° rotational symmetry, so
+    // a random yaw could not change its silhouette at all — every card looked
+    // the same and the verge came out as a knitted mat. The per-instance UV
+    // window below is what supplies the variety now, so two quads is enough.
     const card = (() => {
-      const a = new THREE.PlaneGeometry(0.58, 0.44);
-      a.translate(0, 0.22, 0);
+      const a = new THREE.PlaneGeometry(0.58, 0.42);
+      a.translate(0, 0.21, 0);
       const b = a.clone(); b.rotateY(Math.PI / 2);
       return mergeGeometries([a, b]);
     })();
 
-    const TOTAL = this.detail === 'medium' ? 18000 : 46000;
-    const CH = 20;
+    const TOTAL = this.detail === 'medium' ? 46000 : 132000;
+    // Forty arcs, not twenty: each InstancedMesh culls as one unit, so halving
+    // the arc length halves what a chase camera has to push through the vertex
+    // stage for the 3/4 of the lap that is behind it.
+    const CH = 40;
     const perChunk = Math.ceil(TOTAL / CH);
     for (let ch = 0; ch < CH; ch++) {
-      const mats = [], tints = [], phases = [];
+      const mats = [], tints = [], phases = [], wins = [];
       for (let k = 0; k < perChunk; k++) {
         const i = Math.floor(((ch + rng()) / CH) * n) % n;
         const sm = c.samples[i];
@@ -2947,39 +3348,61 @@ varying vec4 vBlend;`)
         const ix = this._ci(i, side);
         if (this.corr.skip[ix]) continue;
         const inner = c.halfWidth + 1.15 + this.corr.runoff[ix];
-        const vergeOuter = this.corr.barrier[ix] + this.corr.tail[ix];
-        // Density falls off hard past the barrier — a real verge is mown and
-        // dense, the field behind it is a texture, not a scatter.
-        const beyond = rng() < 0.18;
-        const t = Math.pow(rng(), 0.62);
-        const lat = side * (beyond
-          ? vergeOuter + Math.pow(rng(), 1.8) * 24
-          : lerp(inner + 0.25, vergeOuter, t));
+        const barrier = this.corr.barrier[ix];
+        const vergeOuter = barrier + this.corr.tail[ix];
+        if (vergeOuter - inner < 1.2) continue;
+        // Three populations. The verge is mown and dense; a narrow band at the
+        // barrier foot is where the machine cannot reach and the grass runs
+        // long; the field behind is a texture, not a scatter.
+        const roll = rng();
+        const foot = roll < 0.14;
+        const beyond = !foot && roll > 0.90;
+        let lat, tall;
+        if (foot) {
+          lat = side * (barrier - 0.55 - rng() * 0.9);
+          tall = true;
+        } else if (beyond) {
+          lat = side * (vergeOuter + Math.pow(rng(), 1.7) * 20);
+          tall = rng() < 0.35;
+        } else {
+          const t = Math.pow(rng(), 0.70);
+          lat = side * lerp(inner + 0.30, vergeOuter - 0.4, t);
+          tall = false;
+        }
         _v.copy(sm.position).addScaledVector(sm.right, lat);
-        _v.addScaledVector(sm.tangent, (rng() - 0.5) * c.step);
-        _v.y = (beyond ? this.terrainHeightAt(_v.x, _v.z) : this._vergeY(i, side, lat)) - 0.035;
-        _q.setFromAxisAngle(UP, rng() * Math.PI);
-        // Tall unmown clumps only appear once you are off the verge.
-        const tall = beyond && rng() < 0.30;
-        const sc = (tall ? 1.15 : 0.78) + rng() * (tall ? 0.75 : 0.45);
-        _m.compose(_v, _q, _v2.set(sc, sc * (0.80 + rng() * 0.55), sc));
+        // 2.4x the sample pitch: jitter under one step leaves the cards
+        // quantised to the sample positions, which is a rib every 2 m.
+        _v.addScaledVector(sm.tangent, (rng() - 0.5) * c.step * 2.4);
+        _v.y = (beyond ? this.terrainHeightAt(_v.x, _v.z) : this._vergeY(i, side, lat)) - 0.045;
+        _q.setFromAxisAngle(UP, rng() * Math.PI * 2);
+        const sc = (tall ? 0.95 : 0.66) + rng() * (tall ? 0.75 : 0.78);
+        _m.compose(_v, _q, _v2.set(sc, sc * (tall ? 1.30 : 0.82) * (0.78 + rng() * 0.50), sc));
         mats.push(_m.clone());
-        // Hue 0.17–0.23 = yellow-green. Saturation stays low: the blade card
-        // already carries the colour, the tint only has to vary it.
-        _col.setHSL(0.170 + rng() * 0.060, 0.08 + rng() * 0.14, 0.42 + rng() * 0.30);
-        tints.push(_col.r, _col.g, _col.b);
+        // Window into the blade atlas: ~1/6 of it, mirrored half the time.
+        const u0 = rng() * (1 - 0.17);
+        const flip = rng() < 0.5;
+        wins.push(flip ? u0 + 0.17 : u0, flip ? u0 : u0 + 0.17);
+        // Value/hue jitter around the turf ramp the fragment shader supplies.
+        // Mean 1.0 — anything below reintroduces the dark-spot look.
+        const v = 0.80 + rng() * 0.42;
+        tints.push(v * (0.96 + rng() * 0.12), v, v * (0.90 + rng() * 0.14));
         phases.push(rng());
       }
       if (!mats.length) continue;
       const g = card.clone();
       g.setAttribute('aTint', new THREE.InstancedBufferAttribute(new Float32Array(tints), 3));
       g.setAttribute('aPhase', new THREE.InstancedBufferAttribute(new Float32Array(phases), 1));
+      g.setAttribute('aWin', new THREE.InstancedBufferAttribute(new Float32Array(wins), 2));
       const uT = { value: 0 };
       this.animated.push(uT);
       const inst = new THREE.InstancedMesh(g, new THREE.ShaderMaterial({
         uniforms: Object.assign({}, THREE.UniformsLib.fog, {
           uMap: { value: tex },
-          uLight: { value: new THREE.Color(1.02, 1.02, 0.99) },
+          uLight: { value: new THREE.Color(1.0, 1.0, 0.98) },
+          // Matched to the verge turf ramp in `_buildVerge` — one grass colour
+          // for the ground and the cards on it.
+          uTurf: { value: new THREE.Color(0x5d6a3b) },
+          uTurfDry: { value: new THREE.Color(0x757a49) },
           uFade: { value: FADE },
           uTime: uT,
         }),
@@ -3011,23 +3434,36 @@ varying vec4 vBlend;`)
       color: 0x4a3a2c, vertexColors: true, roughness: 0.96, metalness: 0, envMapIntensity: 0.45,
     }));
 
-    const canopyGeo = assets.geometry('env/canopy', () => {
-      const mk = (w, h, y, ry) => {
+    /**
+     * Canopy: four crossed cards, each reading one cell of the crown atlas, so
+     * a single tree already shows two different silhouettes and four trees in a
+     * row show eight. `cell` selects which atlas quadrant this variant starts
+     * from; the four cards inside it walk on from there.
+     */
+    const canopyGeo = (cell) => assets.geometry(`env/canopy-${cell}`, () => {
+      const mk = (w, h, y, ry, c, flip) => {
         const p = new THREE.PlaneGeometry(w, h);
+        const uv = p.attributes.uv;
+        const ox = (c % 2) * 0.5, oy = ((c >> 1) & 1) * 0.5;
+        for (let i = 0; i < uv.count; i++) {
+          const u = flip ? 1 - uv.getX(i) : uv.getX(i);
+          uv.setXY(i, ox + u * 0.5, oy + uv.getY(i) * 0.5);
+        }
+        uv.needsUpdate = true;
         p.translate(0, y, 0);
         p.rotateY(ry);
         return p;
       };
       return mergeGeometries([
-        mk(6.8, 7.1, 6.0, 0),
-        mk(6.3, 6.6, 5.7, Math.PI / 2),
-        mk(4.8, 4.6, 7.6, Math.PI / 4),
-        mk(4.4, 4.2, 4.5, -Math.PI / 3),
+        mk(7.4, 7.0, 6.0, 0, cell, false),
+        mk(6.9, 6.5, 5.7, Math.PI / 2, (cell + 1) & 3, true),
+        mk(5.0, 4.5, 7.4, Math.PI / 4, (cell + 2) & 3, false),
+        mk(4.6, 4.2, 4.6, -Math.PI / 3, (cell + 3) & 3, true),
       ]);
     });
     const canopyMat = assets.material('env/canopyMat', () => new THREE.MeshStandardMaterial({
-      map: foliageSprite({}),
-      alphaTest: 0.45, side: THREE.DoubleSide,
+      map: crownAtlas(),
+      alphaTest: 0.42, side: THREE.DoubleSide,
       roughness: 0.92, metalness: 0, envMapIntensity: 0.8,
       color: 0xffffff,
     }));
@@ -3055,27 +3491,38 @@ varying vec4 vBlend;`)
         _q.setFromAxisAngle(UP, rng() * Math.PI * 2);
         _m.compose(_v.set(x, y, z), _q, _v2.set(s, s * (0.85 + rng() * 0.5), s));
         trunkM.push(_m.clone());
-        // Deciduous canopy in summer sun: olive to grey-green, never a primary.
-        _col.setHSL(0.175 + rng() * 0.075, 0.13 + rng() * 0.20, 0.20 + rng() * 0.18);
-        tints.push(_col.r, _col.g, _col.b);
+        // The crown atlas now carries the colour, so this is a VALUE jitter
+        // around 1.0 with a slight hue wander — species variation, not a dye.
+        const g = 0.74 + rng() * 0.48;
+        tints.push(g * (0.94 + rng() * 0.14), g, g * (0.84 + rng() * 0.22));
         placed++;
       }
     }
 
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, placed);
-    const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, placed);
-    canopies.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(tints), 3);
-    canopies.castShadow = true;
     trunks.castShadow = true;
     trunks.receiveShadow = true;
-    for (let i = 0; i < placed; i++) {
-      trunks.setMatrixAt(i, trunkM[i]);
-      canopies.setMatrixAt(i, trunkM[i]);
-    }
+    for (let i = 0; i < placed; i++) trunks.setMatrixAt(i, trunkM[i]);
     trunks.instanceMatrix.needsUpdate = true;
-    canopies.instanceMatrix.needsUpdate = true;
-    if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
-    group.add(trunks, canopies);
+    group.add(trunks);
+
+    for (let cell = 0; cell < 4; cell++) {
+      const sel = [];
+      for (let i = cell; i < placed; i += 4) sel.push(i);
+      if (!sel.length) continue;
+      const canopies = new THREE.InstancedMesh(canopyGeo(cell), canopyMat, sel.length);
+      const tc = new Float32Array(sel.length * 3);
+      sel.forEach((src, k) => {
+        canopies.setMatrixAt(k, trunkM[src]);
+        tc[k * 3] = tints[src * 3]; tc[k * 3 + 1] = tints[src * 3 + 1]; tc[k * 3 + 2] = tints[src * 3 + 2];
+      });
+      canopies.instanceColor = new THREE.InstancedBufferAttribute(tc, 3);
+      canopies.instanceMatrix.needsUpdate = true;
+      canopies.instanceColor.needsUpdate = true;
+      canopies.castShadow = true;
+      canopies.name = `Canopy-${cell}`;
+      group.add(canopies);
+    }
 
     // Hedges just beyond the verge.
     const bushGeo = assets.geometry('env/bush', () => {
@@ -3089,8 +3536,11 @@ varying vec4 vBlend;`)
     // field of green spots. A hedgerow is a LINE — it follows a field boundary,
     // it is long and low, it is dark, and it starts well back from the circuit.
     const bushMat = assets.material('env/bushMat', () => new THREE.MeshStandardMaterial({
-      map: foliageSprite({ hue: 0.24 }), alphaTest: 0.5, side: THREE.DoubleSide,
-      roughness: 0.96, metalness: 0, envMapIntensity: 0.45, color: 0x5e6b46,
+      map: treeMassTexture('env/scrubTex', {
+        dark: [36, 44, 26], lit: [84, 94, 52], solid: 0.88, relief: 0.42, chew: 90, blobs: 1200,
+      }),
+      alphaTest: 0.42, side: THREE.DoubleSide,
+      roughness: 0.96, metalness: 0, envMapIntensity: 0.45, color: 0xffffff,
     }));
     const bushes = [];
     const n = c.samples.length;
@@ -3126,7 +3576,281 @@ varying vec4 vBlend;`)
     return group;
   }
 
+  /**
+   * The spectator estate: overflow car parks and coach parks on the grass.
+   *
+   * A grand prix parks forty thousand cars in the fields around the circuit, in
+   * ruler-straight rows on bare turf, and from any elevated camera those rows
+   * are the loudest signal in the frame that an *event* is happening. Empty
+   * countryside behind the barrier says "test track on a Tuesday".
+   *
+   * One instanced draw for cars, one for coaches, and the ground under them is
+   * the terrain itself — which is exactly how it works in real life.
+   */
+  _buildSpectatorEstate() {
+    const group = new THREE.Group();
+    group.name = 'SpectatorEstate';
+    if (this.detail === 'low') return group;
+    const c = this.circuit;
+    const n = c.samples.length;
+    const rng = makeRng(hashSeed('estate'));
+
+    const carGeo = carParkGeometry();
+    const coachGeo = coachGeometry();
+    const bodyMat = assets.material('env/parkBody', () => new THREE.MeshStandardMaterial({
+      vertexColors: true, color: 0xffffff, roughness: 0.42, metalness: 0.12, envMapIntensity: 1.0,
+    }));
+    // Real car-park colour census: 70 % white / silver / grey / black.
+    const PAINT = [
+      0xd8dade, 0xd8dade, 0xc2c6c9, 0xa8adb1, 0x8e9397, 0x5d6367, 0x2f3336, 0x24262a,
+      0x8f2f31, 0x2c4b76, 0x37503a, 0x7b6b4c, 0xb0562c, 0x3f3f52,
+    ];
+
+    const cars = [], coaches = [], tints = [], ctints = [];
+    const LOTS = 30;
+    for (let l = 0; l < LOTS; l++) {
+      const i = Math.floor(((l + 0.35 + rng() * 0.3) / LOTS) * n) % n;
+      const side = rng() < 0.5 ? -1 : 1;
+      const ix = this._ci(i, side);
+      if (this.corr.skip[ix]) continue;
+      const sm = c.samples[i];
+      // Well back from the circuit: past the barrier, the service road and the
+      // paddock strip, where the public actually is.
+      const out = this.corr.barrier[ix] + 46 + rng() * 120;
+      const yaw = rng() * Math.PI * 2;
+      const ca = Math.cos(yaw), sa = Math.sin(yaw);
+      const cx = sm.position.x + sm.right.x * side * out + sm.tangent.x * (rng() - 0.5) * 90;
+      const cz = sm.position.z + sm.right.z * side * out + sm.tangent.z * (rng() - 0.5) * 90;
+      const coach = l % 4 === 3;
+      const rows = coach ? 2 : 3 + Math.floor(rng() * 3);
+      const per = coach ? 5 + Math.floor(rng() * 4) : 14 + Math.floor(rng() * 12);
+      const pitch = coach ? 4.4 : 2.62;
+      const rowGap = coach ? 15.5 : 6.05;
+      for (let r = 0; r < rows; r++) {
+        for (let k = 0; k < per; k++) {
+          // Local (u along the row, v across the rows) -> world.
+          const u = (k - (per - 1) / 2) * pitch + (rng() - 0.5) * 0.20;
+          const vv = (r - (rows - 1) / 2) * rowGap + (rng() - 0.5) * 0.5;
+          const x = cx + ca * u - sa * vv;
+          const z = cz + sa * u + ca * vv;
+          const f = this._sampleField(x, z);
+          if (f.d < 38) continue;                       // never inside the circuit envelope
+          _v.set(x, this.terrainHeightAt(x, z) - 0.05, z);
+          // Cars nose in toward the row centre line: alternate rows face out.
+          _q.setFromAxisAngle(UP, yaw + (r % 2 ? 0 : Math.PI) + (rng() - 0.5) * 0.06);
+          _m.compose(_v, _q, _one);
+          if (coach) {
+            coaches.push(_m.clone());
+            const g = 0.72 + rng() * 0.26;
+            ctints.push(g, g * (0.98 + rng() * 0.04), g * (0.96 + rng() * 0.08));
+          } else {
+            cars.push(_m.clone());
+            _col.set(PAINT[Math.floor(rng() * PAINT.length)]);
+            tints.push(_col.r, _col.g, _col.b);
+          }
+        }
+      }
+    }
+
+    for (const [geo, list, tint, name] of [
+      [carGeo, cars, tints, 'ParkedCars'], [coachGeo, coaches, ctints, 'Coaches'],
+    ]) {
+      if (!list.length) continue;
+      const inst = new THREE.InstancedMesh(geo, bodyMat, list.length);
+      inst.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(tint), 3);
+      list.forEach((m, k) => inst.setMatrixAt(k, m));
+      inst.instanceMatrix.needsUpdate = true;
+      inst.instanceColor.needsUpdate = true;
+      inst.castShadow = true;
+      inst.name = name;
+      group.add(inst);
+    }
+    return group;
+  }
+
   // -- distant landscape ----------------------------------------------------
+
+  /**
+   * Everything between the last piece of circuit furniture and the skyline:
+   * hedgerow field boundaries, mid-distance copses and forested ridges.
+   *
+   * The two jobs are (a) to divide the open country into the parcel mosaic the
+   * terrain shader is already painting, so the tone changes have a *reason*, and
+   * (b) to put vegetated mass on the hills, which is what stops the skyline
+   * reading as cardboard standing in a lawn.
+   */
+  _buildFarLandscape() {
+    const group = new THREE.Group();
+    group.name = 'FarLandscape';
+    const rng = makeRng(hashSeed('farland'));
+
+    // --- hedgerow field boundaries, on the same 165 m grid as the parcels ----
+    const hedgeGeo = assets.geometry('env/hedgeSeg', () => {
+      const a = new THREE.PlaneGeometry(8.4, 2.5); a.translate(0, 1.25, 0);
+      const b = new THREE.PlaneGeometry(2.3, 2.2); b.translate(0, 1.10, 0); b.rotateY(Math.PI / 2);
+      return mergeGeometries([a, b]);
+    });
+    // A hedge is a nearly solid wall of leaf with a slightly ragged top — a low
+    // `relief` and a high `solid` keep the card filled, which is what turns a
+    // line of these into a boundary instead of a chain of dark lumps.
+    const hedgeMat = assets.material('env/hedgeMat', () => new THREE.MeshStandardMaterial({
+      map: treeMassTexture('env/hedgeTex', {
+        dark: [40, 48, 30], lit: [88, 98, 56], solid: 0.94, relief: 0.30, chew: 55, blobs: 1400,
+      }),
+      alphaTest: 0.42, side: THREE.DoubleSide,
+      roughness: 0.95, metalness: 0, envMapIntensity: 0.5, color: 0xffffff,
+    }));
+
+    const P = 158;                                   // parcel pitch (matches turfGrade)
+    const b = this.bounds;
+    const x0 = Math.floor((b.minX - 700) / P), x1 = Math.ceil((b.maxX + 700) / P);
+    const z0 = Math.floor((b.minZ - 700) / P), z1 = Math.ceil((b.maxZ + 700) / P);
+    const hedges = [];
+    const layHedge = (ax, az, bx, bz) => {
+      const len = Math.hypot(bx - ax, bz - az);
+      const dir = Math.atan2(bx - ax, bz - az);
+      const steps = Math.floor(len / 4.6);
+      let gap = 0;
+      for (let k = 0; k < steps; k++) {
+        const t = k / steps;
+        // Real boundaries have gateways and gappy stretches.
+        if (gap > 0) { gap--; continue; }
+        if (rng() < 0.05) { gap = 2 + Math.floor(rng() * 5); continue; }
+        const x = lerp(ax, bx, t) + (rng() - 0.5) * 2.4;
+        const z = lerp(az, bz, t) + (rng() - 0.5) * 2.4;
+        const f = this._sampleField(x, z);
+        if (f.d < 78) continue;                      // keep clear of the circuit
+        const dc = Math.hypot(x - this.centre.x, z - this.centre.z);
+        if (dc > this.radius + 1500) continue;
+        _v.set(x, this.terrainHeightAt(x, z) - 0.35, z);
+        _q.setFromAxisAngle(UP, dir + (rng() - 0.5) * 0.10);
+        const s = 0.85 + rng() * 0.45;
+        _m.compose(_v, _q, _v2.set(s, s * (0.75 + rng() * 0.5), s));
+        hedges.push(_m.clone());
+      }
+    };
+    for (let gx = x0; gx <= x1; gx++) {
+      const jx = gx * P + (rng() - 0.5) * 14;
+      if (rng() < 0.14) continue;
+      layHedge(jx, z0 * P, jx, z1 * P);
+    }
+    for (let gz = z0; gz <= z1; gz++) {
+      const jz = gz * P + (rng() - 0.5) * 14;
+      if (rng() < 0.14) continue;
+      layHedge(x0 * P, jz, x1 * P, jz);
+    }
+    if (hedges.length) {
+      const inst = new THREE.InstancedMesh(hedgeGeo, hedgeMat, hedges.length);
+      hedges.forEach((m, i) => inst.setMatrixAt(i, m));
+      inst.instanceMatrix.needsUpdate = true;
+      inst.castShadow = true;
+      inst.name = 'Hedgerows';
+      group.add(inst);
+    }
+
+    // --- woodland masses ----------------------------------------------------
+    /**
+     * `variant` picks a different sub-window of the same canopy texture (and
+     * mirrors half of them), so four instanced draws give eight distinct
+     * silhouettes off one bake. Reusing one window is what made the old ridge
+     * read as the same cauliflower stamped forty times.
+     */
+    const massGeo = (w, h, key, variant) => assets.geometry(`env/mass-${key}-${variant}`, () => {
+      const u0 = [0.00, 0.26, 0.48, 0.14][variant];
+      const u1 = u0 + [0.52, 0.50, 0.52, 0.62][variant];
+      const flip = variant & 1;
+      const win = (g) => {
+        const uv = g.attributes.uv;
+        for (let i = 0; i < uv.count; i++) {
+          const u = uv.getX(i);
+          uv.setX(i, flip ? lerp(u1, u0, u) : lerp(u0, u1, u));
+        }
+        uv.needsUpdate = true;
+        return g;
+      };
+      const a = win(new THREE.PlaneGeometry(w, h)); a.translate(0, h / 2, 0);
+      // A shallow V, not a flat card: gives the block a hint of wrap so the
+      // silhouette changes as the camera tracks past it.
+      const l = a.clone(); l.rotateY(0.28); l.translate(-w * 0.42, 0, 0);
+      const r = a.clone(); r.rotateY(-0.28); r.translate(w * 0.42, 0, 0);
+      return mergeGeometries([a, l, r]);
+    });
+    const massMat = (key, o) => assets.material(`env/massMat-${key}`, () => new THREE.MeshStandardMaterial({
+      map: treeMassTexture(`env/massTex-${key}`, o),
+      alphaTest: 0.42, side: THREE.DoubleSide,
+      roughness: 0.94, metalness: 0, envMapIntensity: 0.62, color: 0xffffff,
+    }));
+
+    // Two of the three bands are placed relative to the TRACK, not to a ring
+    // around the circuit's centroid: a ring at `radius + 200 m` can sit a
+    // kilometre from the nearest tarmac on a long circuit, which is why the
+    // mid-field stayed empty while the horizon filled up.
+    const bands = [
+      { mode: 'track', r0: 90, r1: 480, n: 460, w: 34, h: 13, key: 'near', tex: { dark: [46, 56, 35], lit: [104, 116, 70], chew: 110 }, tone: [0.88, 1.14] },
+      { mode: 'track', r0: 380, r1: 1250, n: 300, w: 78, h: 21, key: 'mid', tex: { dark: [50, 60, 44], lit: [100, 112, 74], chew: 130 }, tone: [0.84, 1.06] },
+      { mode: 'ring', r0: 900, r1: 3400, n: 150, w: 190, h: 40, key: 'far', tex: { dark: [58, 68, 58], lit: [94, 106, 82], chew: 150 }, tone: [0.80, 1.00] },
+    ];
+    const c = this.circuit;
+    const n = c.samples.length;
+    for (const bd of bands) {
+      const mat = massMat(bd.key, bd.tex);
+      const mats = [], tints = [];
+      // Clumped: woods come in runs, so walk in order and keep a moving anchor.
+      let ax = 0, az = 0, left = 0;
+      for (let i = 0; i < bd.n; i++) {
+        let x, z;
+        if (left > 0) {
+          left--;
+          x = ax + (rng() - 0.5) * bd.w * 2.4;
+          z = az + (rng() - 0.5) * bd.w * 2.4;
+        } else if (bd.mode === 'track') {
+          const si = Math.floor(((i + rng()) / bd.n) * n) % n;
+          const sm = c.samples[si];
+          const side = rng() < 0.5 ? -1 : 1;
+          const out = this.corr.barrier[this._ci(si, side)] + lerp(bd.r0, bd.r1, Math.pow(rng(), 0.75));
+          x = sm.position.x + sm.right.x * side * out + sm.tangent.x * (rng() - 0.5) * 120;
+          z = sm.position.z + sm.right.z * side * out + sm.tangent.z * (rng() - 0.5) * 120;
+          ax = x; az = z; left = 1 + Math.floor(rng() * 4);
+        } else {
+          const a = ((i + rng() * 0.85) / bd.n) * Math.PI * 2;
+          const r = this.radius + lerp(bd.r0, bd.r1, Math.pow(rng(), 0.8));
+          x = this.centre.x + Math.cos(a) * r;
+          z = this.centre.z + Math.sin(a) * r;
+          ax = x; az = z; left = 1 + Math.floor(rng() * 3);
+        }
+        // Clear of the circuit envelope, the paddock strip and the car parks.
+        if (this._sampleField(x, z).d < 62) continue;
+        _v.set(x, this.terrainHeightAt(x, z) - bd.h * 0.06, z);
+        // Face the circuit centre — the camera always lives inside the ring.
+        _q.setFromAxisAngle(UP, Math.atan2(this.centre.x - x, this.centre.z - z) + (rng() - 0.5) * 0.7);
+        const s = 0.72 + rng() * 0.66;
+        _m.compose(_v, _q, _v2.set(s, s * (0.70 + rng() * 0.55), s));
+        mats.push(_m.clone());
+        const g = lerp(bd.tone[0], bd.tone[1], rng());
+        tints.push(g * (0.97 + rng() * 0.08), g, g * (0.94 + rng() * 0.10));
+      }
+      if (!mats.length) continue;
+      // Round-robin the instances across the four silhouette variants.
+      for (let vi = 0; vi < 4; vi++) {
+        const sel = [];
+        for (let i = vi; i < mats.length; i += 4) sel.push(i);
+        if (!sel.length) continue;
+        const inst = new THREE.InstancedMesh(massGeo(bd.w, bd.h, bd.key, vi), mat, sel.length);
+        const tc = new Float32Array(sel.length * 3);
+        sel.forEach((src, k) => {
+          inst.setMatrixAt(k, mats[src]);
+          tc[k * 3] = tints[src * 3]; tc[k * 3 + 1] = tints[src * 3 + 1]; tc[k * 3 + 2] = tints[src * 3 + 2];
+        });
+        inst.instanceColor = new THREE.InstancedBufferAttribute(tc, 3);
+        inst.instanceMatrix.needsUpdate = true;
+        inst.instanceColor.needsUpdate = true;
+        inst.name = `Woodland-${bd.key}-${vi}`;
+        group.add(inst);
+      }
+    }
+    setShadows(group, false, false);
+    return group;
+  }
 
   /**
    * Six real building archetypes, modelled at TRUE metric size.
@@ -3169,6 +3893,23 @@ varying vec4 vBlend;`)
         k.cyl(3.6, 78, 14, { y: 39, r2: 2.2 });
         for (let i = 0; i < 3; i++) k.cyl(2.55 + i * 0.28, 5.0, 14, { y: 66 - i * 18, colour: 0xb4623c });
         k.box(16, 9, 12, { y: 4.5, z: 9, colour: 0xa5a9a5 });
+      } else if (kind === 6) {                            // suburban terrace row
+        for (let i = 0; i < 7; i++) {
+          const w = 8.5 + (i % 3) * 1.4;
+          k.box(w, 7.2 + (i % 2) * 1.1, 10.5, { x: (i - 3) * 9.6, y: 3.6, colour: 0xb8b2a6 });
+          // Pitched roof as two slabs — a flat-topped house reads as a bunker.
+          k.box(w + 0.6, 0.35, 6.0, { x: (i - 3) * 9.6, y: 8.6, z: -2.5, rx: 0.52, colour: 0x7a6a5c });
+          k.box(w + 0.6, 0.35, 6.0, { x: (i - 3) * 9.6, y: 8.6, z: 2.5, rx: -0.52, colour: 0x8b7b6c });
+          k.box(0.9, 1.6, 0.9, { x: (i - 3) * 9.6 + 2.6, y: 10.6, colour: 0x9c8f80 });
+        }
+      } else if (kind === 7) {                            // saw-tooth factory
+        k.box(74, 9.5, 40, { y: 4.75, colour: 0xb4b8b4 });
+        for (let i = 0; i < 6; i++) {
+          k.box(74, 0.4, 5.2, { y: 10.9, z: (i - 2.5) * 6.6 - 1.4, rx: 0.62, colour: 0xa2a8ac });
+          k.box(74, 3.2, 0.3, { y: 11.1, z: (i - 2.5) * 6.6 + 1.6, colour: 0x6f7c85 });
+        }
+        k.cyl(2.4, 30, 12, { x: -30, y: 15, z: 16, r2: 1.9, colour: 0xc0bcb2 });
+        k.box(16, 4.0, 9, { x: 30, y: 2.0, z: 24, colour: 0xaeb2ae });
       } else {                                            // glass high-rise
         k.box(23, 118, 23, { y: 59, colour: 0x9fb0bd });
         k.box(24.4, 1.4, 24.4, { y: 118.9, colour: 0xa9b0b6 });
@@ -3252,22 +3993,42 @@ varying vec4 vBlend;`)
       roughness: 0.86, metalness: 0.04, envMapIntensity: 0.9,
     }));
 
-    // kinds, count, radius range, scale range, vertical lift bias
+    // kinds, count, radius range, scale range, tone
+    //
+    // Band 0 is placed relative to the TRACK: an industrial estate and a housing
+    // fringe 300–1100 m out, close enough that the haze has not eaten its
+    // contrast, which is what gives the skyline behind it somewhere to stand.
     const bands = [
-      { kinds: [2, 2, 3, 4, 2], n: 120, r0: 320, r1: 900, s0: 0.75, s1: 1.30, tone: [0.26, 0.28] },
-      { kinds: [0, 1, 2, 0, 5, 3], n: 170, r0: 800, r1: 1900, s0: 0.80, s1: 1.55, tone: [0.32, 0.30] },
-      { kinds: [5, 1, 0, 5, 1], n: 110, r0: 1700, r1: 3600, s0: 1.35, s1: 2.6, tone: [0.40, 0.30] },
+      { mode: 'track', kinds: [2, 7, 3, 6, 2, 6, 4], n: 130, r0: 260, r1: 1050, s0: 0.72, s1: 1.20, tone: [0.20, 0.26] },
+      { mode: 'ring', kinds: [2, 2, 3, 4, 6, 7], n: 120, r0: 320, r1: 900, s0: 0.75, s1: 1.30, tone: [0.24, 0.26] },
+      { mode: 'ring', kinds: [0, 1, 2, 0, 5, 3, 6], n: 170, r0: 800, r1: 1900, s0: 0.80, s1: 1.55, tone: [0.30, 0.28] },
+      { mode: 'ring', kinds: [5, 1, 0, 5, 1], n: 110, r0: 1700, r1: 3600, s0: 1.35, s1: 2.6, tone: [0.38, 0.28] },
     ];
+    const c = this.circuit;
+    const nS = c.samples.length;
 
     for (let bi = 0; bi < bands.length; bi++) {
       const b = bands[bi];
       const buckets = new Map();
       for (let i = 0; i < b.n; i++) {
         const kind = b.kinds[Math.floor(rng() * b.kinds.length)];
-        // Jittered angular sequence: clusters and gaps, never a picket ring.
-        const a = ((i + rng() * 0.9) / b.n) * Math.PI * 2;
-        const r = this.radius + lerp(b.r0, b.r1, Math.pow(rng(), 0.7));
-        _v.set(this.centre.x + Math.cos(a) * r, 0, this.centre.z + Math.sin(a) * r);
+        if (b.mode === 'track') {
+          const si = Math.floor(((i + rng()) / b.n) * nS) % nS;
+          const sm = c.samples[si];
+          const side = rng() < 0.5 ? -1 : 1;
+          const out = this.corr.barrier[this._ci(si, side)] + lerp(b.r0, b.r1, Math.pow(rng(), 0.8));
+          _v.set(
+            sm.position.x + sm.right.x * side * out + sm.tangent.x * (rng() - 0.5) * 200, 0,
+            sm.position.z + sm.right.z * side * out + sm.tangent.z * (rng() - 0.5) * 200
+          );
+          // Never on top of the circuit, the paddock or a car park.
+          if (this._sampleField(_v.x, _v.z).d < 190) continue;
+        } else {
+          // Jittered angular sequence: clusters and gaps, never a picket ring.
+          const a = ((i + rng() * 0.9) / b.n) * Math.PI * 2;
+          const r = this.radius + lerp(b.r0, b.r1, Math.pow(rng(), 0.7));
+          _v.set(this.centre.x + Math.cos(a) * r, 0, this.centre.z + Math.sin(a) * r);
+        }
         _v.y = this.terrainHeightAt(_v.x, _v.z) - 2.5;
         const s = lerp(b.s0, b.s1, Math.pow(rng(), 1.4));
         _v2.set(s * (0.82 + rng() * 0.42), s * (0.78 + rng() * 0.55), s * (0.82 + rng() * 0.42));

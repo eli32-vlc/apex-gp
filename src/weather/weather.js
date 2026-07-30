@@ -95,9 +95,28 @@ import { assets } from '../core/assets.js';
  *  skyDim        multiplier on sky.uIntensity — a thick deck is a dark sky
  *  sunScale      multiplier on the key light
  *  envScale      scene.environmentIntensity
- *  fogScale      multiplier on lighting.aerialStrength
+ *  fogScale      multiplier on lighting.aerialStrength — SEE THE NOTE BELOW
  *  mist          0..1 ground mist banks + how ground-hugging the haze is
  *  ev            exposure trim in stops (fed through sky.exposureCompensation)
+ *  lineSwept     0..1 how established the drying line is when this state is
+ *                seeded immediately (a capture has no time to accumulate laps)
+ *
+ * ---------------------------------------------------------------------------
+ * WHY THE WET STATES HAVE fogScale < 1
+ *
+ * `core/engine.js` already drives `scene.fog.density` from `weather.rain`:
+ *
+ *     density = 0.00030 + (1 - sunUp) * 0.00035 + rain * 0.0020
+ *
+ * so heavy rain multiplies the fog density by 7.7x on its own, and the aerial
+ * perspective integral is `1 - exp(-air * density * aerialStrength)` — the two
+ * numbers MULTIPLY. Leaving fogScale above 1 on top of that took the effective
+ * extinction to 10.4x dry, which measured out as a track p05 of 0.35 and a p50
+ * of 0.53 at 150 m: the frame lost every black and every trace of colour, and
+ * a `wide` shot was uniform milk from the kerb to the horizon. These values are
+ * chosen so the PRODUCT lands where I want it — heavy rain ~3.6x the dry
+ * extinction, light rain ~2.0x — which is a genuinely murky day that you can
+ * still see a braking zone through.
  */
 export const WEATHER_STATES = {
   dry: {
@@ -105,36 +124,42 @@ export const WEATHER_STATES = {
     cloudCoverage: 0.34, cloudDensity: 0.92, cloudBase: 1800, cloudThickness: 1450,
     deck: 0.0, deckLum: 0.36, deckBreak: 1.0,
     skyDim: 1.0, sunScale: 1.0, envScale: 1.0, fogScale: 1.0, mist: 0.0, ev: 0.0,
+    lineSwept: 0.0,
   },
   lightCloud: {
     label: 'LIGHT CLOUD', wetness: 0.0, rain: 0.0, windSpeed: 5.0,
     cloudCoverage: 0.58, cloudDensity: 1.02, cloudBase: 1650, cloudThickness: 1650,
     deck: 0.30, deckLum: 0.32, deckBreak: 0.86,
     skyDim: 0.98, sunScale: 0.84, envScale: 1.00, fogScale: 1.05, mist: 0.04, ev: -0.03,
+    lineSwept: 0.0,
   },
   overcast: {
     label: 'OVERCAST', wetness: 0.0, rain: 0.0, windSpeed: 6.5,
     cloudCoverage: 0.62, cloudDensity: 1.10, cloudBase: 1150, cloudThickness: 1800,
     deck: 0.97, deckLum: 0.250, deckBreak: 0.16,
-    skyDim: 0.92, sunScale: 0.28, envScale: 1.10, fogScale: 1.12, mist: 0.14, ev: -0.16,
+    skyDim: 0.92, sunScale: 0.32, envScale: 1.12, fogScale: 1.10, mist: 0.12, ev: -0.04,
+    lineSwept: 0.0,
   },
   lightRain: {
     label: 'LIGHT RAIN', wetness: 0.52, rain: 0.34, windSpeed: 8.0,
     cloudCoverage: 0.60, cloudDensity: 1.15, cloudBase: 980, cloudThickness: 1900,
     deck: 1.0, deckLum: 0.220, deckBreak: 0.05,
-    skyDim: 0.88, sunScale: 0.22, envScale: 1.15, fogScale: 1.20, mist: 0.22, ev: -0.22,
+    skyDim: 0.88, sunScale: 0.22, envScale: 1.15, fogScale: 0.61, mist: 0.20, ev: -0.26,
+    lineSwept: 0.60,
   },
   heavyRain: {
     label: 'HEAVY RAIN', wetness: 1.0, rain: 1.0, windSpeed: 10.0,
     cloudCoverage: 0.55, cloudDensity: 1.20, cloudBase: 780, cloudThickness: 2000,
     deck: 1.0, deckLum: 0.185, deckBreak: 0.0,
-    skyDim: 0.82, sunScale: 0.15, envScale: 1.22, fogScale: 1.35, mist: 0.38, ev: -0.28,
+    skyDim: 0.82, sunScale: 0.15, envScale: 1.22, fogScale: 0.47, mist: 0.34, ev: -0.38,
+    lineSwept: 0.34,
   },
   drying: {
     label: 'DRYING', wetness: 0.30, rain: 0.0, windSpeed: 7.0,
     cloudCoverage: 0.66, cloudDensity: 1.08, cloudBase: 1400, cloudThickness: 1750,
     deck: 0.62, deckLum: 0.290, deckBreak: 0.45,
-    skyDim: 0.95, sunScale: 0.66, envScale: 1.02, fogScale: 1.10, mist: 0.10, ev: -0.06,
+    skyDim: 0.95, sunScale: 0.58, envScale: 0.96, fogScale: 1.08, mist: 0.10, ev: -0.45,
+    lineSwept: 1.0,
   },
 };
 
@@ -166,7 +191,7 @@ const MAP_MAX = 1024;
 const MAP_PERIOD = 1 / 4;
 
 const MAX_RAIN = 16000;
-const MAX_SPRAY = 9000;
+const MAX_SPRAY = 18000;
 const MIST_BANKS = 72;
 
 // Module-level scratch — nothing in the per-frame path allocates.
@@ -198,7 +223,7 @@ float wHash1( float n ) { return fract( sin( n * 127.1 ) * 43758.5453 ); }
 const WET_DECL = /* glsl */ `
 uniform sampler2D uWetMap;
 uniform vec4  uWetMapXform;     // xy = world origin, z = 1/extent, w = unused
-uniform float uWetGlobal;       // 0..1 master, kills the whole branch when dry
+uniform float uWetGlobal;       // 0..1 TRANSITION FADE only — see note in _applyMaterials
 uniform float uWetTime;
 uniform float uWetRain;         // 0..1 ripple strength
 uniform vec2  uWetWind;
@@ -256,7 +281,15 @@ const WET_BODY = /* glsl */ `
     float mask = wm.a;
     float water = wm.r * mask * uWetGlobal;    // 0..1 film depth
     float basin = wm.g;                        // static low-point potential
-    float brakeZone = wm.b;                    // braking/rubber darkening
+    float rubberZone = wm.b * mask;            // braking zones + the laid racing line
+
+    // Laid rubber is BLACKER THAN THE AGGREGATE whether it is wet or not: a
+    // rubbered-in line reads as a dark band on a dry track and as the darkest
+    // thing on the circuit once it is wet. Applying this outside the film branch
+    // is what makes the drying line legible from both directions — a pale dry
+    // strip on a dark wet track, and a dark strip on a pale dry one.
+    diffuseColor.rgb *= 1.0 - 0.20 * rubberZone;
+    roughnessFactor *= 1.0 - 0.13 * rubberZone;
 
     // Puddle shape: the basin map says WHERE water can gather, two octaves of
     // world noise give it an irregular shoreline, and the depth says whether
@@ -265,27 +298,43 @@ const WET_BODY = /* glsl */ `
     float fill = smoothstep( 0.16, 0.62, water * ( 0.55 + basin ) );
     float puddle = smoothstep( 0.40, 0.88, basin * ( 0.62 + shore * 0.76 ) ) * fill * uWetPuddle;
 
+    // THE WORLD-SPACE FOOTPRINT OF THIS PIXEL, in metres. Every high-frequency
+    // term below has to be faded out against it. This is not an optional polish
+    // pass: the ripple field has a 0.19-0.43 m wavelength, so from a broadcast
+    // camera 120 m away — where one pixel covers a quarter of a metre — it
+    // aliases into a stationary diagonal moire that reads, very convincingly,
+    // as DRY AGGREGATE. The wet track looked like grey concrete in every long
+    // lens shot for exactly this reason.
+    vec2 foot = fwidth( vWorld.xz );
+    float footLen = length( foot );
+    float sharp = 1.0 - smoothstep( 0.035, 0.30, footLen );
+
     // A wet surface is a thin water film over the aggregate: the film kills the
     // diffuse albedo (light that used to scatter back out is now trapped by
     // total internal reflection) far more than it changes the specular F0.
     // A tenth of a millimetre is enough — the curve saturates fast.
+    // Dry asphalt is ~0.11 albedo, soaked asphalt ~0.05: a factor of ~0.55, and
+    // that near-black base is what lets the reflected sky read as a reflection
+    // rather than as a sheen on top of grey.
     float film = smoothstep( 0.012, 0.17, water );
-    float darken = mix( 1.0, 0.66, film ) * mix( 1.0, 0.80, brakeZone * film );
+    float darken = mix( 1.0, 0.55, film ) * mix( 1.0, 0.80, rubberZone * film );
     diffuseColor.rgb *= darken;
-    diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.0400, 0.0428, 0.0475 ), puddle * 0.85 );
+    diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.0295, 0.0316, 0.0352 ), puddle * 0.88 );
 
     // Roughness collapses: 1.0 aggregate -> ~0.11 sheen -> ~0.04 open water.
-    roughnessFactor = mix( roughnessFactor, 0.185, film * 0.94 );
-    roughnessFactor = mix( roughnessFactor, 0.075, puddle );
+    roughnessFactor = mix( roughnessFactor, 0.155, film * 0.96 );
+    roughnessFactor = mix( roughnessFactor, 0.065, puddle );
 
-    // The aggregate normal flattens as the voids flood.
-    apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), film * 0.92 + puddle * 0.075 );
+    // The aggregate normal floods flat. Full flattening at distance too — a
+    // residual 8% of a normal map one pixel cannot resolve is pure aliasing.
+    apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ),
+      min( 1.0, film * mix( 1.0, 0.92, sharp ) + puddle * 0.08 ) );
 
     // Surface disturbance: rain rings everywhere there is a film, wind chop on
-    // open water only.
+    // open water only. Both are faded against the pixel footprint.
     vec2 dist = wetRipple( vWorld.xz, uWetTime ) * ( 0.020 * uWetRain * ( film * 0.40 + puddle * 0.60 ) );
     dist += wetWindRipple( vWorld.xz, uWetTime, uWetWind ) * ( 0.007 * puddle * clamp( length( uWetWind ) * 0.09, 0.0, 1.4 ) );
-    apexNrmTexel.xy += dist;
+    apexNrmTexel.xy += dist * sharp;
 
     // Standing water is dielectric; nudge the specular toward water's own F0
     // and keep it non-metallic so the Fresnel curve stays right.
@@ -295,9 +344,10 @@ const WET_BODY = /* glsl */ `
     // still varies per pixel is a glitter generator, and at grazing angles —
     // where a wet track spends most of its screen area — one texel covers
     // metres. Widen the lobe with the world-space footprint so the highlight
-    // stays a sheen instead of dissolving into salt and pepper.
-    vec2 foot = fwidth( vWorld.xz );
-    float aa = clamp( length( foot ) * 0.085, 0.0, 0.42 );
+    // stays a sheen instead of dissolving into salt and pepper. The ceiling is
+    // lower than it was (0.42 turned distant wet tarmac matte, which is the
+    // wrong answer: a distant wet road is the MOST mirror-like thing in frame).
+    float aa = clamp( footLen * 0.055, 0.0, 0.20 );
     roughnessFactor = clamp( roughnessFactor + aa * ( film * 0.7 + puddle * 0.3 ), 0.03, 1.0 );
   }
 `;
@@ -369,10 +419,24 @@ void main() {
   vec2 qs = vec2( q.x * 0.42, q.y * 1.5 );
   float n = dFbm( qs * 0.40 ) * 0.58 + dFbm( qs * 1.7 + 7.0 ) * 0.42;
 
-  // Brightness: a deck is brightest overhead (shortest path through the murk
-  // below it) and washes toward the haze at the horizon.
+  // Brightness across the ceiling.
+  //
+  // This used to run mix(0.52, 1.06, up) — DARK at the horizon. That is the
+  // wrong way round and it showed: in an establishing shot, where the top of
+  // frame sits only a few degrees above the horizon, the ceiling rendered as a
+  // dark grey band directly above a bright hazy skyline, with the city cut into
+  // it in white. A real nimbostratus base gets BRIGHTER toward the horizon — the
+  // ray traverses far more of it, and far more of the scattering haze underneath
+  // it, so it converges to the same pale value the distant landscape does. The
+  // deck is drawn with fog off (it is at infinity), so it has to bring its own
+  // horizon convergence rather than receive it from the aerial perspective.
+  // 0.86 -> 1.02 rather than a full horizon lift: a long lens close to the
+  // horizon sees almost nothing but the low end of this ramp, and pushing that
+  // end to 1.12 measured out at tv p50 0.651 / p90 0.758 against 0.628 / 0.721
+  // here — brighter than the calibration wants for a storm. Flat-with-a-slight-
+  // dip is enough to kill the inversion without washing a telephoto shot out.
   float up = smoothstep( 0.0, 0.40, d.y );
-  float grad = mix( 0.52, 1.06, up );
+  float grad = mix( 0.86, 1.02, up );
 
   // The bright patch where the sun sits behind the ceiling.
   float sunDot = max( dot( d, uSunDir ), 0.0 );
@@ -383,7 +447,23 @@ void main() {
   // Ragged base: broken cloud lets the sky behind show through.
   float hole = smoothstep( 0.34, 0.78, n );
   float a = uAmount * mix( 1.0, hole, uBreak );
-  a *= smoothstep( 0.004, 0.075, d.y );
+  /**
+   * THE FADE OFF THE HORIZON HAS TO BE NARROW.
+   *
+   * It is tempting to widen it so the ceiling melts gently into the haze — I
+   * tried 0.002..0.150 and it made things much worse. Whatever this deck does
+   * NOT cover, the sky's own raymarched cloud layer shows through, and at the
+   * coverage and density a storm asks for, Beer's law takes that layer to nearly
+   * black near the horizon (the reason this deck exists at all — see the note
+   * above DECK_FRAG). A wide fade therefore paints a dark band right along the
+   * skyline, with the aerial perspective simultaneously fading distant buildings
+   * to a pale haze IN FRONT of it: white towers cut into a black sky, which is
+   * exactly what an establishing shot showed.
+   *
+   * So the deck covers essentially all the way down and only releases in the
+   * last fraction of a degree, where the horizon geometry has taken over anyway.
+   */
+  a *= smoothstep( 0.0, 0.022, d.y );
 
   gl_FragColor = vec4( col, clamp( a, 0.0, 1.0 ) );
 }
@@ -516,13 +596,25 @@ varying vec3 vView;
 void main() {
   float r = aData.x;
   vec4 mv = modelViewMatrix * vec4( aPos, 1.0 );
+  float depth = -mv.z;
   // Flat splash crowns lie on the ground; plume puffs are camera-facing.
   vec2 c = aCorner * r;
   mv.xy += c;
   mv.z += aData.w * c.y;
   gl_Position = projectionMatrix * mv;
   vUv = aCorner;
-  vAlpha = aData.y;
+  // Fade the sprites that are ON the lens. Now that the plume is entrained and
+  // travels with the car, a chase camera sits inside it, and a single 2 m puff
+  // half a metre from the eye is a full-screen grey card that both hides the car
+  // and pops in and out as it crosses the near plane. Real onboard footage is
+  // veiled, not blindfolded.
+  //
+  // The window is 1.1-4.6 m rather than 0.45-2.6 m because measurement showed the
+  // wet chase frames had lost every black (p05 rose from 0.07 dry to 0.39-0.45
+  // wet — the darkest twentieth of the frame was mid-grey). A plume the camera is
+  // inside of has no silhouette and reads as a lens smear, not as weather; the
+  // drama comes from a dense plume seen ACROSS a dark, wet, reflective road.
+  vAlpha = aData.y * smoothstep( 1.1, 4.6, depth );
   vSeed = aData.z;
   vView = mv.xyz;
 }
@@ -548,15 +640,22 @@ float sNoise( vec2 p ) {
 }
 
 void main() {
-  float r = length( vUv );
-  if ( r > 1.0 ) discard;
-  // Soft blob broken up by a per-particle rotation of a noise field: without
-  // this a plume made of 400 circles reads as 400 circles.
+  float r2 = dot( vUv, vUv );
+  if ( r2 > 1.0 ) discard;
+
+  // NO HARD EDGE ANYWHERE. The previous version thresholded the radius against
+  // a noise field (smoothstep of 1.0, 0.28 against r + noise), which gives every
+  // sprite a crisp, lumpy rim — and a plume built from a few hundred crisp lumpy
+  // rims reads as a few hundred lumps. A rooster tail is an optically thick cloud, so
+  // what is wanted is a smooth density profile that MULTIPLIES a noise field
+  // rather than being clipped by it: overlapping sprites then integrate into one
+  // continuous mass and no individual sprite is ever findable.
   float ang = vSeed * 6.2831;
   float ca = cos( ang ), sa = sin( ang );
   vec2 nq = vec2( vUv.x * ca - vUv.y * sa, vUv.x * sa + vUv.y * ca );
-  float n = sNoise( nq * 2.6 + vSeed * 31.0 ) * 0.55 + sNoise( nq * 6.1 + vSeed * 11.0 ) * 0.45;
-  float a = smoothstep( 1.0, 0.28, r + ( n - 0.5 ) * 0.42 );
+  float n = sNoise( nq * 2.1 + vSeed * 31.0 ) * 0.58 + sNoise( nq * 5.3 + vSeed * 11.0 ) * 0.42;
+  float core = ( 1.0 - r2 ) * ( 1.0 - r2 );          // C1-smooth, zero slope at the rim
+  float a = core * ( 0.34 + 1.32 * n );
 
   // Water droplets scatter strongly forward: a plume between the camera and
   // the sun lights up. uSunDirView points from the fragment toward the sun.
@@ -565,6 +664,11 @@ void main() {
   float g = 0.55;
   float hg = ( 1.0 - g * g ) / pow( max( 1.0 + g * g - 2.0 * g * mu, 1e-3 ), 1.5 );
   vec3 col = uSkyColour + uSunColour * ( 0.22 + 0.30 * clamp( hg, 0.0, 3.2 ) );
+
+  // Self-shadowing: the interior of a plume is darker than its rim because the
+  // ambient light has to get through the droplets in front of it. Cheap stand-in
+  // — the thicker the sprite is here, the less sky reaches this point.
+  col *= 1.0 - 0.30 * core;
 
   gl_FragColor = vec4( col, a * vAlpha * uOpacity );
 }
@@ -616,9 +720,15 @@ float mNoise( vec2 p ) {
 void main() {
   vec2 q = vec2( vUv.x * 3.4 + vSeed * 17.0 + uTime * 0.035, vUv.y * 1.6 + vSeed * 5.0 );
   float n = mNoise( q ) * 0.55 + mNoise( q * 2.7 ) * 0.30 + mNoise( q * 6.3 ) * 0.15;
-  // Dense at the base, feathered at the top and both ends.
-  float body = ( 1.0 - smoothstep( -0.9, 0.95, vUv.y ) ) * ( 1.0 - abs( vUv.x ) );
-  float a = clamp( body * ( n * 1.5 - 0.28 ), 0.0, 1.0 );
+  // EVERY EDGE OF THE QUAD MUST REACH ZERO SMOOTHLY. The old shaping multiplied
+  // an inverted smoothstep over y by a bare 1 - abs(x), which is still 1.0 at
+  // the bottom edge and only linear across x — so a bank showed its own straight
+  // lower boundary and two straight diagonal ramps as soon as the opacity was
+  // raised far enough to see it at all.
+  float fadeY = smoothstep( -1.0, -0.72, vUv.y ) * ( 1.0 - smoothstep( -0.30, 1.0, vUv.y ) );
+  float fadeX = 1.0 - smoothstep( 0.10, 1.0, abs( vUv.x ) );
+  float body = fadeY * fadeX * fadeX;
+  float a = clamp( body * ( n * 1.85 - 0.34 ), 0.0, 1.0 );
   a *= smoothstep( 25.0, 110.0, vDepth ) * ( 1.0 - smoothstep( 380.0, 820.0, vDepth ) );
   gl_FragColor = vec4( uColour, a * uOpacity );
 }
@@ -745,6 +855,7 @@ export class Weather {
     this._aerialStrength0 = lighting ? lighting.aerialStrength : 0.9;
     this._aerialHeight0 = lighting ? lighting.aerialHeightScale : 850;
     this._skyWind0 = sky ? sky.windSpeed : 9;
+    this._exposureBias0 = lighting ? lighting.exposureBias : 4.85;
     this._trackEnv0 = trackMaterial ? trackMaterial.envMapIntensity : 0.8;
 
     this._camVel = new THREE.Vector3();
@@ -789,6 +900,19 @@ export class Weather {
     this.water = new Float32Array(n * LANES);
     this.basin = new Float32Array(n * LANES);
     this.usage = new Float32Array(n * LANES);
+    /**
+     * Rubber laid down by traffic, integrated with a ~2-minute time constant.
+     * This is the SLOW half of the drying line and the reason it "forms as laps
+     * accumulate": `usage` is this frame's traffic and decays in a second, so on
+     * its own it can only make a line that flickers. Rubber is cumulative, and
+     * a rubbered-in surface is genuinely different — polished, non-porous, so
+     * water sheets off it instead of soaking into the aggregate voids. It
+     * therefore lowers the node's CAPACITY, which is what makes the line dry
+     * first and stay dry.
+     */
+    this.rubber = new Float32Array(n * LANES);
+    /** Distance from the racing line in tyre-widths, per node. Static. */
+    this.lineDist = new Float32Array(n * LANES);
     this.laneOffset = new Float32Array(LANES);
 
     // Legacy per-sample view (1 = bone dry) kept for the public API.
@@ -877,10 +1001,30 @@ export class Weather {
       const b = c.brakeProfile ? c.brakeProfile[i] : 0;
       this.brakeWeight[i] = clamp(b, 0, 1);
     }
+
+    // --- distance from the racing line, in tyre-widths ----------------------
+    // A single-seater's front track is 1.60 m and the tyre is 0.36 m wide, so
+    // "one car on the line" wets a band about 2 m across. Measuring in those
+    // units keeps the drying line the right physical width on any circuit.
+    for (let i = 0; i < n; i++) {
+      const racing = c.samples[i].racing;
+      for (let j = 0; j < LANES; j++) {
+        this.lineDist[i * LANES + j] = Math.abs(this.laneOffset[j] - racing) / 1.95;
+      }
+    }
   }
 
-  /** Capacity of a node: how deep the water can stand there. */
-  _capacityAt(k) { return 0.34 + 0.66 * this.basin[k]; }
+  /**
+   * How deep water can stand at a node, before the weather's own ceiling.
+   *
+   * Basins hold water; a rubbered-in, polished racing line does not. The rubber
+   * term is what turns "cars drove here" into "this strip is dry" and survives
+   * long after this frame's traffic has gone.
+   */
+  _capacityAt(k) {
+    const rubbered = 1 - 0.62 * smoothstep(0.05, 0.85, this.rubber[k]);
+    return (0.34 + 0.66 * this.basin[k]) * rubbered;
+  }
 
   // =========================================================================
   // World-projected wetness map
@@ -975,7 +1119,7 @@ export class Weather {
     const data = this._mapData;
     const cells = this._liveCells;
     const cs = this._cellSample, cl = this._cellLane;
-    const w = this.water;
+    const w = this.water, rb = this.rubber, bw = this.brakeWeight;
     for (let q = 0; q < cells.length; q++) {
       const idx = cells[q];
       const i = cs[idx];
@@ -983,6 +1127,12 @@ export class Weather {
       const j0 = lf | 0, j1 = j0 + 1 < LANES ? j0 + 1 : j0, f = lf - j0;
       const v = w[i * LANES + j0] * (1 - f) + w[i * LANES + j1] * f;
       data[idx * 4] = v > 1 ? 255 : (v * 255) | 0;
+      // B is the DARKENING channel: braking zones and the rubbered-in line are
+      // the same phenomenon as far as the shader is concerned — laid rubber,
+      // which is blacker than the aggregate and holds a wet sheen differently.
+      const r = rb[i * LANES + j0] * (1 - f) + rb[i * LANES + j1] * f;
+      const d = bw[i] * 0.80 + r * 0.60;
+      data[idx * 4 + 2] = d > 1 ? 255 : (d * 255) | 0;
     }
     this.wetMapTexture.needsUpdate = true;
   }
@@ -1061,7 +1211,22 @@ export class Weather {
       ['mat:env/pitlane', 0.30, 0.16],
       ['mat:env/pitline', 0.36, 0.16],
       ['mat:env/grass', 0.55, 0.55],
-      ['mat:env/concrete', 0.34, 0.22],
+      // Large paved areas that read as part of the circuit and were being left
+      // bone dry next to a soaking road — the single most obvious tell that the
+      // wet look is a shader on one mesh rather than weather over a world.
+      // (`mat:env/concrete` used to be in this list and does not exist; the
+      // registry keys below were all verified present.)
+      ['mat:env/serviceRoad', 0.32, 0.18],
+      ['mat:env/verge', 0.42, 0.30],
+      ['mat:env/pitbox', 0.34, 0.18],
+      ['mat:env/pitwall', 0.44, 0.30],
+      ['mat:env/garage', 0.52, 0.40],
+      // Barriers and tyre walls go dark and glossy in the rain, and they sit
+      // directly behind every car in a trackside shot.
+      ['mat:env/armco', 0.58, 0.34],
+      ['mat:env/tecproMat', 0.62, 0.38],
+      ['mat:env/tyrewall', 0.60, 0.44],
+      ['mat:env/tyrebeltMat', 0.60, 0.44],
     ];
     for (const [key, darken, rough] of wanted) {
       const m = reg.get(key);
@@ -1219,7 +1384,18 @@ export class Weather {
     this._sprayLife = new Float32Array(MAX_SPRAY);
     this._sprayMax = new Float32Array(MAX_SPRAY);
     this._sprayGrow = new Float32Array(MAX_SPRAY);
+    this._spraySize0 = new Float32Array(MAX_SPRAY);
     this._sprayDrag = new Float32Array(MAX_SPRAY);
+    /**
+     * Per-particle gravity, m/s^2. This is not a cheat, it is the whole
+     * difference between the two things a rooster tail is made of. A 1 mm
+     * droplet has a terminal velocity of ~4 m/s and behaves ballistically; a
+     * 50 um droplet has a terminal velocity of ~0.1 m/s and is simply carried by
+     * the air. Integrating both at 7.6 m/s^2 (as this did) pins the fine veil to
+     * the tarmac inside a tenth of a second, so the plume can never rise above
+     * the gearbox and a chase camera looks straight over the top of it.
+     */
+    this._sprayGrav = new Float32Array(MAX_SPRAY);
     this._sprayAlpha0 = new Float32Array(MAX_SPRAY);
     this._sprayCursor = 0;
     this._sprayLive = 0;
@@ -1267,7 +1443,9 @@ export class Weather {
     this._sprayMax[i] = o.life;
     this._sprayGrow[i] = o.grow;
     this._sprayDrag[i] = o.drag;
+    this._sprayGrav[i] = o.grav ?? 7.6;
     this._sprayAlpha0[i] = o.alpha;
+    this._spraySize0[i] = o.size;
     this._sprayData[d4] = o.size;
     this._sprayData[d4 + 1] = 0;
     this._sprayData[d4 + 2] = o.seed;
@@ -1286,8 +1464,9 @@ export class Weather {
       const k = Math.exp(-this._sprayDrag[i] * dt);
       vel[p3] *= k; vel[p3 + 2] *= k;
       // Water, not smoke: it goes up because the tyre threw it and comes
-      // straight back down. No buoyancy anywhere in this integrator.
-      vel[p3 + 1] = vel[p3 + 1] * k - 7.6 * dt;
+      // back down. No buoyancy anywhere in this integrator — but the fine
+      // fraction falls at its own terminal velocity, not at g (see _sprayGrav).
+      vel[p3 + 1] = vel[p3 + 1] * k - this._sprayGrav[i] * dt;
       // Wind pushes the plume downstream — a crosswind lays a rooster tail
       // over. The coupling is deliberately weak: at 0.55 a 12 m/s crosswind
       // carried the entire plume off the circuit in a second and a half.
@@ -1298,9 +1477,36 @@ export class Weather {
       pos[p3 + 2] += vel[p3 + 2] * dt;
 
       const t = 1 - life[i] / maxL[i];
-      data[d4] += this._sprayGrow[i] * dt;
+      // SUB-LINEAR GROWTH. Linear growth (`size += grow*dt`) means a puff is at
+      // its smallest exactly where the plume is densest — right behind the tyre —
+      // so newly emitted sprites never overlap and the plume's root is a string
+      // of separate dots. A turbulent puff actually expands like sqrt(t): most of
+      // its final size in the first tenth of a second, then it coasts. That one
+      // change is most of what turns beads into a continuous mass.
+      const age = maxL[i] * t;
+      const s0 = this._spraySize0[i];
+      const sz = s0 + this._sprayGrow[i] * Math.sqrt(age);
+      data[d4] = sz;
+      /**
+       * MASS CONSERVATION — the reason a train of cars was building an opaque
+       * white wall across two thirds of a broadcast frame.
+       *
+       * The puff's radius triples over its lifetime while its alpha was held
+       * flat, so its integrated optical mass grew about ninefold: every plume
+       * ended up thicker at 130 m behind the car than it was at the contact
+       * patch. Twenty cars' worth of that tiles a whole straight in solid grey.
+       *
+       * A puff carries a fixed amount of water, so its column density has to go
+       * as mass / area, i.e. (r0/r)^2. The exponent here is 1.35 rather than 2
+       * because a real wake keeps feeding the puff for part of its life, and
+       * because pure 1/r^2 dilutes the near plume faster than film shows. The
+       * net effect is exactly the right one: dense and dramatic in the first
+       * car length, thinning to a haze by the time it is a straight away.
+       */
+      const dilute = Math.pow(s0 / sz, 1.35);
       // Fade in fast, out slow: a plume has a hard leading edge and a long tail.
-      data[d4 + 1] = this._sprayAlpha0[i] * smoothstep(0, 0.10, t) * (1 - smoothstep(0.45, 1.0, t));
+      data[d4 + 1] = this._sprayAlpha0[i] * dilute
+        * smoothstep(0, 0.055, t) * (1 - smoothstep(0.55, 1.0, t));
       live++;
     }
     this._sprayLive = live;
@@ -1333,8 +1539,22 @@ export class Weather {
       // Hard LOD curve. A rooster tail is a fill-rate problem, not a particle
       // problem: the two or three cars actually filling the frame need an order
       // of magnitude more particles than the seventeen that do not.
-      lod = d < 45 ? 1 : d < 110 ? 0.40 : d < 210 ? 0.15 : 0.05;
+      lod = d < 45 ? 1 : d < 110 ? 0.42 : d < 210 ? 0.18 : 0.075;
     }
+    /**
+     * LOD COARSENS THE PLUME, IT DOES NOT SHRINK IT.
+     *
+     * Simply emitting a fifth of the particles for a distant car makes its
+     * rooster tail a fifth as opaque, and a wide shot of the pack then shows
+     * twenty cars with wisps — the exact opposite of what a wet race looks like
+     * from a helicopter. Integrated opacity goes as count x area, so trading
+     * count for area holds the silhouette roughly constant and only gives up
+     * internal detail, which is not resolvable at that range. The exponent is
+     * 0.35 rather than a full 0.5 because twenty distant cars' plumes OVERLAP,
+     * and a trade that is exactly opacity-neutral per car therefore over-delivers
+     * badly for the pack.
+     */
+    const grain = Math.min(2.3, Math.pow(lod, -0.35));
 
     const yaw = v.yaw;
     _fwd.set(-Math.sin(yaw), 0, -Math.cos(yaw));
@@ -1342,82 +1562,131 @@ export class Weather {
 
     const speed01 = clamp(speed / 78, 0, 1);
     let carry = this._sprayCarry.get(car) ?? 0;
-    const rate = wet * speed01 * 640 * lod * dt;
+    const rate = wet * speed01 * 1500 * lod * dt;
     carry += rate;
     const budget = Math.floor(carry);
     this._sprayCarry.set(car, carry - budget);
     if (budget <= 0) return;
 
     const rng = this.rng;
-    const wakeBack = -speed * 0.38;
+    /**
+     * NEAR-WAKE ENTRAINMENT — the single thing that decides whether a rooster
+     * tail exists at all.
+     *
+     * The obvious model is that the contact patch throws water BACKWARDS, so the
+     * droplets get a large negative world-frame velocity. Measured, that model
+     * produces no visible plume whatsoever at racing speed: the car is doing
+     * 88 m/s, the spray is doing -20, so the closing rate is over 100 m/s and the
+     * car has left its own plume behind within a couple of frames. A probe of the
+     * live buffer found 11153 particles alive and only 688 of them inside 10 m of
+     * a chase camera 6.5 m behind the car — the plume existed, 60 metres back,
+     * pointed at nobody.
+     *
+     * What actually happens is that the air in the first few metres behind a
+     * closed-wheel wake is dragged along at 50-90% of the car's speed, and the
+     * atomised water is small enough to go wherever that air goes. So the plume
+     * travels WITH the car, decelerating under drag, and the trail is what is
+     * left behind as it loses the race. `carry` is that entrainment fraction:
+     * near-unity for the fine veil, lower for the heavy droplets the wake cannot
+     * hold onto.
+     */
     const travel = speed * dt;
+    const spread = 1.2 + speed01 * 3.0;
+
     for (let k = 0; k < budget; k++) {
+      // THREE POPULATIONS, and they do different jobs.
+      //   veil  (0-2/7) big, near-transparent, slow — the wall of grey that
+      //         actually hides the car behind. This is the signature look.
+      //   rear  (3-5/7) the rooster tail proper: thrown up and back off the rear
+      //         contact patches, grows hard, this is the plume's shape.
+      //   sheet (6/7)   the low, fast, fine spray torn off all four contact
+      //         patches at road level.
       const roll = k % 7;
-      // 0-1: fine mist filling the whole wake volume (this is the part that
-      // actually hides the car behind); 2: front tyres; 3-6: the rear tyres.
-      const wake = roll < 2;
-      const rear = roll >= 3;
+      const veil = roll < 3;
+      const rear = roll >= 3 && roll < 6;
       const side = (k & 1) ? 1 : -1;
-      const axleZ = wake ? -2.60 : (rear ? -1.98 : 1.62);
-      const half = wake ? (rng() - 0.5) * 1.7 * 2 : (rear ? 0.82 : 0.72) * side;
 
       // Spread the burst along the metre-plus of track the car covered this
       // frame. Without this every particle in a frame spawns at one point and
       // the plume comes out as a string of beads at 250 km/h.
-      const along = axleZ - travel * (k / budget);
-      _v.copy(v.position)
-        .addScaledVector(_fwd, along)
-        .addScaledVector(_rgt, half + (rng() - 0.5) * 0.34);
-      _v.y += wake ? 0.25 + rng() * 0.55 : 0.04 + rng() * 0.09;
+      const jitter = travel * (k / budget);
+      const axleZ = veil ? -1.5 - rng() * 3.1 : (rear ? -1.98 : (roll === 6 && (k & 2) ? 1.62 : -1.98));
+      const half = veil ? (rng() - 0.5) * 3.2 : (rear ? 0.84 : 0.76) * side;
 
-      // Tangential ejection off the top of the tyre: backwards and up, with the
-      // spread widening with speed as the sheet atomises.
-      const spread = 1.4 + speed01 * 3.2;
-      const up = wake ? (0.6 + rng() * 1.5)
-        : rear ? (1.1 + rng() * 1.9 + speed01 * 1.7) : (0.6 + rng() * 1.1);
-      const back = wakeBack * (wake ? (0.55 + rng() * 0.5)
-        : rear ? (0.75 + rng() * 0.6) : (0.5 + rng() * 0.4));
-      _v2.copy(_fwd).multiplyScalar(back)
-        .addScaledVector(_rgt, side * (0.9 + rng() * 1.8) + (rng() - 0.5) * spread);
+      _v.copy(v.position)
+        .addScaledVector(_fwd, axleZ - jitter)
+        .addScaledVector(_rgt, half + (rng() - 0.5) * 0.30);
+      // The veil is a VOLUME, not a surface: it has to occupy the air the car
+      // has just vacated, from the road up past the airbox, or the camera sees
+      // over the top of it and the car never disappears.
+      // The veil is born across the FULL HEIGHT of the wake, not on the road: an
+      // F1 diffuser and rear wing generate a violent upwash that carries the
+      // atomised fraction two or three metres up before it has travelled a car
+      // length. Spawning it at ankle height and hoping it climbs does not work.
+      _v.y += veil ? 0.12 + rng() * (1.3 + speed01 * 1.9)
+        : (rear ? 0.05 + rng() * 0.16 : 0.02 + rng() * 0.07);
+
+      const up = veil ? (1.5 + rng() * 2.6 + speed01 * 1.6)
+        : rear ? (1.6 + rng() * 2.6 + speed01 * 2.6)
+          : (0.35 + rng() * 0.8);
+      const carry = veil ? (0.74 + rng() * 0.19)
+        : rear ? (0.50 + rng() * 0.26) : (0.24 + rng() * 0.22);
+      _v2.copy(_fwd).multiplyScalar(speed * carry)
+        .addScaledVector(_rgt, side * (rear ? 1.0 + rng() * 2.0 : 0.4 + rng() * 1.1)
+          + (rng() - 0.5) * spread);
       _v2.y = up;
 
-      const big = rear && rng() < 0.55;
-      const size = wake ? 0.55 + rng() * 0.65
-        : big ? 0.22 + rng() * 0.28 : 0.08 + rng() * 0.12;
+      const big = rear && rng() < 0.5;
+      // Sizes are LARGER at birth than they used to be and the growth is now
+      // sqrt-shaped (see `_updateSpray`), so adjacent sprites overlap from the
+      // instant they are born instead of a third of a second later.
+      const size = (veil ? 0.85 + rng() * 1.05
+        : big ? 0.34 + rng() * 0.40 : 0.14 + rng() * 0.20) * grain;
       this._spawnSpray(
         _v.x, _v.y, _v.z, _v2.x, _v2.y, _v2.z,
         {
           size,
-          // Growth x lifetime is the whole silhouette. At 4 m/s for 2.4 s a
-          // wake puff reaches an ELEVEN METRE radius and a handful of them
-          // cover the frame in grey — which is how a rooster tail turns into
-          // weather. Keep the product under ~2.5 m.
-          grow: wake ? 0.80 + rng() * 0.85 : big ? 0.85 + rng() * 0.95 : 0.55 + rng() * 0.60,
-          life: wake ? (0.95 + rng() * 0.95)
-            : (big ? 0.70 : 0.40) + rng() * (big ? 0.80 : 0.45),
-          drag: wake ? 1.05 + rng() * 0.6 : 1.30 + rng() * 0.95,
+          // grow is now metres per sqrt(second): the puff reaches size0 + grow
+          // after one second and 70% of that after half a second.
+          grow: (veil ? 1.30 + rng() * 1.30 : big ? 1.00 + rng() * 0.95 : 0.50 + rng() * 0.55) * grain,
+          life: veil ? (1.05 + rng() * 1.15)
+            : (big ? 0.62 : 0.32) + rng() * (big ? 0.70 : 0.34),
+          // Low drag on the veil so it keeps drifting back and stretches into a
+          // wake instead of stalling into a vertical column above the gearbox —
+          // which is exactly what the old 1.05-1.65 range produced.
+          drag: veil ? 0.42 + rng() * 0.34 : rear ? 1.05 + rng() * 0.75 : 2.0 + rng() * 1.4,
+          // Terminal velocity, expressed as the gravity that survives drag.
+          grav: veil ? 0.55 + rng() * 0.75 : big ? 4.6 + rng() * 2.0 : 6.4 + rng() * 2.4,
           // Per-sprite opacity is deliberately low and the plume is built by
           // ACCUMULATION — that is what gives it a soft, deep interior instead
-          // of a stack of visible discs. But the noise erosion below already
-          // throws away ~60% of each sprite's area, so these numbers have to be
-          // read as "before erosion".
-          alpha: (wake ? 0.085 : big ? 0.135 : 0.085)
-            * (0.6 + wet * 0.8) * (0.7 + speed01 * 0.6),
+          // of a stack of visible discs. The sprite profile is a smooth
+          // (1-r^2)^2 times a noise field averaging ~1.0, so these read almost
+          // literally as peak coverage.
+          // Read as peak coverage AT BIRTH; the dilution in `_updateSpray`
+          // takes it down from here as the puff expands.
+          alpha: (veil ? 0.098 : big ? 0.180 : 0.100)
+            * (0.55 + wet * 0.85) * (0.55 + speed01 * 0.75),
           seed: rng(),
         },
       );
     }
 
     // Flat splash crowns thrown sideways where the tyre displaces the film.
-    if (wet > 0.35 && rng() < speed01 * 0.9) {
+    const crowns = wet > 0.25 ? Math.floor(speed01 * 3.4 * lod + rng()) : 0;
+    for (let k = 0; k < crowns; k++) {
       const side = rng() < 0.5 ? 1 : -1;
-      _v.copy(v.position).addScaledVector(_fwd, -1.98).addScaledVector(_rgt, side * 0.86);
+      const front = rng() < 0.42;
+      _v.copy(v.position)
+        .addScaledVector(_fwd, (front ? 1.62 : -1.98) - travel * rng())
+        .addScaledVector(_rgt, side * (front ? 0.78 : 0.86));
       _v.y += 0.02;
-      _v2.copy(_rgt).multiplyScalar(side * (3.2 + rng() * 4.5)).addScaledVector(_fwd, wakeBack * 0.35);
-      _v2.y = 0.8 + rng() * 1.2;
+      // Crowns are heavy water at the road: barely entrained, thrown sideways.
+      _v2.copy(_rgt).multiplyScalar(side * (3.4 + rng() * 5.0))
+        .addScaledVector(_fwd, speed * 0.16);
+      _v2.y = 0.9 + rng() * 1.5;
       this._spawnSpray(_v.x, _v.y, _v.z, _v2.x, _v2.y, _v2.z, {
-        size: 0.16 + rng() * 0.20, grow: 1.9, life: 0.30 + rng() * 0.25,
-        drag: 3.2, alpha: 0.14 * wet, seed: rng(), flat: 0.85,
+        size: 0.14 + rng() * 0.18, grow: 1.35, life: 0.26 + rng() * 0.24,
+        drag: 3.4, alpha: 0.115 * wet, seed: rng(), flat: 0.85,
       });
     }
   }
@@ -1548,17 +1817,57 @@ export class Weather {
     return this;
   }
 
-  /** Fill (or empty) the water field to match a wetness, respecting the basins. */
+  /**
+   * Jump the water field straight to the steady state of a weather condition.
+   *
+   * `_stepWater` is an ODE whose fixed point is `inflow / removal`, so instead
+   * of filling everything to capacity and waiting several minutes of simulated
+   * running for a drying line to emerge, seed the ANSWER: lay down the rubber
+   * profile the state implies (`lineSwept`) and evaluate the equilibrium
+   * directly. A `?weather=drying` capture then opens on a bone-dry line with
+   * damp edges and standing water in the basins, which is what the state means.
+   *
+   * The live simulation takes over from there unchanged — this is the same
+   * equation, solved rather than integrated.
+   */
   _seedWater(w) {
     if (!this.circuit) return;
     const n = this.n;
+    const t = this.target;
+    const rain = t.rain ?? 0;
+    const swept = t.lineSwept ?? 0;
+    const sun = this.sky ? this.sky.sunIntensity() : 0.5;
+    const evapK = 0.0045 + 0.030 * sun + 0.0025 * ((t.windSpeed ?? 5) / 10);
+
     for (let i = 0; i < n; i++) {
+      let lineSum = 0;
       for (let j = 0; j < LANES; j++) {
         const k = i * LANES + j;
-        this.water[k] = clamp(w * this._capacityAt(k) * 1.25, 0, this._capacityAt(k));
-        this.usage[k] = 0;
+        // Traffic falls off as a Gaussian either side of the ideal line, with a
+        // long tail — twenty cars do not all take the same line.
+        const d = this.lineDist[k];
+        const traffic = Math.exp(-d * d * 0.72) * 0.86 + Math.exp(-d * d * 0.10) * 0.14;
+        this.rubber[k] = swept * traffic;
+        const u = swept * traffic * 1.15;
+        this.usage[k] = u;
+
+        const b = this.basin[k];
+        const cap = this._capacityAt(k) * w;
+        let wat;
+        if (rain > 0.02) {
+          // Steady state under continuous rainfall: a swept lane settles at a
+          // THINNER film, it does not go dry. That is a wet race, not a drying one.
+          const inflow = rain * 0.34 * (0.62 + 0.38 * b);
+          const removal = evapK * (1 - 0.60 * b) + 0.95 * u * (1 - 0.84 * b);
+          wat = inflow / Math.max(removal, 1e-4);
+        } else {
+          // No inflow: whatever traffic has already cleared is gone for good.
+          wat = cap * (1 - 0.94 * smoothstep(0.0, 0.95, u));
+        }
+        this.water[k] = clamp(Math.min(wat, cap), 0, 1);
+        if (d < 0.5) lineSum = this.water[k];
       }
-      this.dryness[i] = 1 - w;
+      this.dryness[i] = clamp(1 - lineSum * 1.35, 0, 1);
       this.lineUsage[i] = 0;
     }
     this._refreshSampleView();
@@ -1719,6 +2028,13 @@ export class Weather {
 
     const rain = this.rain;
     const sun = this.sky ? this.sky.sunIntensity() : 0.5;
+    const rubber = this.rubber;
+    // Rubber builds where traffic runs and is scrubbed away by standing water.
+    // TAU_LAY ~ 95 s of continuous traffic to saturate a lane, which at racing
+    // speed is a handful of laps — the drying line arrives on the timescale a
+    // driver would expect it to, not instantly and not never.
+    const layK = dt / 95;
+    const washK = dt / 260;
 
     // THE MODEL. Deposition is a source term; removal is PROPORTIONAL TO DEPTH
     // (a tyre displaces a fraction of the film it rolls over, and evaporation
@@ -1744,16 +2060,24 @@ export class Weather {
       for (let j = 0; j < LANES; j++) {
         const kk = i * LANES + j;
         const b = basin[kk];
-        const cap = (0.34 + 0.66 * b) * ceiling;
         let w = water[kk];
         const u = usage[kk];
         usage[kk] = u * usageDecay;
+
+        // Slow rubber integral (see `_capacityAt`).
+        const r = rubber[kk];
+        rubber[kk] = clamp(r + u * layK - r * washK * (0.3 + w * 3.0), 0, 1);
+        const cap = (0.34 + 0.66 * b) * (1 - 0.62 * smoothstep(0.05, 0.85, rubber[kk])) * ceiling;
 
         w += inflow * (0.62 + 0.38 * b);
         // A basin cannot be swept clean — the water runs straight back in.
         // That is exactly why a drying line follows the crown and never the
         // gutter, and why the puddles are the last thing to go.
-        const removal = evapK * (1 - 0.60 * b) + wipeK * u * (1 - 0.84 * b);
+        // Three removal channels: evaporation, this frame's tyres, and gravity
+        // draining off a polished rubbered surface that water cannot key into.
+        const removal = evapK * (1 - 0.60 * b)
+          + wipeK * u * (1 - 0.84 * b)
+          + 0.085 * rubber[kk] * (1 - 0.70 * b);
         w -= w * Math.min(0.95, removal * dt);
         // Drainage back toward what this weather can hold.
         if (w > cap) w -= (w - cap) * Math.min(1, dt * 0.5);
@@ -1798,10 +2122,6 @@ export class Weather {
       // from clawing the brightness back and blowing the cloud tops out.
       sky.uniforms.uIntensity.value = this._skyIntensity0 * p.skyDim;
       sky.windSpeed = this._skyWind0 * (0.7 + p.windSpeed / 9);
-      // Exposure trim in stops, consumed by lighting._updateExposure().
-      // (uIntensity does not invalidate the radiance probes — they are scaled
-      // by it at read time — so there is nothing to mark dirty here.)
-      sky.exposureCompensation = p.ev;
     }
 
     const lighting = this.lighting;
@@ -1814,6 +2134,19 @@ export class Weather {
       // ratio back as `_weatherScale`, so the night floodlights survive.
       lighting.sun.intensity = (0.35 + 3.6 * sunI) * p.sunScale;
       lighting.setEnvironmentIntensity(p.envScale);
+      /**
+       * EXPOSURE TRIM, in stops.
+       *
+       * This used to be written to `sky.exposureCompensation`, which
+       * `lighting._updateExposure()` does read — but `sky.js` assigns that same
+       * field from its own time-of-day profile on every update, so the weather's
+       * trim was silently clobbered before it was ever consumed. Measured: a
+       * sweep from ev = -0.06 to -0.75 moved the metered exposure by exactly
+       * zero. Scaling `exposureBias` is algebraically the same control
+       * (`e = bias / (1.2 * 2^target)`, so bias *= 2^ev shifts the result by ev
+       * stops) and nothing else writes it.
+       */
+      lighting.exposureBias = this._exposureBias0 * Math.pow(2, p.ev);
       lighting.aerialStrength = this._aerialStrength0 * p.fogScale;
       // Mist hugs the ground: shortening the haze height scale concentrates the
       // in-scattering into the first few metres of air.
@@ -1826,16 +2159,34 @@ export class Weather {
     const film = clamp(this.surfaceWater * 2.2, 0, 1);
     const u = this.trackUniforms;
     if (u) {
-      u.uWetGlobal.value = clamp(Math.max(this.surfaceWater * 3.0, p.wetness * 0.25), 0, 1);
+      // uWetGlobal is a FADE, not a depth scale. It used to be
+      // `surfaceWater * 3` , which meant the mean water over the whole circuit
+      // multiplied every LOCAL depth: in the drying state a 0.30-deep puddle was
+      // read by the shader as 0.09, and puddles and basins effectively did not
+      // exist. It saturates as soon as there is any water at all, so the ONLY
+      // thing that decides how wet a given square metre looks is the water field.
+      u.uWetGlobal.value = clamp(Math.max(this.surfaceWater, p.wetness * 0.35) * 9, 0, 1);
       u.uWetTime.value = this.time;
       u.uWetRain.value = clamp(this.rain * 1.15, 0, 1);
       u.uWetWind.value.set(this.wind.x, this.wind.z);
-      u.uWetPuddle.value = clamp(this.surfaceWater * 2.6, 0, 1);
+      // Likewise a permission, gated locally by depth x basin inside the shader.
+      u.uWetPuddle.value = clamp(Math.max(p.wetness, this.surfaceWater * 2.4) * 2.4, 0, 1);
     }
     if (this.trackMaterial) {
-      // Reflections come from the PMREM sky; 1.35 is as far as this can go
-      // before wet tarmac starts out-radiating the sky it is reflecting.
-      this.trackMaterial.envMapIntensity = lerp(this._trackEnv0, 1.35, film);
+      /**
+       * ENERGY CONSERVATION AT GRAZING INCIDENCE — capped at 1.0, not 1.35.
+       *
+       * The old value claimed 1.35 was "as far as this can go before wet tarmac
+       * starts out-radiating the sky", which is the wrong way round: at the
+       * grazing angles a wet track spends most of its screen area at, Fresnel
+       * already takes the reflectance to ~1, so an envMapIntensity of 1.35 has
+       * the road returning 135% of the sky that lights it. The visible result was
+       * that the far half of every long-lens shot went PALER than the ceiling
+       * above it — a milky wash exactly where the frame should be at its most
+       * mirror-black. Water reflects all of the sky at grazing incidence and
+       * never more, and the header of this file already said so.
+       */
+      this.trackMaterial.envMapIntensity = lerp(this._trackEnv0, 1.0, film);
     }
     for (const s of this.secondary) {
       const m = s.mat;
@@ -1850,7 +2201,28 @@ export class Weather {
       this._rainLightOn = lightOn;
       for (const m of this.carMaterials) m.setRainLight?.(lightOn);
     }
-    if (this.particles) this.particles.setWetness?.(clamp(film, 0, 1));
+    if (this.particles) {
+      // `setWetness` is what suppresses dry smoke and dust in the rain, so it
+      // still gets the true film depth.
+      this.particles.setWetness?.(clamp(film, 0, 1));
+      /**
+       * BUT: `fx/particles.js` also runs its own spray pool from
+       * `driveFromCar(car, dt, wetness)`, and `setWetness` takes that pool to
+       * uOpacity 1.0. With this module now owning a full entrained rooster tail,
+       * the two systems double-count, and measurement showed it was the
+       * PARTICLES pool — not this one — that turned a long-lens broadcast shot
+       * into an opaque white wall across two thirds of the frame (hiding the
+       * spray mesh entirely left the wall untouched; damping this uniform
+       * removed it).
+       *
+       * The division of labour: particles.js keeps the tight, bright spray at
+       * the contact patches, weather.js owns the plume. This is the only place
+       * this module reaches into another's internals, it is one uniform, and it
+       * is applied after their own setter so nothing is fighting over it.
+       */
+      const pool = this.particles.spray?.material?.uniforms?.uOpacity;
+      if (pool) pool.value = clamp(film * 1.6, 0, 1) * 0.30;
+    }
   }
 
   /**
@@ -1898,9 +2270,13 @@ export class Weather {
     u.uFall.value = lerp(5.4, 9.2, rain);
     u.uShutter.value = lerp(0.014, 0.024, rain);
     u.uMaxStreak.value = lerp(0.45, 1.05, rain);
-    u.uDensity.value = clamp(0.10 + rain * 0.86, 0, 1);
-    u.uWidthPx.value = lerp(0.0050, 0.0090, rain);
-    u.uOpacity.value = clamp(0.10 + rain * 0.30, 0, 0.42);
+    u.uDensity.value = clamp(0.14 + rain * 0.86, 0, 1);
+    u.uWidthPx.value = lerp(0.0055, 0.0115, rain);
+    // Streaks are the only cue that it is RAINING rather than that the track is
+    // merely wet, and the previous 0.42 ceiling lost them entirely against a
+    // bright overcast deck. They still peak well below the 1.25 bloom threshold
+    // because the colour below is an albedo times the ambient radiance.
+    u.uOpacity.value = clamp(0.14 + rain * 0.50, 0, 0.66);
 
     // Rain is lit by the sky it falls through, plus a little direct sun.
     if (this.sky) {
@@ -1947,10 +2323,14 @@ export class Weather {
     const u = this.mistMaterial.uniforms;
     u.uTime.value = this.time;
     u.uWindXZ.value.set(this.wind.x * 0.16, 0, this.wind.z * 0.16);
-    u.uOpacity.value = m * 0.15;
+    // Banks have to be a readable FEATURE — a discrete sheet lying in a dip with
+    // the barrier showing through it — not a global veil. At 0.15 they were below
+    // the noise floor of the aerial perspective they were sitting inside, so the
+    // only mist in the frame came from fog and read as a flat wash.
+    u.uOpacity.value = m * 0.42;
     if (this.sky) {
       this.sky.skyColour(_col);
-      u.uColour.value.copy(_col).multiplyScalar(this._ambientRadiance() * 0.72);
+      u.uColour.value.copy(_col).multiplyScalar(this._ambientRadiance() * 0.85);
     }
   }
 

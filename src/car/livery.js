@@ -16,10 +16,19 @@
  *     ~0.2 m at the nose to ~1.9 m at the sidepods. So a band of constant dv is
  *     nine times wider mid-car than at the tail. `circumferenceAt(u)` exists so
  *     graphics and text can be sized in METRES and stay isotropic.
- *  2. Text on the car's RIGHT flank must be MIRRORED in u: an observer standing
- *     on that side sees the nose on their right, so increasing u runs right to
- *     left for them. Text on the LEFT flank is drawn normally. Text on the TOP
- *     is rotated -90 deg (reads correctly from behind the car).
+ *  2. THE RIGHT FLANK IS ROTATED 180 deg, NOT MIRRORED. Two independent flips
+ *     stack there and it is very easy to fix only one of them:
+ *       - v is the ring angle measured UP from +X, so on the right flank
+ *         increasing v climbs the car while increasing canvas Y goes down:
+ *         the texture is upside down on that side.
+ *       - an observer on the right sees the nose on their right, so increasing
+ *         u (nose -> tail) runs right-to-left on their screen.
+ *     Two flips = a 180 deg rotation, so `face: 'right'` draws with
+ *     `scale(-1, -1)`. Mirroring u alone leaves the glyphs vertically flipped,
+ *     which is what "the sponsor reads backwards" actually looks like.
+ *     `face: 'left'` is drawn as-is (v climbs with canvas Y there, and u runs
+ *     left-to-right). `face: 'top'` is rotated -90 deg and reads from behind.
+ *     `mirrorPoly` reflects v about 0.25, which is already correct for both.
  *
  * Beyond colour, this module bakes the SHARED body surface maps every team uses
  * — panel-line normals, an ORM with baked cavity AO plus dust/rubber pickup in
@@ -31,7 +40,7 @@
  */
 
 import * as THREE from 'three';
-import { assets } from '../core/assets.js';
+import { assets, loft } from '../core/assets.js';
 import { decalAtlas, decalAtlasUV } from '../textures/procedural.js';
 import { fbm, makeRng, clamp, lerp, smoothstep } from '../core/rng.js';
 
@@ -286,7 +295,8 @@ function makePainter(ctx, W, H) {
     },
     /**
      * Text on the body. `face` picks the orientation fix-up:
-     *   'right' mirrored in u, 'left' as drawn, 'top' rotated -90 deg.
+     *   'right' rotated 180 deg (see the header — u AND v are both flipped
+     *   there), 'left' as drawn, 'top' rotated -90 deg.
      * `metres` is the CAP HEIGHT in real metres, so text stays the same
      * physical size wherever it lands on a wildly anisotropic unwrap.
      */
@@ -305,7 +315,9 @@ function makePainter(ctx, W, H) {
       ctx.font = `${italic ? 'italic ' : ''}${weight} ${size.toFixed(1)}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
       wrapped(() => {
         ctx.translate(X(u), Y(v));
-        if (face === 'right') ctx.scale(-1, 1);
+        // 'right' needs BOTH flips (u reversed by the viewpoint, v reversed by
+        // the ring winding) — that is a 180 deg rotation, not a mirror.
+        if (face === 'right') ctx.scale(-1, -1);
         else if (face === 'top') ctx.rotate(-Math.PI / 2);
         ctx.scale(squash, 1);
         ctx.fillText(str, 0, 0);
@@ -769,14 +781,23 @@ export function bodySurfaceMaps() {
         // Roughness. Clearcoated paint is smooth; dust, rubber pickup and
         // scratches are what break it up.
         const dust = low * smoothstep(0.18, 0.85, u) * 0.55 + upper * 0.14 * smoothstep(0.3, 1.0, u);
-        let rough = under ? 0.46 : 0.30;
+        let rough = under ? 0.48 : 0.36;
         rough += dust * 0.34 + g * 0.20;
         rough += 0.05 * (fbm(u * 3, v * 3, { freq: 9, octaves: 3, seed: 91 }) - 0.5);
 
         // Clearcoat: full strength on paint, thinner on exposed weave, worn
         // away entirely where grit has blasted it.
-        const ccAmt = clamp((under ? 0.55 : 1.0) - g * 0.35 - dust * 0.30, 0.12, 1);
-        const ccRough = clamp((under ? 0.13 : 0.045) + g * 0.34 + dust * 0.26, 0.02, 0.7);
+        //
+        // ccRough was 0.045 — a laboratory mirror. On a large convex panel that
+        // turns the whole sky into one broad specular sheet and the nose and
+        // engine cover read as polished chrome rather than paint. A real race
+        // car's clearcoat is a few weeks old and has been wiped a hundred times;
+        // 0.085 keeps the highlight but gives it a falloff.
+        // The top deck gets the extra push: the engine cover and nose are large
+        // convex panels pointed straight at the sky, so they are where a mirror
+        // clearcoat turns red paint into polished aluminium.
+        const ccAmt = clamp((under ? 0.55 : 0.94) - g * 0.35 - dust * 0.30 - upper * 0.14, 0.12, 1);
+        const ccRough = clamp((under ? 0.15 : 0.085) + g * 0.34 + dust * 0.26 + upper * 0.115, 0.05, 0.7);
 
         orm[i] = clamp(ao, 0, 1) * 255;
         orm[i + 1] = clamp(rough, 0.05, 1) * 255;
@@ -794,6 +815,141 @@ export function bodySurfaceMaps() {
       ormMap: dataTex(orm, W, H, THREE.NoColorSpace),
       clearcoatMap: dataTex(cc, W, H, THREE.NoColorSpace),
     };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Driver helmet
+// ---------------------------------------------------------------------------
+
+/**
+ * Helmets are the one part of an F1 car that is NOT team-liveried, and getting
+ * that wrong is very visible: a helmet painted in the team's `secondary` (which
+ * for most of this grid is near-black) disappears into the cockpit shadow and
+ * the car reads as driverless.
+ *
+ * The texture is authored for `THREE.SphereGeometry`'s own unwrap:
+ *   u = phi / 2pi    (0 and 1 meet at the BACK of the helmet)
+ *   v = 1 - theta/pi (1 = crown, 0 = chin)
+ * The visor aperture sits at u 0.25..0.75, v 0.25..0.66 — the same window
+ * `chassis.buildVisor()` cuts the glass from. The bottom `HELMET_UV_SPARE` of
+ * the texture is a flat strip reserved for parts whose UVs get remapped into it
+ * (the aero fin and the chin bar), so they share the helmet's material and cost
+ * no extra draw call.
+ */
+export const HELMET_UV_SPARE = 0.06;
+
+/** Eight plausible personal helmet colourways, chosen by driver number. */
+const HELMET_BASES = [
+  ['#f2f4f7', '#101319'], ['#0b1d4d', '#f2c200'], ['#c81432', '#f2f4f7'],
+  ['#f5f5f5', '#0aa3ff'], ['#111318', '#e8232a'], ['#0e6b4f', '#f5e400'],
+  ['#e85d00', '#111318'], ['#5a2a8f', '#f2f4f7'],
+];
+
+export function helmetTexture(team, driver) {
+  const key = `livery/helmet/${team.id}/${driver?.number ?? 0}`;
+  return assets.texture(key, () => {
+    const W = 1024, H = 512;
+    const canvas = makeCanvas(W, H);
+    const ctx = canvas.getContext('2d');
+    const n = driver?.number ?? 0;
+    const [base, second] = HELMET_BASES[n % HELMET_BASES.length];
+    const X = (u) => u * W, Y = (v) => (1 - v) * H;   // v = 1 is the crown
+
+    ctx.fillStyle = base;
+    ctx.fillRect(0, 0, W, H);
+
+    // Crown banding. The band between v = 0.80 and v = 0.90 is the ONLY part of
+    // the helmet a head-on camera sees over the halo hoop, so it carries the
+    // high-contrast colour; a dark cap all the way down to 0.84 (the obvious
+    // choice) puts black on black and the car reads as driverless.
+    ctx.fillStyle = second;
+    ctx.fillRect(0, 0, W, Y(0.885));
+    ctx.fillStyle = team.accent;
+    ctx.fillRect(0, Y(0.885), W, Y(0.800) - Y(0.885));
+    ctx.fillStyle = base;
+    ctx.fillRect(0, Y(0.800), W, Y(0.775) - Y(0.800));
+
+    // Chevrons over the temples, one pair either side of the aperture.
+    for (const c of [0.13, 0.87]) {
+      ctx.fillStyle = team.accent;
+      ctx.beginPath();
+      ctx.moveTo(X(c - 0.085), Y(0.79));
+      ctx.lineTo(X(c + 0.085), Y(0.79));
+      ctx.lineTo(X(c + 0.028), Y(0.33));
+      ctx.lineTo(X(c - 0.028), Y(0.33));
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Visor aperture surround: matte black with a gasket highlight.
+    ctx.fillStyle = '#0a0c10';
+    ctx.beginPath();
+    ctx.roundRect(X(0.235), Y(0.665), X(0.53), Y(0.235) - Y(0.665), 26);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    // Visor band painted UNDER the glass mesh (u 0.34..0.66, v 0.40..0.59), so
+    // the eye slot still reads as a tinted visor even where the tiny glass patch
+    // does not cover it, and so the tear-off tabs have something to sit on.
+    const vg = ctx.createLinearGradient(0, Y(0.60), 0, Y(0.38));
+    vg.addColorStop(0, '#182a3c');
+    vg.addColorStop(0.55, '#0d1620');
+    vg.addColorStop(1, '#060a10');
+    ctx.fillStyle = vg;
+    ctx.beginPath();
+    ctx.roundRect(X(0.325), Y(0.605), X(0.35), Y(0.375) - Y(0.605), 16);
+    ctx.fill();
+    // Two tear-off tabs on the driver's left.
+    ctx.fillStyle = 'rgba(240,244,248,0.55)';
+    for (const t of [0.345, 0.362]) ctx.fillRect(X(t), Y(0.60), X(0.008), Y(0.39) - Y(0.60));
+
+    // Chin bar, with the driver code across it.
+    ctx.fillStyle = second;
+    ctx.fillRect(X(0.25), Y(0.235), X(0.50), Y(0.115) - Y(0.235));
+    ctx.fillStyle = base;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.letterSpacing = `${H * 0.012}px`;
+    ctx.font = `900 ${H * 0.052}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
+    ctx.fillText(driver?.code ?? team.short, X(0.5), (Y(0.235) + Y(0.115)) / 2);
+
+    // Number on the crown — the halo camera looks straight down at this.
+    ctx.fillStyle = base;
+    ctx.font = `900 ${H * 0.075}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
+    ctx.fillText(String(n), X(0.5), Y(0.952));
+
+    // Flat strip reserved for the fin / chin-bar UV remap.
+    ctx.fillStyle = second;
+    ctx.fillRect(0, Y(HELMET_UV_SPARE), W, H - Y(HELMET_UV_SPARE));
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.anisotropy = 16;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.needsUpdate = true;
+    return tex;
+  });
+}
+
+/**
+ * Per-driver helmet material. A helmet is the glossiest object on the car and
+ * the only part of the driver a camera ever resolves, so it gets a full
+ * clearcoat lobe over a solid base.
+ * @returns {THREE.MeshPhysicalMaterial}
+ */
+export function createHelmetMaterial(team, driver) {
+  return new THREE.MeshPhysicalMaterial({
+    map: helmetTexture(team, driver),
+    roughness: 0.34,
+    metalness: 0.0,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.055,
+    envMapIntensity: 1.1,
   });
 }
 
@@ -831,14 +987,78 @@ export function numberPanelTexture(team, driver) {
   });
 }
 
-/** Front arc of the halo hoop, matching `chassis.buildHalo()`'s spline. */
-const HALO_TIP_POINTS = [
-  new THREE.Vector3(-0.300, 0.672, -0.470),
-  new THREE.Vector3(-0.150, 0.712, -0.680),
-  new THREE.Vector3(0.000, 0.716, -0.735),
-  new THREE.Vector3(0.150, 0.712, -0.680),
-  new THREE.Vector3(0.300, 0.672, -0.470),
+/**
+ * The halo hoop centreline. **This list is the same spline as
+ * `chassis.HALO_SPINE`** — the coloured tip is a sleeve that slides over the
+ * hoop, so if the two ever disagree you get two visibly separate arcs floating
+ * inside each other (which is exactly what a previous build shipped).
+ * chassis.js cannot be imported here (livery must not depend on chassis), so the
+ * numbers are duplicated and asserted by eye in the `cockpit` capture.
+ */
+const HALO_SPINE = [
+  new THREE.Vector3(-0.352, 0.512, 0.216),
+  new THREE.Vector3(-0.378, 0.606, -0.130),
+  new THREE.Vector3(-0.320, 0.694, -0.470),
+  new THREE.Vector3(-0.160, 0.742, -0.690),
+  new THREE.Vector3(0.000, 0.752, -0.752),
+  new THREE.Vector3(0.160, 0.742, -0.690),
+  new THREE.Vector3(0.320, 0.694, -0.470),
+  new THREE.Vector3(0.378, 0.606, -0.130),
+  new THREE.Vector3(0.352, 0.512, 0.216),
 ];
+
+/**
+ * Halo cross-section, in (across, vertical) metres. A real halo is a teardrop:
+ * ~34 mm across, ~60 mm deep, thinning to a trailing edge at the top. The tip
+ * sleeve is 3 mm proud of the hoop all round so it never z-fights.
+ * @param {number} grow  extra half-thickness, metres
+ */
+export function haloProfile(n, grow = 0) {
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const taper = 1 - 0.44 * Math.max(0, sa);       // thin the upper trailing edge
+    pts.push(new THREE.Vector2(
+      ca * (0.017 * taper + grow),
+      sa * (sa > 0 ? 0.036 + grow : 0.024 + grow),
+    ));
+  }
+  return pts;
+}
+
+/**
+ * Sweep a closed 2-D profile along a curve using an UP-LOCKED frame
+ * (normal = up x tangent) rather than Frenet frames. Frenet normals rotate with
+ * the curve's torsion, which twists a halo section by tens of degrees between
+ * the front arc and the rear mounts; an up-locked frame keeps the teardrop's
+ * deep axis vertical everywhere, which is how the part is actually made.
+ */
+export function sweepUpLocked(curve, profile, segments) {
+  const up = new THREE.Vector3(0, 1, 0);
+  const T = new THREE.Vector3(), N = new THREE.Vector3(), B = new THREE.Vector3();
+  const sections = [];
+  for (let i = 0; i <= segments; i++) {
+    const t = i / segments;
+    const p = curve.getPointAt(t);
+    curve.getTangentAt(t, T);
+    N.crossVectors(up, T).normalize();
+    B.crossVectors(T, N).normalize();
+    sections.push(profile.map((q) => new THREE.Vector3(
+      p.x + N.x * q.x + B.x * q.y,
+      p.y + N.y * q.x + B.y * q.y,
+      p.z + N.z * q.x + B.z * q.y,
+    )));
+  }
+  const g = loft(sections, { closed: true, caps: true });
+  g.computeVertexNormals();
+  return { geometry: g, sections };
+}
+
+/** The halo spline as a curve — shared by the hoop and the coloured tip. */
+export function haloCurve() {
+  return new THREE.CatmullRomCurve3(HALO_SPINE, false, 'catmullrom', 0.5);
+}
 
 /**
  * Per-car decoration that cannot live in the merged, shared chassis buckets:
@@ -871,9 +1091,18 @@ export function buildTeamDecals(entry, materials) {
   }
 
   // Halo tip in the team accent — the quickest way to tell cars apart on TV.
+  // A sleeve over the middle 44% of the hoop, on the hoop's own spline and in
+  // the hoop's own teardrop section, so it reads as painted carbon rather than
+  // as a second tube.
   const haloGeo = assets.geometry('livery/haloTip', () => {
-    const curve = new THREE.CatmullRomCurve3(HALO_TIP_POINTS, false, 'catmullrom', 0.5);
-    return new THREE.TubeGeometry(curve, 40, 0.0305, 10, false);
+    const full = haloCurve();
+    const N = 40;
+    const pts = [];
+    // Middle 28% only. Any more and the onboard camera sees a solid coloured
+    // arc instead of a carbon halo with a painted centre section.
+    for (let i = 0; i <= N; i++) pts.push(full.getPointAt(0.360 + (i / N) * 0.280));
+    const sub = new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.5);
+    return sweepUpLocked(sub, haloProfile(16, 0.0028), N).geometry;
   });
   const halo = new THREE.Mesh(haloGeo, materials.haloTip);
   halo.castShadow = true;

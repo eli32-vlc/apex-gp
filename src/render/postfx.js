@@ -1292,6 +1292,30 @@ export class PostFX {
   /** Vanishing point for the radial blur, in UV space. */
   setBlurCenter(u, v) { this.motionMat.uniforms.uRadialCentre.value.set(u, v); }
 
+  /**
+   * Shutter angle and the per-pixel smear ceiling — i.e. the LENS, live.
+   *
+   * `strength`/`setMotionBlur` only control the radial vanishing-point term; the
+   * geometry velocity buffer blurs regardless, and how much it blurs is this.
+   * The two are separate because they belong to different physical quantities:
+   * how fast the camera is moving, and how long the shutter is open. A world-feed
+   * broadcast camera runs a very fast shutter (~1/500 s) so a long-lens pan stays
+   * crisp; an onboard camera reads far better with a long one. Calling this per
+   * frame is cheap — two uniform writes.
+   *
+   * @param {number} shutter fraction of the frame the shutter is open
+   * @param {number} [maxPixels] smear ceiling in pixels
+   */
+  setShutter(shutter, maxPixels) {
+    const s = this.settings.motionBlur;
+    s.shutter = shutter;
+    this.motionMat.uniforms.uScale.value = shutter;
+    if (maxPixels !== undefined) {
+      s.maxPixels = maxPixels;
+      this.motionMat.uniforms.uMaxPixels.value = maxPixels;
+    }
+  }
+
   /** Sun position for the flare: uv in [0,1], visibility 0..1. */
   setSunScreen(u, v, visibility) { this.compositeMat.uniforms.uSunScreen.value.set(u, v, visibility); }
 

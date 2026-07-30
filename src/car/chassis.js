@@ -35,7 +35,10 @@
 
 import * as THREE from 'three';
 import { assets, loft, mergeGeometries } from '../core/assets.js';
-import { bodyU } from './livery.js';
+import {
+  bodyU, haloCurve, haloProfile, sweepUpLocked,
+  createHelmetMaterial, HELMET_UV_SPARE,
+} from './livery.js';
 import { createCarMaterials } from './materials.js';
 import { buildWheelSet } from './wheels.js';
 
@@ -154,14 +157,104 @@ function bodyUV(g) {
   return g;
 }
 
-/** Loft a station list into a closed body shell. */
-function bodyLoft(stations, ring, { caps = true, reverse = false } = {}) {
+/**
+ * Loft a station list into a closed body shell.
+ * `tile` re-unwraps the result in metres — pass it for parts that go into a
+ * carbon bucket instead of the livery-mapped `paint` bucket.
+ */
+function bodyLoft(stations, ring, { caps = true, reverse = false, tile = null } = {}) {
   const sections = stations.map((s) => bodySection(ring, s));
   if (reverse) sections.reverse();
   const g = loft(sections, { closed: true, caps });
   g.computeVertexNormals();
+  if (tile) loftUV(g, sections, tile[0], tile[1]);
   return g;
 }
+
+// ---------------------------------------------------------------------------
+// Carbon-weave UV scaling
+// ---------------------------------------------------------------------------
+//
+// `materials.js` tiles the shared 0.25 m weave tile by (4, 8) for the `carbon`
+// bucket and (3.4, 3.4) for `carbonMatte`, so ONE UV UNIT must span
+// repeat * 0.25 metres of real surface for the tows to land at 5 mm. Anything
+// that ships raw loft/extrude UVs (0..1 across a 30 mm blade, 0..1 along a 2 m
+// halo) smears those 5 mm tows into 100:1 stripes — which is what made the halo
+// read as a rope and the aero furniture read as brushed plastic.
+
+// The tile itself is 50 tow crossings across `TOW_TILE` metres. A 2/2 twill's
+// diagonal rib repeats every FOUR crossings, so the pattern a viewer actually
+// sees has a pitch of 4 * TOW_TILE / 50. At 0.25 m that rib is 20 mm and the
+// wing reads like a woven basket; real 3k pre-preg ribs at 7-9 mm.
+const TOW_TILE = 0.115;
+const WEAVE = {
+  carbon: [4 * TOW_TILE, 8 * TOW_TILE],           // matches repeat (4, 8)
+  carbonMatte: [3.4 * TOW_TILE, 3.4 * TOW_TILE],  // matches repeat (3.4, 3.4)
+};
+
+/**
+ * Rewrite a lofted part's UVs in metres: u follows the ring perimeter, v the
+ * distance travelled along the rows. Pass the same `sections` the loft was
+ * built from. Cap vertices keep their (0.5, 0.5) — caps are end faces a few
+ * millimetres across and never carry a readable weave.
+ */
+function loftUV(g, sections, tileU, tileV, closed = true) {
+  const rows = sections.length, cols = sections[0].length;
+  const colCount = closed ? cols + 1 : cols;
+  const uv = g.getAttribute('uv');
+  const perim = new Float32Array(colCount);
+  for (let c = 1; c < colCount; c++) {
+    let d = 0;
+    for (let r = 0; r < rows; r++) d += sections[r][(c - 1) % cols].distanceTo(sections[r][c % cols]);
+    perim[c] = perim[c - 1] + d / rows;
+  }
+  const along = new Float32Array(rows);
+  for (let r = 1; r < rows; r++) {
+    let d = 0;
+    for (let c = 0; c < cols; c++) d += sections[r][c].distanceTo(sections[r - 1][c]);
+    along[r] = along[r - 1] + d / cols;
+  }
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < colCount; c++) {
+      const i = r * colCount + c;
+      if (i < uv.count) uv.setXY(i, perim[c] / tileU, along[r] / tileV);
+    }
+  }
+  uv.needsUpdate = true;
+  return g;
+}
+
+/**
+ * Triplanar UVs in metres for parts with no natural parameterisation (extruded
+ * plates, boxes, louvres). Each vertex projects along the dominant axis of its
+ * own normal, so a plate drawn in ZY gets (z, y) and a floor panel gets (x, z).
+ * Seams only occur where the normal crosses 45 deg, i.e. on bevels, and the
+ * weave is fine and stochastic enough that they do not read.
+ */
+function metricUV(g, tileU, tileV) {
+  const pos = g.getAttribute('position');
+  if (!g.getAttribute('normal')) g.computeVertexNormals();
+  const nrm = g.getAttribute('normal');
+  let uv = g.getAttribute('uv');
+  if (!uv) {
+    uv = new THREE.BufferAttribute(new Float32Array(pos.count * 2), 2);
+    g.setAttribute('uv', uv);
+  }
+  for (let i = 0; i < pos.count; i++) {
+    const nx = Math.abs(nrm.getX(i)), ny = Math.abs(nrm.getY(i)), nz = Math.abs(nrm.getZ(i));
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    if (nx >= ny && nx >= nz) uv.setXY(i, z / tileU, y / tileV);
+    else if (ny >= nz) uv.setXY(i, x / tileU, z / tileV);
+    else uv.setXY(i, x / tileU, y / tileV);
+  }
+  uv.needsUpdate = true;
+  return g;
+}
+
+/** metricUV for the matte-carbon bucket (the common case). */
+const matteUV = (g) => metricUV(g, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1]);
+/** metricUV for the gloss-carbon bucket (wings, mirrors). */
+const glossUV = (g) => metricUV(g, WEAVE.carbon[0], WEAVE.carbon[1]);
 
 // ---------------------------------------------------------------------------
 // Aerofoil helpers
@@ -192,7 +285,7 @@ function aerofoilProfile(n = 9, thickness = 0.09, camber = 0.085) {
  * curls up into its endplate.
  */
 function buildWingGeometry(stations, o = {}) {
-  const { profileN = 9, thickness = 0.085, camber = 0.09 } = o;
+  const { profileN = 9, thickness = 0.085, camber = 0.09, tile = WEAVE.carbon } = o;
   const profile = aerofoilProfile(profileN, thickness, camber);
   const sections = stations.map((st) => {
     const c = st.chord;
@@ -208,6 +301,7 @@ function buildWingGeometry(stations, o = {}) {
   });
   const g = loft(sections, { closed: true, caps: true });
   g.computeVertexNormals();
+  loftUV(g, sections, tile[0], tile[1]);
   return g;
 }
 
@@ -241,7 +335,7 @@ function plateGeometry(outline, thickness, o = {}) {
  * A thin vertical blade swept along a horizontal path — floor fences, diffuser
  * strakes, barge boards, turning vanes. Path entries are {x, z, y0, y1}.
  */
-function bladeGeometry(path, thickness) {
+function bladeGeometry(path, thickness, tile = WEAVE.carbonMatte) {
   const half = thickness * 0.5;
   const sections = path.map((p, i) => {
     const a = path[Math.max(0, i - 1)], b = path[Math.min(path.length - 1, i + 1)];
@@ -258,6 +352,7 @@ function bladeGeometry(path, thickness) {
   });
   const g = loft(sections, { closed: true, caps: true });
   g.computeVertexNormals();
+  loftUV(g, sections, tile[0], tile[1]);
   return g;
 }
 
@@ -266,12 +361,13 @@ function bladeGeometry(path, thickness) {
  * aerofoil section (halo pillar, rear-wing swan necks, roll-hoop blade).
  * Rings are supplied as [{z, x}] and reordered to (cos a, -sin a) winding.
  */
-function verticalLoft(rows) {
+function verticalLoft(rows, tile = WEAVE.carbonMatte) {
   const sections = rows.map((row) =>
     row.ring.map((p) => new THREE.Vector3(p.x, row.y, p.z))
   );
   const g = loft(sections, { closed: true, caps: true });
   g.computeVertexNormals();
+  loftUV(g, sections, tile[0], tile[1]);
   return g;
 }
 
@@ -287,27 +383,6 @@ function strutRing(n, cz, chord, thick, sweep = 0) {
     pts.push({ z: zc, x: xc });
   }
   return pts;
-}
-
-/**
- * Sweep a closed 2-D profile along a curve using Frenet frames.
- * Profile is in (normal, binormal) and must be counter-clockwise.
- */
-function sweepProfile(curve, profile, segments) {
-  const frames = curve.computeFrenetFrames(segments, false);
-  const sections = [];
-  for (let i = 0; i <= segments; i++) {
-    const p = curve.getPointAt(i / segments);
-    const N = frames.normals[i], B = frames.binormals[i];
-    sections.push(profile.map((q) => new THREE.Vector3(
-      p.x + N.x * q.x + B.x * q.y,
-      p.y + N.y * q.x + B.y * q.y,
-      p.z + N.z * q.x + B.z * q.y,
-    )));
-  }
-  const g = loft(sections, { closed: true, caps: true });
-  g.computeVertexNormals();
-  return g;
 }
 
 // ---------------------------------------------------------------------------
@@ -469,39 +544,117 @@ function buildFloor(D) {
     return pts;
   });
   const g = loft(sections, { closed: true, caps: true });
-  // Flat part: project UVs from XZ so the weave does not smear.
+  // Flat part: project UVs from XZ, in metres, so the weave does not smear.
   const uv = g.getAttribute('uv');
   const pos = g.getAttribute('position');
-  for (let i = 0; i < uv.count; i++) uv.setXY(i, pos.getX(i) * 1.2, pos.getZ(i) * 1.2);
+  const k = 1 / WEAVE.carbonMatte[0];
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, pos.getX(i) * k, pos.getZ(i) * k);
   uv.needsUpdate = true;
   g.computeVertexNormals();
   return g;
 }
 
-/** Diffuser side walls, strakes, gurney and the tunnel-exit ceiling kick. */
+/**
+ * DIFFUSER — the whole rear underbody, which is most of what a chase camera
+ * sees. Side walls that reach the plank, five strakes a side with progressive
+ * height, a central keel over the gearbox, the trailing gurney, and the little
+ * outboard "kick" fins on the wall tops.
+ */
 function buildDiffuser(D) {
   const parts = [];
+  const strakes = D.strakes ? Math.max(4, D.strakes + 2) : 0;
   for (const side of [-1, 1]) {
-    // Outer wall, following the floor edge down to the plane.
+    // Outer wall: follows the floor edge, kicks up over the exit, and hangs
+    // below the floor to the plank so the exit reads as a real throat.
     const wall = plateGeometry([
-      [1.560, 0.048], [2.440, 0.048], [2.440, 0.340], [2.120, 0.244], [1.860, 0.140], [1.620, 0.078],
-    ], 0.018);
-    wall.translate(side * 0.502, 0, 0);
-    parts.push(wall);
+      [1.500, 0.038], [2.448, 0.036], [2.448, 0.372], [2.300, 0.336],
+      [2.120, 0.252], [1.900, 0.156], [1.680, 0.082], [1.540, 0.056],
+    ], 0.020, { curveSegments: 2 });
+    wall.translate(side * 0.500, 0, 0);
+    parts.push(matteUV(wall));
 
-    for (let i = 0; i < D.strakes; i++) {
-      const x = side * (0.150 + i * 0.135);
+    // Vertical strakes inside the throat.
+    for (let i = 0; i < strakes; i++) {
+      const f = i / Math.max(1, strakes - 1);
+      const x = side * (0.086 + f * 0.372);
+      const zStart = 1.760 + f * 0.130;
       const s = plateGeometry([
-        [1.700 + i * 0.06, 0.050], [2.430, 0.050], [2.430, 0.322 - i * 0.02], [1.700 + i * 0.06, 0.088 + i * 0.012],
-      ], 0.012);
+        [zStart, 0.048], [2.438, 0.046],
+        [2.438, 0.352 - f * 0.055], [zStart, 0.092 + f * 0.030],
+      ], 0.011);
       s.translate(x, 0, 0);
-      parts.push(s);
+      parts.push(matteUV(s));
+    }
+
+    // Outboard kick fin on top of the wall — a real diffuser has two or three
+    // of these and they catch the light from behind.
+    if (D.extras) {
+      for (let i = 0; i < 2; i++) {
+        const fin = [];
+        for (let k = 0; k <= 3; k++) {
+          const t = k / 3;
+          fin.push({
+            x: side * (0.500 + 0.008 + t * 0.030),
+            z: 2.180 + i * 0.130 + t * 0.070,
+            y0: 0.276 + i * 0.052, y1: 0.318 + i * 0.052 + t * 0.010,
+          });
+        }
+        parts.push(bladeGeometry(fin, 0.010));
+      }
     }
   }
+
+  // Central keel dividing the two tunnels, under the gearbox.
+  const keel = plateGeometry([
+    [1.640, 0.070], [2.440, 0.048], [2.440, 0.380], [2.140, 0.290], [1.780, 0.150],
+  ], 0.026, { curveSegments: 2 });
+  parts.push(matteUV(keel));
+
   // Trailing gurney across the diffuser exit.
-  const gurney = new THREE.BoxGeometry(1.00, 0.030, 0.012);
-  gurney.translate(0, 0.366, 2.432);
-  parts.push(gurney);
+  const gurney = new THREE.BoxGeometry(1.00, 0.032, 0.012);
+  gurney.translate(0, 0.382, 2.436);
+  parts.push(matteUV(gurney));
+  return mergeGeometries(parts);
+}
+
+/**
+ * REAR END — crash structure fairing, exhaust shroud and the FIA rain-light
+ * housing. From behind, the tail was a thin dark slab: the crash structure had
+ * no volume of its own and the rain light was a naked box floating on the
+ * diffuser. This gives the tail a silhouette.
+ */
+function buildRearEnd(D) {
+  const parts = [];
+
+  // Crash-structure fairing: a flattened tube from the gearbox back to the tip,
+  // sitting under the tapering engine cover.
+  const rows = [];
+  const stations = [
+    { z: 1.940, hw: 0.108, yBot: 0.300, yTop: 0.470 },
+    { z: 2.120, hw: 0.100, yBot: 0.302, yTop: 0.452 },
+    { z: 2.300, hw: 0.088, yBot: 0.308, yTop: 0.430 },
+    { z: 2.450, hw: 0.072, yBot: 0.318, yTop: 0.408 },
+    { z: 2.492, hw: 0.052, yBot: 0.330, yTop: 0.392 },
+  ];
+  for (const s of stations) rows.push(bodySection(D.extras ? 16 : 10, { ...s, nTop: 3.0, nBot: 3.0 }));
+  {
+    const g = loft(rows, { closed: true, caps: true });
+    g.computeVertexNormals();
+    parts.push(loftUV(g, rows, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1]));
+  }
+
+  // Rain-light housing: a black surround with the lens recessed into it.
+  const box = new THREE.BoxGeometry(0.132, 0.168, 0.036);
+  box.translate(0, 0.318, 2.472);
+  parts.push(matteUV(box));
+
+  // Rear-wing pylon fairing where the swan necks meet the crash structure.
+  if (D.extras) {
+    const fair = plateGeometry([
+      [1.980, 0.462], [2.320, 0.452], [2.330, 0.510], [2.000, 0.520],
+    ], 0.150, { curveSegments: 2 });
+    parts.push(matteUV(fair));
+  }
   return mergeGeometries(parts);
 }
 
@@ -575,80 +728,176 @@ function buildBargeboards(D) {
   return mergeGeometries(parts);
 }
 
+/**
+ * FRONT WING — four cambered elements on a sculpted endplate.
+ *
+ * The whole recognisability of an F1 car from the front lives here, and it hangs
+ * on one thing being right: **each element's leading edge must sit BEHIND and
+ * ABOVE the previous element's trailing edge, with an open slot between them.**
+ * Get the stagger wrong and the flaps hide inside the mainplane's chord
+ * footprint; the wing then silhouettes as one flat slab no matter how many
+ * elements you built. So the table below is authored as a ladder: `zLE` is the
+ * root leading edge, `chord` shrinks going up the stack (progressive chord), and
+ * the next element starts `chord * (1 - OVERLAP)` further back.
+ *
+ * Element 1 is full span. Elements 2-4 stop at the regulation neutral zone
+ * (|x| < 0.125 m) so the central section really is a single plane, and their
+ * inboard ends tuck against the nose flanks.
+ *
+ * Outboard, every element does three things at once: sweeps back, rises, and
+ * ROLLS up into the endplate. That roll is the outwash device on a 2022-spec
+ * wing — it is why the tips look like they are peeling upward.
+ *
+ * The whole assembly goes to `carbonMatte`. It is the largest near-flat carbon
+ * area on the car and it faces the sky, so on the gloss `carbon` material (full
+ * clearcoat lobe, envMapIntensity 1.5) it mirrors the whole hemisphere and reads
+ * as one navy-blue slab no matter how many elements are underneath. Satin keeps
+ * the weave and the slot shadows.
+ * @returns {BufferGeometry}
+ */
 function buildFrontWing(D) {
   const parts = [];
   const hs = FW_HALF_SPAN;
+  const NEUTRAL = 0.125;    // half-width of the mandated neutral central section
+
   const elements = [
-    { zLE: -3.075, chord: 0.470, y: 0.056, aoa: 0.05, tipRise: 0.030, from: 0.00, sweep: 0.050 },
-    { zLE: -2.985, chord: 0.290, y: 0.128, aoa: 0.24, tipRise: 0.046, from: 0.115, sweep: 0.062 },
-    { zLE: -2.905, chord: 0.228, y: 0.198, aoa: 0.44, tipRise: 0.056, from: 0.135, sweep: 0.070 },
-    { zLE: -2.835, chord: 0.172, y: 0.262, aoa: 0.62, tipRise: 0.064, from: 0.155, sweep: 0.076 },
+    { zLE: -3.105, chord: 0.300, y: 0.046, aoa: 0.07, tipRise: 0.052, from: 0.000, sweep: 0.060, roll: 0.30 },
+    { zLE: -2.868, chord: 0.268, y: 0.100, aoa: 0.23, tipRise: 0.070, from: NEUTRAL, sweep: 0.072, roll: 0.62 },
+    { zLE: -2.652, chord: 0.238, y: 0.158, aoa: 0.38, tipRise: 0.084, from: NEUTRAL, sweep: 0.082, roll: 0.86 },
+    { zLE: -2.456, chord: 0.208, y: 0.220, aoa: 0.54, tipRise: 0.094, from: NEUTRAL, sweep: 0.090, roll: 1.05 },
   ];
+
+  const hsE = hs - 0.026;         // element tip, just inside the endplate
+  const station = (e, x) => {
+    const a = Math.abs(x) / hs;
+    const b = THREE.MathUtils.clamp((Math.abs(x) - e.from) / (hsE - e.from || 1), 0, 1);
+    return {
+      x,
+      zLE: e.zLE + Math.pow(b, 1.8) * e.sweep,
+      y: e.y + Math.pow(b, 2.2) * e.tipRise,
+      chord: e.chord * (1 - Math.pow(b, 2.4) * 0.26),
+      aoa: e.aoa * (1 + b * 0.34),
+      roll: Math.sign(x || 1) * Math.pow(smooth(0.70, 1.0, a), 1.3) * e.roll,
+    };
+  };
   for (const e of elements) {
-    const stations = [];
-    for (let i = 0; i <= D.wingSteps; i++) {
-      const t = i / D.wingSteps;
-      const x = -hs + 2 * hs * t;
-      const a = Math.abs(x) / hs;
-      if (Math.abs(x) < e.from) {
-        // Regulation neutral central section: flat, minimum incidence.
-        stations.push({ x, zLE: e.zLE, y: e.y, chord: e.chord * 0.94, aoa: e.aoa * 0.30 });
-      } else {
-        const b = (Math.abs(x) - e.from) / (hs - e.from);
-        stations.push({
-          x,
-          zLE: e.zLE + Math.pow(b, 2.0) * e.sweep,
-          y: e.y + Math.pow(b, 2.3) * e.tipRise,
-          chord: e.chord * (1 - Math.pow(b, 2.6) * 0.30),
-          aoa: e.aoa * (1 + b * 0.30),
-          roll: Math.pow(smooth(0.80, 1.0, a), 1.4) * 0.55,
-        });
-      }
+    const steps = D.wingSteps;
+    // Elements 2-4 are TWO separate spans with the nose between them. Bridging
+    // them across the centreline would bury the upper flaps inside the nose
+    // cone; a real car cuts them at the neutral-section boundary.
+    const spans = e.from > 0
+      ? [[-hsE, -e.from], [e.from, hsE]]
+      : [[-hsE, hsE]];
+    for (const [x0, x1] of spans) {
+      const stations = [];
+      for (let i = 0; i <= steps; i++) stations.push(station(e, x0 + (x1 - x0) * (i / steps)));
+      parts.push(buildWingGeometry(stations, {
+        profileN: D.wingN, thickness: 0.062, camber: 0.115, tile: WEAVE.carbonMatte,
+      }));
     }
-    parts.push(buildWingGeometry(stations, { profileN: D.wingN, thickness: 0.070, camber: 0.105 }));
   }
 
-  // Endplate: tall, sculpted, with the outboard flick at the top that throws
-  // the wake around the front tyre.
-  const outline = [
-    [-3.150, 0.014], [-2.960, 0.006], [-2.790, 0.014], [-2.680, 0.070],
-    [-2.628, 0.190], [-2.640, 0.318], [-2.712, 0.408], [-2.870, 0.442],
-    [-3.030, 0.408], [-3.128, 0.286],
+  // ---- endplate ---------------------------------------------------------
+  // Drawn in (z, y). The top edge follows the element staircase, the trailing
+  // edge is the tallest point, and the bottom edge is the footplate line.
+  const epOutline = [
+    [-3.165, 0.008], [-2.860, 0.002], [-2.560, 0.008], [-2.330, 0.026],
+    [-2.222, 0.062], [-2.196, 0.176], [-2.238, 0.292], [-2.330, 0.330],
+    [-2.480, 0.318], [-2.720, 0.244], [-2.960, 0.152], [-3.130, 0.086],
   ];
   for (const side of [-1, 1]) {
-    const g = plateGeometry(outline, 0.020, {
+    // The outboard face is not flat: it rolls out hard at the bottom (that is
+    // the footplate tuck) and flicks out again at the top trailing corner.
+    const g = plateGeometry(epOutline, 0.017, {
       curveSegments: D.extras ? 5 : 2,
-      curl: (y) => side * (smooth(0.20, 0.44, y) * 0.075 + smooth(0.0, 0.06, 0.06 - y) * 0.030),
+      curl: (y, z) => side * (
+        smooth(0.075, 0.005, y) * 0.052                        // footplate roll-out
+        + smooth(0.190, 0.320, y) * smooth(-2.55, -2.22, z) * 0.062   // upper flick
+      ),
     });
     g.translate(side * hs, 0, 0);
-    parts.push(g);
+    parts.push(matteUV(g));
+
+    // Footplate: a horizontal shelf curving outboard under the endplate. This
+    // is the single most recognisable front-wing feature after the elements and
+    // it was simply absent before.
+    const foot = [];
+    const fsteps = D.extras ? 7 : 4;
+    for (let k = 0; k <= fsteps; k++) {
+      const t = k / fsteps;
+      const z = -3.120 + t * 0.900;
+      foot.push({
+        x: side * (hs + 0.008 + Math.pow(t, 1.7) * 0.054),
+        z,
+        y0: 0.006 + Math.pow(t, 2) * 0.014,
+        y1: 0.026 + Math.pow(t, 1.4) * 0.042,
+      });
+    }
+    parts.push(bladeGeometry(foot, 0.013));
 
     if (D.extras) {
-      // Outboard diveplane on the endplate.
+      // Outboard diveplane, mounted on the endplate's outer face.
       const dive = [];
-      for (let k = 0; k <= 4; k++) {
-        const t = k / 4;
+      for (let k = 0; k <= 5; k++) {
+        const t = k / 5;
         dive.push({
-          x: side * (hs + 0.020 + t * 0.062), zLE: -2.980 + t * 0.030,
-          y: 0.300 + t * 0.030, chord: 0.150 - t * 0.030, aoa: 0.30 + t * 0.10,
+          x: side * (hs + 0.016 + t * 0.046),
+          zLE: -2.600 + t * 0.040,
+          y: 0.198 + t * 0.030,
+          chord: 0.150 - t * 0.040,
+          aoa: 0.26 + t * 0.16,
+          roll: side * t * 0.36,
         });
       }
       if (side < 0) dive.reverse();
-      parts.push(buildWingGeometry(dive, { profileN: 5, thickness: 0.09, camber: 0.10 }));
+      parts.push(buildWingGeometry(dive, {
+        profileN: 5, thickness: 0.085, camber: 0.10, tile: WEAVE.carbonMatte,
+      }));
+
+      // Two outwash strakes hanging under the mainplane's outer third.
+      for (let i = 0; i < 2; i++) {
+        const st = [];
+        for (let k = 0; k <= 4; k++) {
+          const t = k / 4;
+          st.push({
+            x: side * (0.640 + i * 0.140 + t * 0.030),
+            z: -3.010 + t * 0.300,
+            y0: 0.012, y1: 0.052 + i * 0.006 + t * 0.026,
+          });
+        }
+        parts.push(bladeGeometry(st, 0.010));
+      }
     }
   }
 
-  // Nose-to-mainplane pylons.
+  // ---- nose-to-mainplane pylons ----------------------------------------
+  // Aerofoil-section struts, not slabs: they are in every head-on shot.
   for (const side of [-1, 1]) {
-    const p = plateGeometry([[-2.990, 0.078], [-2.760, 0.104], [-2.760, 0.196], [-2.990, 0.166]], 0.032);
-    p.translate(side * 0.086, 0, 0);
+    const rows = [];
+    const steps = D.extras ? 5 : 2;
+    for (let k = 0; k <= steps; k++) {
+      const t = k / steps;
+      rows.push({
+        y: 0.058 + t * 0.150,
+        ring: strutRing(D.extras ? 12 : 8, -2.940 + t * 0.070, 0.186 - t * 0.024, 0.032 - t * 0.007),
+      });
+    }
+    const p = verticalLoft(rows);
+    p.translate(side * 0.074, 0, 0);
     parts.push(p);
   }
   return mergeGeometries(parts);
 }
 
+/**
+ * REAR WING — main plane, two beam-wing elements, sculpted endplates.
+ * Split gloss / matte for the same reason as the front wing: big flat endplates
+ * on a full clearcoat lobe mirror the sky and read brighter than the paint.
+ * @returns {{gloss: BufferGeometry, matte: BufferGeometry}}
+ */
 function buildRearWing(D) {
   const parts = [];
+  const matte = [];
   const hs = RW_HALF_SPAN;
 
   // Main plane — spoon-shaped, tips rolling up into the endplates.
@@ -681,26 +930,40 @@ function buildRearWing(D) {
     parts.push(buildWingGeometry(beam, { profileN: Math.max(4, D.wingN - 2), thickness: 0.080, camber: 0.100 }));
   }
 
-  // Endplates with the trailing louvre slots.
+  // Endplates. A 2022-spec plate wraps over the wing tip and rolls outward at
+  // the top trailing corner; the lower half carries the louvre bank that vents
+  // the tip vortex. Drawn in (z, y), extruded across X, then curled.
   const outline = [
-    [2.010, 0.330], [2.510, 0.352], [2.545, 0.560], [2.530, 0.860],
-    [2.470, 0.985], [2.230, 1.000], [2.030, 0.940], [1.990, 0.620],
+    [2.008, 0.318], [2.320, 0.330], [2.520, 0.362], [2.556, 0.545],
+    [2.548, 0.790], [2.512, 0.960], [2.430, 1.042], [2.256, 1.052],
+    [2.070, 0.996], [1.996, 0.800], [1.984, 0.540],
   ];
   for (const side of [-1, 1]) {
     const g = plateGeometry(outline, 0.014, {
       curveSegments: D.extras ? 4 : 2,
-      curl: (y, z) => side * smooth(2.30, 2.55, z) * smooth(0.70, 0.98, y) * 0.030,
+      curl: (y, z) => side * (
+        smooth(2.24, 2.56, z) * smooth(0.74, 1.04, y) * 0.046      // upper flick
+        + smooth(0.44, 0.32, y) * 0.020                            // lower tuck
+      ),
     });
     g.translate(side * hs, 0, 0);
-    parts.push(g);
+    matte.push(matteUV(g));
 
     if (D.extras) {
-      for (let i = 0; i < 4; i++) {
-        const l = new THREE.BoxGeometry(0.030, 0.014, 0.115);
-        l.rotateX(0.42);
-        l.translate(side * (hs + 0.017), 0.700 + i * 0.062, 2.400 - i * 0.020);
-        parts.push(l);
+      // Louvre bank: five gills raked back, standing proud of the outer face.
+      for (let i = 0; i < 5; i++) {
+        const l = new THREE.BoxGeometry(0.026, 0.013, 0.128);
+        l.rotateX(0.40);
+        l.translate(side * (hs + 0.016), 0.560 + i * 0.070, 2.430 - i * 0.014);
+        matte.push(matteUV(l));
       }
+      // Lower vertical strake on the inboard face, under the beam wing.
+      const st = [];
+      for (let k = 0; k <= 3; k++) {
+        const t = k / 3;
+        st.push({ x: side * (hs - 0.020 - t * 0.014), z: 2.120 + t * 0.280, y0: 0.330, y1: 0.400 + t * 0.026 });
+      }
+      matte.push(bladeGeometry(st, 0.010));
     }
   }
 
@@ -710,9 +973,9 @@ function buildRearWing(D) {
       [2.250, 0.470], [2.330, 0.470], [2.250, 0.700], [2.150, 0.790], [2.120, 0.782], [2.190, 0.660],
     ], 0.026, { curveSegments: 2 });
     p.translate(side * 0.098, 0, 0);
-    parts.push(p);
+    matte.push(matteUV(p));
   }
-  return mergeGeometries(parts);
+  return { gloss: mergeGeometries(parts), matte: mergeGeometries(matte) };
 }
 
 /** DRS flap, authored about its own hinge (pivot at the flap leading edge). */
@@ -732,53 +995,69 @@ function buildDrsFlap(D) {
   for (const side of [-1, 1]) {
     const f = new THREE.BoxGeometry(0.010, 0.052, 0.190);
     f.translate(side * (hs + 0.006), 0.004, 0.096);
-    parts.push(f);
+    parts.push(glossUV(f));
   }
   return mergeGeometries(parts);
 }
 
+/**
+ * HALO — teardrop hoop, central forward pylon, rear shoulder mounts.
+ *
+ * Three things make a halo read on screen and all three were weak before:
+ *  1. HEIGHT, relative to the helmet. The hoop crown is y = 0.752 and its section
+ *     tops out at 0.788; the helmet crown is 0.839. The hoop therefore crosses
+ *     the helmet at about eyebrow level and the whole upper half of the head
+ *     stands clear of it, which is what a head-on shot of a real car looks like.
+ *     Level the two and the halo simply eats the driver.
+ *  2. SECTION. It is a 34 x 60 mm teardrop, deep front-to-back and thin across.
+ *     Swept with FRENET frames it twists with the curve's torsion; swept with an
+ *     up-locked frame the deep axis stays vertical, which is what catches the
+ *     highlight along the top and gives it a readable edge.
+ *  3. UV SCALE. Raw loft UVs stretched the 5 mm weave into 100:1 bands, so the
+ *     hoop looked like a rubber hose. `loftUV` puts the tows back at 5 mm.
+ * The spline lives in `livery.js` because the coloured tip sleeve has to sit on
+ * exactly the same curve.
+ */
 function buildHalo(D) {
   const parts = [];
-  const ring = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(-0.352, 0.512, 0.216),
-    new THREE.Vector3(-0.378, 0.632, -0.130),
-    new THREE.Vector3(-0.318, 0.730, -0.470),
-    new THREE.Vector3(-0.158, 0.778, -0.690),
-    new THREE.Vector3(0.000, 0.786, -0.748),
-    new THREE.Vector3(0.158, 0.778, -0.690),
-    new THREE.Vector3(0.318, 0.730, -0.470),
-    new THREE.Vector3(0.378, 0.632, -0.130),
-    new THREE.Vector3(0.352, 0.512, 0.216),
-  ], false, 'catmullrom', 0.5);
+  const ring = haloCurve();
+  const { geometry, sections } = sweepUpLocked(ring, haloProfile(D.extras ? 16 : 9), D.arc);
+  parts.push(loftUV(geometry, sections, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1]));
 
-  // Teardrop section: 34 mm across, 58 mm deep, tapered to a trailing edge.
-  const profile = [];
-  const pn = D.extras ? 14 : 8;
-  for (let i = 0; i < pn; i++) {
-    const a = (i / pn) * Math.PI * 2;
-    const ca = Math.cos(a), sa = Math.sin(a);
-    const taper = 1 - 0.42 * Math.max(0, sa);            // thin the upper edge
-    profile.push(new THREE.Vector2(ca * 0.017 * taper, sa * (sa > 0 ? 0.034 : 0.026)));
-  }
-  parts.push(sweepProfile(ring, profile, D.arc));
-
-  // Central pylon: a real aerofoil blade, not a tube.
+  // Central forward pylon: a real aerofoil blade from the chassis top deck up to
+  // the front of the hoop, leaning forward with it.
   const rows = [];
-  const steps = D.extras ? 6 : 3;
+  const steps = D.extras ? 7 : 3;
   for (let k = 0; k <= steps; k++) {
     const t = k / steps;
-    const y = 0.406 + t * 0.372;
-    const chord = 0.132 - t * 0.028;
-    const thick = 0.046 - t * 0.014;
-    rows.push({ y, ring: strutRing(D.extras ? 12 : 8, -0.766 - t * 0.006, chord, thick) });
+    const y = 0.398 + t * 0.358;
+    rows.push({
+      y,
+      ring: strutRing(D.extras ? 14 : 8, -0.700 - t * 0.056, 0.150 - t * 0.036, 0.052 - t * 0.016),
+    });
   }
   parts.push(verticalLoft(rows));
 
-  // Rear halo mounts into the tub shoulders.
+  // A small fairing where the pylon meets the hoop, so the joint is not a
+  // straight intersection of two lofts.
+  if (D.extras) {
+    const collar = new THREE.SphereGeometry(0.038, 12, 8);
+    collar.scale(0.72, 0.80, 1.55);
+    collar.translate(0, 0.738, -0.750);
+    parts.push(matteUV(collar));
+  }
+
+  // Rear halo mounts into the tub shoulders: a bracket, not a cube.
   for (const side of [-1, 1]) {
-    const m = new THREE.BoxGeometry(0.048, 0.070, 0.060);
-    m.translate(side * 0.352, 0.498, 0.212);
-    parts.push(m);
+    const m = plateGeometry([
+      [0.132, 0.452], [0.284, 0.470], [0.286, 0.560], [0.180, 0.556], [0.126, 0.520],
+    ], 0.052, { curveSegments: 2 });
+    m.translate(side * 0.348, 0, 0);
+    parts.push(matteUV(m));
+    const boss = new THREE.CylinderGeometry(0.026, 0.030, 0.052, D.extras ? 12 : 6);
+    boss.rotateZ(Math.PI / 2);
+    boss.translate(side * 0.348, 0.512, 0.216);
+    parts.push(matteUV(boss));
   }
   return mergeGeometries(parts);
 }
@@ -868,9 +1147,9 @@ function buildDriverBody(D) {
   parts.push(shoulders);
 
   // HANS collar.
-  const collar = new THREE.TorusGeometry(0.106, 0.026, Math.max(4, seg >> 1), seg);
+  const collar = new THREE.TorusGeometry(0.108, 0.028, Math.max(4, seg >> 1), seg);
   collar.rotateX(Math.PI / 2 - 0.22);
-  collar.translate(0, 0.582, -0.010);
+  collar.translate(0, 0.598, -0.016);
   parts.push(collar);
 
   if (D.extras) {
@@ -891,36 +1170,70 @@ function buildDriverBody(D) {
   return mergeGeometries(parts);
 }
 
+/** Helmet centre, in car-local space. The crown must clear the halo hoop. */
+const HELMET_C = new THREE.Vector3(0, 0.690, -0.196);
+const HELMET_R = 0.142;
+
+/**
+ * Helmet shell. The sphere keeps THREE's own spherical unwrap, because
+ * `livery.helmetTexture()` is authored directly against it: u = phi/2pi with the
+ * seam at the BACK, v = 1 at the crown. The helmet is rotated so phi = pi lands
+ * dead ahead (-Z), which is what puts the visor aperture over the eyes.
+ *
+ * The aero fin and chin bar are merged in, with their UVs pinned into the flat
+ * strip the texture reserves at v < HELMET_UV_SPARE — so the whole helmet is one
+ * mesh sharing one per-driver material and costs no extra draw call.
+ */
 function buildHelmetShell(D) {
-  const seg = D.extras ? 20 : 10;
-  const helmet = new THREE.SphereGeometry(0.140, seg, Math.max(6, seg - 4));
-  helmet.scale(1.0, 1.04, 1.10);
-  helmet.translate(0, 0.662, -0.184);
-  if (!D.extras) return helmet;
+  const seg = D.extras ? 24 : 12;
+  const helmet = new THREE.SphereGeometry(HELMET_R, seg, Math.max(8, seg - 6));
+  // Scale BEFORE the quarter turn, so the long axis (1.12) ends up front-to-back
+  // rather than across the driver's ears.
+  helmet.scale(1.12, 1.05, 1.0);
+  // SphereGeometry puts u = 0.5 (phi = pi) at +X; a quarter turn about +Y swings
+  // it to -Z, so the painted visor aperture lands over the eyes and the texture
+  // seam ends up at the back of the helmet where nothing can see it.
+  helmet.rotateY(Math.PI / 2);
+  helmet.translate(HELMET_C.x, HELMET_C.y, HELMET_C.z);
   const parts = [helmet];
-  // Aero fin along the crown and the chin bar.
-  const fin = new THREE.BoxGeometry(0.016, 0.030, 0.150);
-  fin.translate(0, 0.796, -0.150);
-  parts.push(fin);
-  const chin = new THREE.BoxGeometry(0.170, 0.052, 0.048);
-  chin.translate(0, 0.594, -0.318);
-  parts.push(chin);
+
+  if (D.extras) {
+    const pin = (g) => {
+      const uv = g.getAttribute('uv');
+      for (let i = 0; i < uv.count; i++) uv.setXY(i, 0.5, HELMET_UV_SPARE * 0.5);
+      uv.needsUpdate = true;
+      return g;
+    };
+    // Aero fin along the crown.
+    const fin = new THREE.BoxGeometry(0.015, 0.032, 0.168);
+    fin.rotateX(-0.10);
+    fin.translate(0, 0.830, -0.156);
+    parts.push(pin(fin));
+    // Chin bar / lower air intake.
+    const chin = new THREE.BoxGeometry(0.150, 0.048, 0.046);
+    chin.translate(0, 0.618, -0.330);
+    parts.push(pin(chin));
+  }
   return mergeGeometries(parts);
 }
 
-function buildHelmetStripe(D) {
-  const seg = D.extras ? 20 : 10;
-  const band = new THREE.SphereGeometry(0.1425, seg, Math.max(6, seg - 4), 0, Math.PI * 2, 0.70, 0.34);
-  band.scale(1.0, 1.04, 1.10);
-  band.translate(0, 0.662, -0.184);
-  return band;
-}
-
+/**
+ * Tinted visor, cut from the same sphere the helmet texture is painted for.
+ * Kept SMALL and inside the painted aperture on purpose: `materials.glass` is a
+ * double-sided, depth-write-off, 55%-opacity iridescent shader, so a wide patch
+ * of it stops being a visor and becomes a translucent teal dome over the whole
+ * head. The texture paints the visor band underneath, so the glass only has to
+ * add the reflection.
+ */
 function buildVisor(D) {
-  const seg = D.extras ? 22 : 12;
-  const g = new THREE.SphereGeometry(0.1435, seg, Math.max(8, seg - 6), Math.PI * 0.62, Math.PI * 0.76, Math.PI * 0.40, Math.PI * 0.30);
-  g.scale(1.0, 1.04, 1.10);
-  g.translate(0, 0.662, -0.184);
+  const seg = D.extras ? 24 : 12;
+  const g = new THREE.SphereGeometry(
+    HELMET_R * 1.012, seg, Math.max(8, seg - 6),
+    Math.PI * 0.685, Math.PI * 0.630, Math.PI * 0.415, Math.PI * 0.190,
+  );
+  g.scale(1.12, 1.05, 1.0);
+  g.rotateY(Math.PI / 2);
+  g.translate(HELMET_C.x, HELMET_C.y, HELMET_C.z);
   return g;
 }
 
@@ -968,19 +1281,19 @@ function buildMirrors(D) {
     for (let k = 0; k <= 4; k++) {
       const t = k / 4;
       stalk.push({
-        x: side * (0.320 + t * 0.230), zLE: -0.470 - t * 0.010,
-        y: 0.560 + t * 0.006, chord: 0.115, aoa: 0.06,
+        x: side * (0.330 + t * 0.232), zLE: -0.404 - t * 0.010,
+        y: 0.588 + t * 0.008, chord: 0.115, aoa: 0.06,
       });
     }
     if (side < 0) stalk.reverse();
     parts.push(buildWingGeometry(stalk, { profileN: 4, thickness: 0.12, camber: 0.02 }));
 
     const pod = bodyLoft([
-      { z: -0.520, x: side * 0.560, hw: 0.026, yTop: 0.596, yBot: 0.542, nTop: 3, nBot: 3 },
-      { z: -0.478, x: side * 0.566, hw: 0.036, yTop: 0.606, yBot: 0.534, nTop: 4, nBot: 4 },
-      { z: -0.432, x: side * 0.566, hw: 0.036, yTop: 0.606, yBot: 0.534, nTop: 5, nBot: 5 },
-      { z: -0.418, x: side * 0.564, hw: 0.032, yTop: 0.602, yBot: 0.538, nTop: 5, nBot: 5 },
-    ], D.extras ? 14 : 8);
+      { z: -0.454, x: side * 0.568, hw: 0.026, yTop: 0.626, yBot: 0.572, nTop: 3, nBot: 3 },
+      { z: -0.412, x: side * 0.574, hw: 0.036, yTop: 0.636, yBot: 0.564, nTop: 4, nBot: 4 },
+      { z: -0.366, x: side * 0.574, hw: 0.036, yTop: 0.636, yBot: 0.564, nTop: 5, nBot: 5 },
+      { z: -0.352, x: side * 0.572, hw: 0.032, yTop: 0.632, yBot: 0.568, nTop: 5, nBot: 5 },
+    ], D.extras ? 14 : 8, { tile: WEAVE.carbon });
     parts.push(pod);
   }
   return mergeGeometries(parts);
@@ -991,7 +1304,7 @@ function buildMirrorGlass() {
   for (const side of [-1, 1]) {
     const g = new THREE.PlaneGeometry(0.066, 0.062);
     g.rotateY(Math.PI);
-    g.translate(side * 0.566, 0.570, -0.412);
+    g.translate(side * 0.574, 0.600, -0.346);
     parts.push(g);
   }
   return mergeGeometries(parts);
@@ -1010,7 +1323,7 @@ function buildLouvres(D) {
       g.rotateX(-0.22);
       g.rotateZ(side * 0.24);
       g.translate(side * (st.hw * 0.80), st.yTop - 0.070 - t * 0.030, z);
-      parts.push(g);
+      parts.push(matteUV(g));
     }
     // Sidepod exit gills.
     for (let i = 0; i < 4; i++) {
@@ -1020,7 +1333,7 @@ function buildLouvres(D) {
       const g = new THREE.BoxGeometry(0.007, 0.022, 0.070);
       g.rotateZ(side * 0.30);
       g.translate(side * (st.x + st.hw * 0.72), st.yTop - 0.050, z);
-      parts.push(g);
+      parts.push(matteUV(g));
     }
   }
   return mergeGeometries(parts);
@@ -1048,21 +1361,21 @@ function buildSuspensionFairings(D) {
     // Front upper-wishbone root fairings on the nose flank.
     const root = plateGeometry([[-1.700, 0.230], [-1.480, 0.250], [-1.480, 0.330], [-1.700, 0.318]], 0.040);
     root.translate(side * 0.236, 0, 0);
-    parts.push(root);
+    parts.push(matteUV(root));
     // Rear crash-structure side fairings / rear suspension roots.
     const rear = plateGeometry([[1.860, 0.300], [2.140, 0.320], [2.140, 0.420], [1.860, 0.430]], 0.034);
     rear.translate(side * 0.110, 0, 0);
-    parts.push(rear);
+    parts.push(matteUV(rear));
   }
   if (D.extras) {
     // Nose camera pods.
     for (const side of [-1, 1]) {
       const cam = new THREE.BoxGeometry(0.050, 0.045, 0.090);
       cam.translate(side * 0.130, 0.300, -2.180);
-      parts.push(cam);
+      parts.push(matteUV(cam));
       const stalk = new THREE.BoxGeometry(0.018, 0.070, 0.030);
       stalk.translate(side * 0.130, 0.255, -2.180);
-      parts.push(stalk);
+      parts.push(matteUV(stalk));
     }
   }
   return mergeGeometries(parts);
@@ -1092,14 +1405,22 @@ export function buildChassisGeometry(detail = 'high') {
     add('paint', buildSidepod(-1, D));
     add('paint', buildSidepod(1, D));
 
-    // Exposed carbon aero.
-    add('carbon', buildFrontWing(D));
-    add('carbon', buildRearWing(D));
+    // Exposed carbon aero. Which bucket a panel lands in is a LOOK decision, not
+    // a naming one: `carbon` is a full clearcoat lobe at envMapIntensity 1.5, so
+    // any large, near-flat, sky-facing panel put there mirrors the whole
+    // hemisphere and reads as a uniform navy slab. That is what made the front
+    // wing look like one plate even after it grew four elements and slot gaps.
+    // Sky-facing panels -> `carbonMatte`; edge-on panels keep the gloss.
+    add('carbonMatte', buildFrontWing(D));
+    const rw = buildRearWing(D);
+    add('carbon', rw.gloss);
+    add('carbonMatte', rw.matte);
     add('carbon', buildMirrors(D));
 
     // Matte carbon underbody and furniture.
     add('carbonMatte', buildFloor(D));
     add('carbonMatte', buildDiffuser(D));
+    add('carbonMatte', buildRearEnd(D));
     add('carbonMatte', buildFloorFences(D));
     add('carbonMatte', buildBargeboards(D));
     add('carbonMatte', buildHalo(D));
@@ -1116,8 +1437,10 @@ export function buildChassisGeometry(detail = 'high') {
     // Cockpit and driver.
     add('cockpitTrim', buildCockpit(D));
     add('cockpitTrim', buildDriverBody(D));
-    add('paintSecondary', buildHelmetShell(D));
-    add('accent', buildHelmetStripe(D));
+    // `helmet` is not part of the materials.js bundle: CarModel attaches a
+    // per-driver material under that key, so the geometry stays shared and the
+    // helmet still costs zero extra draw calls.
+    add('helmet', buildHelmetShell(D));
     add('darkMetal', buildSteeringWheel(D));
     if (D.extras) {
       add('glass', buildVisor(D));
@@ -1136,13 +1459,14 @@ export function buildChassisGeometry(detail = 'high') {
       add('exhaust', wg);
     }
 
-    // FIA rain light and the two lower floor lights.
-    const light = new THREE.BoxGeometry(0.090, 0.130, 0.028);
-    light.translate(0, 0.312, 2.430);
+    // FIA rain light: the lens sits recessed in the housing that buildRearEnd
+    // puts on the crash structure, plus the two mandatory diffuser-edge lights.
+    const light = new THREE.BoxGeometry(0.100, 0.134, 0.030);
+    light.translate(0, 0.318, 2.482);
     add('rainLight', light);
     for (const side of [-1, 1]) {
-      const l = new THREE.BoxGeometry(0.052, 0.052, 0.020);
-      l.translate(side * 0.330, 0.318, 2.428);
+      const l = new THREE.BoxGeometry(0.056, 0.056, 0.022);
+      l.translate(side * 0.436, 0.330, 2.442);
       add('rainLight', l);
     }
 
@@ -1169,13 +1493,20 @@ export class CarModel {
 
     const liveryTex = opts.liveryTexture ?? null;
     this.materials = createCarMaterials(entry.team, liveryTex);
+    // Helmets are per DRIVER, not per team, so the bundle cannot bake one. The
+    // key is added here; `materials.dispose()` walks its own values and will
+    // dispose it with the rest.
+    this.materials.helmet = createHelmetMaterial(entry.team, entry.driver);
 
     const { buckets, drsFlap } = buildChassisGeometry(this.detail);
     this.bodyMeshes = [];
     for (const [matName, geo] of buckets) {
       const mat = this.materials[matName] ?? this.materials.carbon;
       const m = new THREE.Mesh(geo, mat);
-      m.castShadow = true;
+      // Glass (visor, camera lenses) and the rain light are transparent or tiny
+      // and sit inside the silhouette the body already casts, so they only cost
+      // a draw call per shadow cascade per car.
+      m.castShadow = matName !== 'glass' && matName !== 'rainLight';
       m.receiveShadow = matName !== 'glass';
       m.name = `body:${matName}`;
       this.group.add(m);

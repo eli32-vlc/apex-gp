@@ -44,6 +44,17 @@ import { clamp } from './rng.js';
 
 export const FIXED_DT = 1 / 60;
 
+/** Module-level scratch — nothing on the per-frame path may allocate. */
+const _camVel = new THREE.Vector3();
+const _fwd = new THREE.Vector3();
+const _tmp = new THREE.Vector3();
+
+/**
+ * Camera modes that are bolted to the car. These get onboard-footage treatment
+ * (long shutter, vanishing-point smear); everything else is a broadcast camera.
+ */
+const ONBOARD_MODES = new Set(['chase', 'cockpit', 'halo', 'bumper']);
+
 export class Engine {
   constructor(container, opts = {}) {
     this.container = container;
@@ -58,6 +69,9 @@ export class Engine {
 
     this.stats = { fps: 0, drawCalls: 0, triangles: 0, simMs: 0, renderMs: 0 };
     this._fpsSamples = [];
+    /** Previous frame's camera position — the motion-blur / TAA cut detector. */
+    this._prevCamPos = new THREE.Vector3();
+    this._camCut = true;
   }
 
   // -- setup ---------------------------------------------------------------
@@ -89,7 +103,11 @@ export class Engine {
     this.renderer.toneMapping = THREE.NoToneMapping;
     this.renderer.toneMappingExposure = 1.0;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // PCFSoftShadowMap is deprecated in three r185 — it warns once and then
+    // silently falls back to PCFShadowMap anyway. `lighting.js` runs its own
+    // cascaded PCSS kernel, so the built-in filter choice is cosmetic; asking
+    // for the mode we actually get keeps the console clean.
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.shadowMap.autoUpdate = true;
     this.renderer.info.autoReset = false;
     this.container.appendChild(this.renderer.domElement);
@@ -181,7 +199,18 @@ export class Engine {
       totalLaps: this.opts.laps ?? 12,
       playerIndex: 0,
     });
-    this.session.start();
+    // DEFAULT BOOT GOES STRAIGHT TO THE LIGHTS.
+    //
+    // `session.start()` arms a full grand prix including the choreographed
+    // formation lap. That is exactly right when the front end asks for it — but
+    // it is the wrong default for a bare boot (a capture, `?ui=0`, or anyone who
+    // just loads the page and presses a key), because for the ~29 s of the
+    // formation lap race control poses every car with `_kinematic()` and the
+    // player's steering, throttle and brake are silently discarded. Measured:
+    // holding throttle + left during formation produced `controls.throttle 0.22,
+    // controls.steer 0` — the game looked broken. Skip it; `RaceFrontEnd`
+    // re-arms whatever session the player actually picks.
+    this.session.beginSession('race', { lights: true, formation: false });
 
     // Start the field rolling so the first frames are not a standing start.
     for (const c of this.field.cars) {
@@ -242,11 +271,13 @@ export class Engine {
     this._onResize = () => this.resize();
     window.addEventListener('resize', this._onResize);
 
-    this.input.on('camera', () => this.rig.cycleMode());
+    this.input.on('camera', () => { this.rig.cycleMode(); this._camCut = true; });
     this.input.on('reset', () => {
       const v = this.player.vehicle;
       v.reset({ s: v.trackS, lateral: this.circuit.racingLineOffset(v.trackS), speed: Math.min(v.speed, 40) });
       this.rig.snap();
+      this._camCut = true;
+      this.particles.reset();
     });
     const kick = () => this.audio.resume();
     window.addEventListener('pointerdown', kick, { once: true });
@@ -280,6 +311,11 @@ export class Engine {
       if (humanActive) {
         player.setControls({
           steer: s.steer, throttle: s.throttle, brake: s.brake,
+          // The clutch pedal was collected by `input.js` and then dropped on the
+          // floor here, so `vehicle.controls.clutch` was permanently undefined
+          // and a clutch start was impossible.
+          clutch: s.clutch ?? 0,
+          drs: s.drs, ers: s.ers,
           autoGearbox: true,
         });
         player.drsActive = s.drs && !!this.circuit.drsZoneAt(player.trackS);
@@ -330,26 +366,118 @@ export class Engine {
     this.field.syncModels();
     this.sky.update(dt);
     this.environment.update(dt);
-    this.lighting.update(dt, player.position);
 
+    // ORDER IS LOAD BEARING. `rig.update()` is what writes camera position,
+    // orientation and FOV, and `lighting.update()` fits its shadow cascades to
+    // the camera FRUSTUM (`lighting.setCamera` in init). Metering the cascades
+    // before the camera has moved fits them to last frame's view, which at
+    // racing pace walks the near cascade ~1.5 m behind the car every frame and
+    // pops geometry in at the cascade edge. Camera first, then lighting.
     this.rig.target.speed = player.speed;
     this.rig.update(dt);
+    // A staged static shot owns the camera outright. It has to be applied HERE,
+    // before anything reads the camera back, not after updateVisuals: the shadow
+    // cascades, the sun-flare projection, the DOF focus and the motion-blur
+    // vanishing point are all camera-derived, and fitting them to the rig pose
+    // that `_applyShotCamera` is about to overwrite is why `grid`, `wheel` and
+    // `front` were lit with the previous shot's shadow cascade.
+    if (this._staticCam) this._applyShotCamera();
+
+    // LONG LENS => SHALLOW DEPTH OF FIELD, and for `tv` that is not a garnish.
+    // A world-feed corner camera is a 60-100x box lens shot wide open, so the
+    // catch fence twenty metres in front of it and the skyline behind it are
+    // both far outside the depth of field. That is the entire reason a real
+    // broadcast frame reads *through* a debris fence; render it in focus and the
+    // fence is a hard black lattice across the bottom of the shot.
+    if (!this.captureShot) {
+      const longLens = this.rig.mode === 'tv';
+      const dof = this.postfx.settings.dof;
+      if (dof.enabled !== longLens) {
+        dof.enabled = longLens;
+        dof.aperture = 0.0009;
+        dof.maxblur = 0.007;
+      }
+    }
+    // `rig.focusDistance` is the live subject distance (documented read-back).
+    // A rig-driven DOF shot has to track it every frame or the subject drifts out
+    // of focus as it closes on the camera; `postfx.render` re-derives the circle
+    // of confusion from `settings.dof.focus` on every frame, so this is enough.
+    if (this.postfx.settings.dof.enabled && !this._staticCam && this.rig.focusDistance > 0.1) {
+      this.postfx.settings.dof.focus = this.rig.focusDistance;
+    }
+
     // Point sprites are sized in metres, so they must track the live FOV.
     this.particles.setViewport(this.renderer.domElement.height / this.renderer.getPixelRatio(), this.camera.fov);
+    // `project()` below and the shadow cascade fit both read matrixWorldInverse.
+    // three only refreshes that during render, so without this the sun flare and
+    // the cascades are a frame behind the camera they belong to.
+    this.camera.updateMatrixWorld(true);
+
+    this.lighting.update(dt, player.position);
+
+    // --- camera motion --------------------------------------------------------
+    // A hard cut (tv tower change, restage, rig.snap) teleports the camera. Both
+    // the TAA history and the motion-blur velocity buffer describe the OLD view,
+    // so carrying them across the cut ghosts one frame of the previous shot into
+    // the new one. Detect the teleport from the camera's own displacement.
+    const camMove = _camVel.subVectors(this.camera.position, this._prevCamPos).length();
+    const cut = this._camCut || camMove > Math.max(6, player.speed * dt * 6);
+    this._prevCamPos.copy(this.camera.position);
+    this._camCut = false;
+    if (cut) {
+      this.postfx.resetHistory();
+      _camVel.set(0, 0, 0);
+    } else {
+      _camVel.divideScalar(Math.max(dt, 1e-4));
+    }
 
     // Fog + sun-flare follow the sky.
     const sunUp = clamp(this.sky.sunDirection.y, 0, 1);
     this.scene.fog.color.copy(this.sky.skyColour()).multiplyScalar(1.15);
     this.scene.fog.density = 0.00030 + (1 - sunUp) * 0.00035 + this.weather.rain * 0.0020;
 
-    const sunWorld = this.sky.sunDirection.clone().multiplyScalar(3000).add(this.camera.position);
+    const fwd = this.camera.getWorldDirection(_fwd);
+    const sunWorld = _tmp.copy(this.sky.sunDirection).multiplyScalar(3000).add(this.camera.position);
     const ndc = sunWorld.project(this.camera);
     const inFront = ndc.z < 1 && Math.abs(ndc.x) < 1.4 && Math.abs(ndc.y) < 1.4;
-    const facing = this.sky.sunDirection.dot(this.camera.getWorldDirection(new THREE.Vector3()));
+    const facing = this.sky.sunDirection.dot(fwd);
     this.postfx.setSunScreen(ndc.x * 0.5 + 0.5, ndc.y * 0.5 + 0.5,
       inFront && facing > 0.1 ? clamp(facing, 0, 1) * clamp(sunUp * 3, 0, 1) : 0);
 
-    this.postfx.setMotionBlur(clamp(player.speed / 95, 0, 1) * (this.rig.mode === 'cockpit' ? 1.25 : 1));
+    // MOTION BLUR FOLLOWS THE CAMERA, NOT THE CAR.
+    //
+    // The radial term in `postfx`'s motion pass smears the WHOLE frame away
+    // from a vanishing point; it is there to sell the speed of a camera that is
+    // itself travelling. Driving it off `player.speed` meant a static trackside
+    // tower or an elevated establishing shot got full-strength smear applied to
+    // the barriers, the grandstands and the skyline while the camera sat still —
+    // `tv` and `wide` came out looking like a photograph of a photograph. The
+    // cars' own streaks come from the velocity buffer and need no help.
+    //
+    // So: measure the camera's forward ground speed and use that. Chase and
+    // cockpit still get the full effect (the camera really is doing 300 km/h),
+    // tv/hero/wide get essentially none, and the vanishing point is put where
+    // the camera is actually going instead of assuming the middle of the frame.
+    const along = Math.max(0, _camVel.dot(fwd));
+    // SHUTTER ANGLE BELONGS TO THE LENS, NOT TO THE CAR.
+    //
+    // Killing the radial term for the world-feed cameras was only half the fix.
+    // The velocity buffer still blurs whatever moves across the frame, and a long
+    // lens panning with a car at 100 m/s moves the ENTIRE background across the
+    // frame — so at a 0.42 shutter and a 14 px ceiling the `tv` and `wide` frames
+    // came out uniformly smeared, barriers, fence, skyline and cars alike. A real
+    // world-feed camera runs about 1/500 s: the pan is crisp and only the wheels
+    // and the sparks streak. Onboard footage is the opposite — a long shutter is
+    // most of what sells the speed.
+    const onboard = ONBOARD_MODES.has(this.rig.mode);
+    this.postfx.setShutter(onboard ? 0.42 : 0.11, onboard ? 13 : 5);
+    this.postfx.setMotionBlur(clamp(along / 105, 0, 1) * (this.rig.mode === 'cockpit' ? 1.15 : 0.85));
+    if (along > 2) {
+      const vp = _tmp.copy(this.camera.position).addScaledVector(_camVel, 400 / along).project(this.camera);
+      this.postfx.setBlurCenter(clamp(vp.x, -1.6, 1.6) * 0.5 + 0.5, clamp(vp.y, -1.6, 1.6) * 0.5 + 0.5);
+    } else {
+      this.postfx.setBlurCenter(0.5, 0.5);
+    }
 
     // HUD.
     if (this.hud.visible) {
@@ -384,8 +512,14 @@ export class Engine {
     const loop = (now) => {
       if (!this.running) return;
       this._raf = requestAnimationFrame(loop);
+      // rAF hands us a `now` on the frame clock, but `lastTime` was seeded from
+      // performance.now() at start(); on the first frame after a resume the two
+      // can disagree by a whole frame and produce a NEGATIVE dt — which then
+      // averaged out to a negative `stats.fps`, the number the debug HUD and
+      // every perf probe read. Clamp to a sane frame window.
       let dt = (now - this.lastTime) / 1000;
       this.lastTime = now;
+      if (!(dt > 0)) dt = FIXED_DT;
       if (dt > 0.25) dt = 0.25;
 
       this._fpsSamples.push(dt);
@@ -432,10 +566,12 @@ export class Engine {
   /** Advance the sim by exactly one fixed step and render one frame. */
   renderFrame(i) {
     if (!this.frozen) this.step(FIXED_DT);
+    // `updateVisuals` applies `_staticCam` itself (see the note there), so the
+    // whole camera-derived chain agrees with the camera we are about to render.
     this.updateVisuals(FIXED_DT);
-    if (this.captureShot) this._applyShotCamera(i ?? 0);
     this.render(FIXED_DT);
     this.frame++;
+    void i;
   }
 
   /** Await pending PMREM work and force shader compilation. */
@@ -467,6 +603,12 @@ export class Engine {
     this.frame = 0;
     this.simTime = 0;
     this._staticCam = null;
+    // A capture restages the field and teleports the camera: drop the temporal
+    // history and every live particle, or the first frames of one shot carry the
+    // tail of the previous one.
+    this._camCut = true;
+    this.postfx.resetHistory();
+    this.particles.reset();
 
     const c = this.circuit;
     const P = this.player.vehicle;
@@ -479,14 +621,28 @@ export class Engine {
      * has depth) and the rest strung out behind, all at racing pace.
      */
     const put = (s, lateral, speed) => {
-      const AHEAD = [16, 30, 48];
+      const AHEAD = [17, 33, 54];
+      // KEEP THE FIELD ON THE ROAD. A fixed +-1.6 m offset from the racing line
+      // puts a car on the kerb wherever the line runs near the edge (the line
+      // reaches +-5 m on a 7.6 m half-width), which is exactly where every
+      // capture stages them. Parked on a kerb, the FX layer sees `kerbBand` for
+      // twenty cars at once and turns the corner into a firework display, and
+      // the physics is fighting for grip it does not have. Offset TOWARD the
+      // centre of the road and clamp well inside the white line.
+      const lane = (at, side) => {
+        const line = c.racingLineOffset(at);
+        const room = Math.max(0, c.halfWidth - 1.5);
+        const off = side * 1.7 * (Math.abs(line) > room * 0.55 ? -Math.sign(line) * side : 1);
+        return clamp(line + off, -room, room);
+      };
       this.field.cars.forEach((car, i) => {
         let off;
         if (i === 0) off = 0;
         else if (i <= AHEAD.length) off = AHEAD[i - 1];
-        else off = -(11 + (i - AHEAD.length) * 8.5);
+        // ~19 m at racing pace is ~0.22 s — a close but readable timing tower.
+        else off = -(14 + (i - AHEAD.length) * 19);
         const at = c.wrapS(s + off);
-        const lat = i === 0 ? lateral : c.racingLineOffset(at) + ((i % 2) ? 1.6 : -1.6);
+        const lat = i === 0 ? lateral : lane(at, (i % 2) ? 1 : -1);
         car.vehicle.reset({ s: at, lateral: lat, speed: i === 0 ? (speed ?? paceAt(at)) : paceAt(at) });
       });
       void P;
@@ -534,6 +690,12 @@ export class Engine {
       case 'tv':
         put(lead(c.wrapS(CORNER_S - 20)), c.racingLineOffset(lead(c.wrapS(CORNER_S - 20))));
         this.rig.setMode('tv');
+        // See the note in `updateVisuals`: a world feed is a long lens wide open,
+        // and the shallow depth of field is what turns the foreground catch fence
+        // from a hard black lattice into the grey veil a photograph shows.
+        this.postfx.settings.dof.enabled = true;
+        this.postfx.settings.dof.aperture = 0.0009;
+        this.postfx.settings.dof.maxblur = 0.007;
         break;
 
       case 'beauty': {
@@ -627,12 +789,18 @@ export class Engine {
     this._applyShotCamera(frameIndex);
     this.rig.snap();
     this.rig.update(FIXED_DT);
+    // The rig knows its own subject distance; a rig-driven DOF shot should focus
+    // there rather than on a hard-coded number that drifts when the camera moves.
+    if (!this._staticCam && this.postfx.settings.dof.enabled && this.rig.focusDistance > 0.1) {
+      this.postfx.settings.dof.focus = this.rig.focusDistance;
+      this.postfx.applySettings();
+    }
     this.field.syncModels();
     await this.settle();
     return true;
   }
 
-  _applyShotCamera() {
+  _applyShotCamera(_frameIndex = 0) {
     if (!this._staticCam) return;
     const { position, lookAt, fov } = this._staticCam;
     this.camera.position.copy(position);

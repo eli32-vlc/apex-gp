@@ -1096,7 +1096,9 @@ export class HUD {
             kind: session ? 'fastest' : 'pb',
             title: session ? 'FASTEST LAP' : 'PERSONAL BEST',
             value: formatLapTime(last),
-            sub: race.fastestLap?.code ?? race.playerCode ?? '',
+            // A PERSONAL BEST card is about the player, so it must never borrow
+            // the fastest-lap holder's code.
+            sub: (session ? race.fastestLap?.code : null) ?? race.playerCode ?? '',
             colour: session ? C.purple : C.green,
             life: session ? 6 : 4.5,
           });

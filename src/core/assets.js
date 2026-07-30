@@ -187,7 +187,12 @@ export function mergeGeometries(list) {
   let indexOffset = 0;
   const positions = [], normals = [], uvs = [], indices = [];
   for (const g of list) {
-    const gg = g.index ? g : g.toNonIndexed();
+    // Both branches below already handle an indexed AND a non-indexed source,
+    // so nothing needs converting. The old `g.index ? g : g.toNonIndexed()`
+    // had the test inverted: it de-indexed the geometries that were ALREADY
+    // non-indexed, which cloned every attribute for nothing and made three
+    // log "BufferGeometry is already non-indexed" once per merged part.
+    const gg = g;
     const pos = gg.getAttribute('position');
     const nor = gg.getAttribute('normal');
     const uv = gg.getAttribute('uv');

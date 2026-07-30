@@ -206,6 +206,9 @@ attribute float aAlpha;
 uniform float uPixelScale;   // drawingBufferHeight / (2 tan(fov/2))
 uniform float uStretch;      // seconds of velocity the streak spans (0 = round)
 uniform vec2  uHalfRes;
+uniform vec3  uCamVel;       // world m/s of the camera itself
+uniform float uCamRel;       // 1 = streak along APPARENT motion, 0 = world motion
+uniform float uMaxStreak;    // pixel cap on the streak (also caps sprite fill)
 
 varying float vLife;
 varying vec3  vColour;
@@ -230,32 +233,41 @@ void main() {
     return;
   }
 
-  vec3 wp = position;
   float lenPx = 0.0;
   vec2 dir = vec2( 0.0, 1.0 );
 
 #ifdef STRETCH
-  // Project head and tail separately: the streak follows the true screen-space
-  // motion, so it foreshortens correctly when the particle flies at the camera.
+  // Streak along APPARENT motion, not world motion. A shutter smear is the path
+  // the particle traced across the SENSOR, so the velocity that matters is
+  // relative to the camera. Plank sparks leave the car at ~0.6x its speed, which
+  // is forward in the world: streaked along that, a chase camera sees them
+  // foreshortened to dots pointing away. Streaked along (particle - camera) they
+  // trail behind the car exactly as they do in a broadcast shot, and a STATIC
+  // trackside camera (uCamVel = 0) is unaffected.
+  vec3 sVel = aVel - uCamVel * uCamRel;
   vec4 mvH = modelViewMatrix * vec4( position, 1.0 );
-  vec4 mvT = modelViewMatrix * vec4( position - aVel * uStretch, 1.0 );
+  vec4 mvT = modelViewMatrix * vec4( position - sVel * uStretch, 1.0 );
   vec4 cH = projectionMatrix * mvH;
   vec4 cT = projectionMatrix * mvT;
   vec2 d = ( cH.xy / max( cH.w, 1e-4 ) - cT.xy / max( cT.w, 1e-4 ) ) * uHalfRes;
-  lenPx = min( length( d ), 260.0 );
+  lenPx = min( length( d ), uMaxStreak );
   if ( lenPx > 0.75 ) dir = d / lenPx; else lenPx = 0.0;
-  wp = position - aVel * ( uStretch * 0.5 );
 #endif
 
-  vec4 mv = modelViewMatrix * vec4( wp, 1.0 );
+  // The sprite stays centred on the particle's TRUE position and the capsule is
+  // ONE-SIDED inside it (see FRAG). Centring the sprite on the middle of the
+  // streak instead — position - sVel * stretch * 0.5, which is what this did —
+  // pushes a ground-skimming spark BELOW the tarmac as soon as the apparent
+  // velocity points downward, and the depth test then eats the whole streak.
+  vec4 mv = modelViewMatrix * vec4( position, 1.0 );
   vViewZ = -mv.z;
   gl_Position = projectionMatrix * mv;
 
   float px = aSize * uPixelScale / max( -mv.z, 0.35 );
 #ifdef STRETCH
-  px += lenPx;
+  px += lenPx * 2.0;
 #endif
-  vSizePx = clamp( px, 1.0, 1500.0 );
+  vSizePx = clamp( px, 1.0, 1024.0 );
   vLenPx = lenPx;
   vDir = dir;
   gl_PointSize = vSizePx;
@@ -320,14 +332,17 @@ void main() {
   vec2 p = q * vSizePx;
   float along  = dot( p, vDir );
   float across = dot( p, vec2( -vDir.y, vDir.x ) );
-  float L = vLenPx * 0.5;
-  float t = clamp( along, -L, L );
+  // ONE-SIDED capsule: the head sits at the sprite centre (= the particle's real
+  // world position) and the tail runs back along -vDir, which is where the
+  // particle actually WAS during the shutter. vDir points tail -> head.
+  float L = vLenPx;
+  float t = clamp( along, -L, 0.0 );
   float dist = length( vec2( along - t, across ) );
-  float R = max( 0.75, ( vSizePx - vLenPx ) * 0.5 );
+  float R = max( 0.75, ( vSizePx - 2.0 * vLenPx ) * 0.5 );
   float core = clamp( 1.0 - dist / R, 0.0, 1.0 );
   // Head bright, tail thin: a real streak, not a smear.
-  float head = clamp( along / max( L, 1.0 ) * 0.5 + 0.5, 0.0, 1.0 );
-  alpha = pow( core, 1.6 ) * mix( 0.06, 1.0, head * head );
+  float head = clamp( 1.0 + along / max( L, 1.0 ), 0.0, 1.0 );
+  alpha = pow( core, 1.6 ) * mix( 0.05, 1.0, head * head );
   albedo = vec3( 1.0 ) + vec3( 0.9, 0.45, 0.12 ) * pow( core, 8.0 ) * head;
   nz = sqrt( max( 0.0, 1.0 - min( 1.0, core ) ) );
 #else
@@ -481,6 +496,9 @@ class Pool {
         uPixelScale: { value: 900 },
         uStretch: { value: o.stretch ?? 0 },
         uHalfRes: { value: new THREE.Vector2(800, 450) },
+        uCamVel: { value: new THREE.Vector3() },
+        uCamRel: { value: o.camRel ?? 0 },
+        uMaxStreak: { value: o.maxStreak ?? 120 },
         uFadeIn: { value: o.fadeIn ?? 0.10 },
         uFadeOut: { value: o.fadeOut ?? 0.45 },
         uOpacity: { value: o.opacity ?? 1 },
@@ -652,6 +670,18 @@ class Pool {
 const _p = new THREE.Vector3();
 const _v = new THREE.Vector3();
 const _q = new THREE.Vector3();
+// ALIASING. Callers legitimately pass `_p` / `_v` straight into an emitter (that
+// is the whole point of module-level scratch — no per-frame allocation), so an
+// emitter must never write its per-particle jitter into the vectors it is still
+// reading its ORIGIN from. It used to: `_p.set( j(pos.x), pos.y + rng*0.03, ...)`
+// with `pos === _p` reads the PREVIOUS particle's jittered value, so x/z random-
+// walk and y — which has no zero-mean term — climbs monotonically by up to
+// 0.03 m PER PARTICLE. At 50 sparks in one frame that lifted the tail of the
+// burst almost a metre off the ground: the "detached cluster floating in mid-air"
+// in the chase shot. Every family was affected (smoke +0.14/particle, lockup
+// haze +0.5, debris +0.14). These two are the emitters' own write targets.
+const _sp = new THREE.Vector3();
+const _sv = new THREE.Vector3();
 const _fwd = new THREE.Vector3();
 const _rgt = new THREE.Vector3();
 const _cam = new THREE.Vector3();
@@ -721,8 +751,14 @@ export class Particles {
     });
 
     this.spark = new Pool(scene, {
-      count: o.maxSpark ?? 1100, map: puff, atlas: 2, blending: A, opacity: 1.0,
+      // POOL BUDGET. 20 cars scraping their planks at racing pace asked for
+      // ~5500 sparks/second against a 1100-slot ring at ~0.5 s of life: every
+      // spark was recycled after ~60 ms, so none of them ever got to arc, bounce
+      // or cool. One THREE.Points draw call and a 2600-element CPU loop is far
+      // cheaper than that trade.
+      count: o.maxSpark ?? 2600, map: puff, atlas: 2, blending: A, opacity: 1.0,
       fadeIn: 0.02, fadeOut: 0.55, soft: 0.06, stretch: 0.030, bounce: 0.34,
+      camRel: 1, maxStreak: 150,
       defines: ['STRETCH', 'EMBER', 'SOFT', 'ADDITIVE'], renderOrder: 22,
     });
 
@@ -741,7 +777,7 @@ export class Particles {
 
     this.wind = new Pool(scene, {
       count: o.maxWind ?? 420, map: puff, atlas: 2, blending: A, opacity: 0.0,
-      fadeIn: 0.14, fadeOut: 0.30, soft: 0.6, stretch: 0.055,
+      fadeIn: 0.14, fadeOut: 0.30, soft: 0.6, stretch: 0.055, maxStreak: 70,
       defines: ['STRETCH', 'SOFT', 'ADDITIVE'], renderOrder: 22,
     });
 
@@ -755,6 +791,9 @@ export class Particles {
     this._shimmerAcc = 0;
     this._windAcc = 0;
     this._refractOK = false;
+    this._camVel = new THREE.Vector3();
+    this._camPrev = new THREE.Vector3();
+    this._camPrevValid = false;
 
     /** Grading knobs — how much sun/ambient a puff receives vs a solid surface. */
     this.sunScale = o.sunScale ?? 0.34;
@@ -833,9 +872,9 @@ export class Particles {
     const scale = o.scale ?? 1;
     for (let i = 0; i < n; i++) {
       const r = this.rng();
-      _p.set(this._j(pos.x, 0.34), pos.y + r * 0.14, this._j(pos.z, 0.34));
-      _v.set(this._j(vel.x, 3.0), (o.rise ?? 1.0) * (0.7 + this.rng() * 1.5), this._j(vel.z, 3.0));
-      this.smoke.spawn(_p, _v, {
+      _sp.set(this._j(pos.x, 0.34), pos.y + r * 0.14, this._j(pos.z, 0.34));
+      _sv.set(this._j(vel.x, 3.0), (o.rise ?? 1.0) * (0.7 + this.rng() * 1.5), this._j(vel.z, 3.0));
+      this.smoke.spawn(_sp, _sv, {
         size: (0.15 + this.rng() * 0.16) * scale,
         grow: (1.5 + this.rng() * 1.2) * scale,
         lifetime: (1.3 + this.rng() * 1.5) * (0.6 + density * 0.7),
@@ -854,9 +893,9 @@ export class Particles {
   emitLockupHaze(pos, amount, o = {}) {
     const n = this._count(amount);
     for (let i = 0; i < n; i++) {
-      _p.set(this._j(pos.x, 1.0), pos.y + 0.12 + this.rng() * 0.5, this._j(pos.z, 1.0));
-      _v.set(this._j(0, 1.1), 0.30 + this.rng() * 0.55, this._j(0, 1.1));
-      this.smoke.spawn(_p, _v, {
+      _sp.set(this._j(pos.x, 1.0), pos.y + 0.12 + this.rng() * 0.5, this._j(pos.z, 1.0));
+      _sv.set(this._j(0, 1.1), 0.30 + this.rng() * 0.55, this._j(0, 1.1));
+      this.smoke.spawn(_sp, _sv, {
         size: 0.45 + this.rng() * 0.55,
         grow: 1.3 + this.rng() * 1.0,
         lifetime: 4.5 + this.rng() * 4.0,
@@ -867,17 +906,24 @@ export class Particles {
     }
   }
 
-  /** Dirt lifted off a surface. `opts.surface` selects the colour. */
+  /**
+   * Dirt lifted off a surface. `opts.surface` selects the colour; `size`, `grow`
+   * and `lifetime` scale the plume (a run-off excursion throws a real cloud, the
+   * film off a clean lap must not).
+   */
   emitDust(pos, vel, amount, o = {}) {
     const n = this._count(amount);
     const col = o.colour ?? SURFACE_DUST[o.surface ?? 'runoff'];
+    const size = o.size ?? 0.14;
+    const grow = o.grow ?? 1.2;
+    const life = o.lifetime ?? 1.4;
     for (let i = 0; i < n; i++) {
-      _p.set(this._j(pos.x, 0.42), pos.y + this.rng() * 0.12, this._j(pos.z, 0.42));
-      _v.set(this._j(vel.x, 3.6), 1.0 + this.rng() * 2.4, this._j(vel.z, 3.6));
-      this.dust.spawn(_p, _v, {
-        size: 0.14 + this.rng() * 0.22,
-        grow: 1.2 + this.rng() * 1.1,
-        lifetime: 1.4 + this.rng() * 1.5,
+      _sp.set(this._j(pos.x, 0.42), pos.y + this.rng() * 0.12, this._j(pos.z, 0.42));
+      _sv.set(this._j(vel.x, 3.6), 1.0 + this.rng() * 2.4, this._j(vel.z, 3.6));
+      this.dust.spawn(_sp, _sv, {
+        size: size + this.rng() * size * 1.55,
+        grow: grow * (1 + this.rng() * 0.9),
+        lifetime: life * (1 + this.rng() * 1.05),
         colour: col,
         alpha: (0.24 + this.rng() * 0.20) * (o.density ?? 1),
         seed: this.rng(), drag: 1.5, gravity: -0.9,
@@ -885,21 +931,43 @@ export class Particles {
     }
   }
 
-  /** Titanium plank / kerb sparks: stretched, black-body cooled, bouncing. */
+  /**
+   * Titanium plank / kerb sparks: stretched, black-body cooled, bouncing.
+   *
+   * `vel` is the WORLD velocity the particles are launched with — for plank
+   * sparks that is a fraction of the car's own velocity, because a scraped chip
+   * of titanium leaves the plank moving with the car and then air-brakes. It is
+   * NOT a relative velocity: getting that wrong is what made the streaks fly
+   * backwards through the world instead of trailing the car.
+   *
+   * `o.tangent` (unit, the direction of travel) biases the launch cone so the
+   * lateral scatter is across the direction of travel and the vertical kick is
+   * small — a plank scrape throws a flat fan, not a fountain.
+   */
   emitSparks(pos, vel, amount, o = {}) {
     const n = this._count(amount);
     const floor = o.floor ?? pos.y;
+    const spread = o.spread ?? 6.0;
+    const rise = o.rise ?? 3.0;
+    // Across-track axis: perpendicular to travel, in the ground plane.
+    let ax = 1, az = 0;
+    if (o.tangent) {
+      ax = o.tangent.z; az = -o.tangent.x;
+      const m = Math.hypot(ax, az) || 1;
+      ax /= m; az /= m;
+    }
     for (let i = 0; i < n; i++) {
-      _p.set(this._j(pos.x, 0.16), pos.y + this.rng() * 0.03, this._j(pos.z, 0.16));
-      const spread = o.spread ?? 5.5;
-      _v.set(this._j(vel.x, spread), 0.9 + this.rng() * 3.4, this._j(vel.z, spread));
-      this.spark.spawn(_p, _v, {
-        size: 0.014 + this.rng() * 0.016,
+      const across = (this.rng() - 0.5) * (o.jitter ?? 0.30);
+      _sp.set(pos.x + ax * across, pos.y + this.rng() * 0.02, pos.z + az * across);
+      const s = (this.rng() - 0.5) * spread;
+      _sv.set(vel.x + ax * s, this.rng() * rise, vel.z + az * s);
+      this.spark.spawn(_sp, _sv, {
+        size: 0.020 + this.rng() * 0.030,
         grow: -0.004,
-        lifetime: 0.45 + this.rng() * 0.65,
+        lifetime: 0.34 + this.rng() * 0.46,
         colour: o.colour ?? [1, 1, 1],
         alpha: 0.75 + this.rng() * 0.25,
-        seed: this.rng(), drag: 0.30, gravity: -15.5, floor,
+        seed: this.rng(), drag: o.drag ?? 0.85, gravity: -13.0, floor,
       });
     }
   }
@@ -908,9 +976,9 @@ export class Particles {
   emitSpray(pos, vel, amount, o = {}) {
     const n = this._count(amount);
     for (let i = 0; i < n; i++) {
-      _p.set(this._j(pos.x, 0.30), pos.y + 0.08, this._j(pos.z, 0.30));
-      _v.set(this._j(vel.x, 4.5), 1.6 + this.rng() * 3.6, this._j(vel.z, 4.5));
-      this.spray.spawn(_p, _v, {
+      _sp.set(this._j(pos.x, 0.30), pos.y + 0.08, this._j(pos.z, 0.30));
+      _sv.set(this._j(vel.x, 4.5), 1.6 + this.rng() * 3.6, this._j(vel.z, 4.5));
+      this.spray.spawn(_sp, _sv, {
         size: 0.16 + this.rng() * 0.26,
         grow: 1.5 + this.rng() * 1.1,
         lifetime: 0.75 + this.rng() * 0.85,
@@ -926,9 +994,9 @@ export class Particles {
     const n = this._count(amount);
     const floor = o.floor ?? pos.y;
     for (let i = 0; i < n; i++) {
-      _p.set(this._j(pos.x, o.jitter ?? 0.25), pos.y + 0.04 + this.rng() * 0.1, this._j(pos.z, o.jitter ?? 0.25));
-      _v.set(this._j(vel.x, o.spread ?? 5), (o.rise ?? 2.5) + this.rng() * 3.5, this._j(vel.z, o.spread ?? 5));
-      this.debris.spawn(_p, _v, {
+      _sp.set(this._j(pos.x, o.jitter ?? 0.25), pos.y + 0.04 + this.rng() * 0.1, this._j(pos.z, o.jitter ?? 0.25));
+      _sv.set(this._j(vel.x, o.spread ?? 5), (o.rise ?? 2.5) + this.rng() * 3.5, this._j(vel.z, o.spread ?? 5));
+      this.debris.spawn(_sp, _sv, {
         size: (o.size ?? 0.030) * (0.6 + this.rng() * 0.9),
         grow: 0,
         lifetime: o.lifetime ?? (1.4 + this.rng() * 1.6),
@@ -952,9 +1020,9 @@ export class Particles {
     const n = this._count(amount);
     const floor = o.floor ?? pos.y;
     for (let i = 0; i < n; i++) {
-      _p.set(this._j(pos.x, 0.35), pos.y + 0.2 + this.rng() * 0.4, this._j(pos.z, 0.35));
-      _v.set(this._j(vel.x, 8), 1.5 + this.rng() * 5.5, this._j(vel.z, 8));
-      this.debris.spawn(_p, _v, {
+      _sp.set(this._j(pos.x, 0.35), pos.y + 0.2 + this.rng() * 0.4, this._j(pos.z, 0.35));
+      _sv.set(this._j(vel.x, 8), 1.5 + this.rng() * 5.5, this._j(vel.z, 8));
+      this.debris.spawn(_sp, _sv, {
         size: 0.055 + this.rng() * 0.075,
         grow: 0,
         lifetime: 2.6 + this.rng() * 2.2,
@@ -979,9 +1047,9 @@ export class Particles {
     if (!this._refractOK) return;
     const n = this._count(amount);
     for (let i = 0; i < n; i++) {
-      _p.set(this._j(pos.x, o.jitter ?? 0.18), pos.y + this.rng() * 0.12, this._j(pos.z, o.jitter ?? 0.18));
-      _v.set(this._j(vel.x, 1.6), (o.rise ?? 1.2) + this.rng() * 1.0, this._j(vel.z, 1.6));
-      this.haze.spawn(_p, _v, {
+      _sp.set(this._j(pos.x, o.jitter ?? 0.18), pos.y + this.rng() * 0.12, this._j(pos.z, o.jitter ?? 0.18));
+      _sv.set(this._j(vel.x, 1.6), (o.rise ?? 1.2) + this.rng() * 1.0, this._j(vel.z, 1.6));
+      this.haze.spawn(_sp, _sv, {
         size: o.size ?? (0.16 + this.rng() * 0.20),
         grow: o.grow ?? 0.55,
         lifetime: o.lifetime ?? (0.7 + this.rng() * 0.7),
@@ -1080,8 +1148,20 @@ export class Particles {
           }
         }
         // Even a clean fast lap lifts a fine film of dust and rubber dust.
+        //
+        // BUDGET. This is the only emitter that fires on EVERY car on EVERY
+        // frame, so its rate sets the floor of the whole FX budget. At
+        // `speed * 0.020` it was 1.7 puffs per rear tyre per frame — 3.4 per car,
+        // ~1300/s across a close-quarters field — against a 1400-deep pool with a
+        // 1.4-2.9 s lifetime. The pool sat permanently at 1400/1400, so (a) every
+        // lockup, gravel excursion and kerb strike had nothing left to spawn into,
+        // and (b) 1400 sprites that grow to ~2 m radius covered the whole corner
+        // in a pale haze that read as smoke lying on a dry track. A film of dust
+        // is a hint, not a smoke screen: a tenth of the rate and a short life.
         if (speed > 30 && lod > 0.4) {
-          this.emitDust(_p, _v, speed * 0.020 * lod * dt * 60, { surface: 'track', density: 0.35 });
+          this.emitDust(_p, _v, speed * 0.0022 * lod * dt * 60, {
+            surface: 'track', density: 0.30, grow: 0.55, lifetime: 0.75, size: 0.10,
+          });
         }
       } else {
         const off = speed * (surface === 'gravel' ? 0.55 : 0.34) * lod * dt * 60;
@@ -1140,22 +1220,44 @@ export class Particles {
     const compR = (v.suspension[2] + v.suspension[3]) * 0.5;
     const load = Math.max(compF, compR);
     const aero = clamp((speed - 38) / 45, 0, 1);
-    let sparkRate = clamp((load - 0.014) * 900, 0, 26) * aero;
+    // RATE IS PER FRAME, PER CAR. A plank scrape is a scatter of chips, so ~1-4
+    // per frame per car is already a continuous stream on screen; 12 + 16 was a
+    // welding torch, and with twenty cars in frame it filled a 2600-deep pool
+    // three times a second. `st.kerb` also has to DECAY faster than it builds,
+    // or a car that clips one apex keeps sparking down the following straight.
+    let sparkRate = clamp((load - 0.014) * 900, 0, 3.4) * aero;
     if (kerbBand) {
-      st.kerb = Math.min(1, st.kerb + dt * 6);
-      sparkRate += st.kerb * 30 * clamp((speed - 22) / 30, 0, 1);
+      st.kerb = Math.min(1, st.kerb + dt * 7);
+      sparkRate += st.kerb * 4.5 * clamp((speed - 22) / 30, 0, 1);
     } else {
-      st.kerb = Math.max(0, st.kerb - dt * 4);
+      st.kerb = Math.max(0, st.kerb - dt * 9);
     }
     if (sparkRate > 0.02) {
-      // Under the plank, roughly mid-floor, trailing to the rear.
-      _p.copy(v.position).addScaledVector(_fwd, -(0.4 + this.rng() * 1.9))
-        .addScaledVector(_rgt, (this.rng() - 0.5) * 0.55);
-      _p.y += 0.035;
-      _v.copy(_fwd).multiplyScalar(-speed * 0.55);
+      // ATTACHMENT. The skid plank is a strip of titanium on the floor
+      // centreline; contact happens where it touches the TARMAC, so the emitter
+      // sits on the road surface under the floor, not at the body origin.
+      // Longitudinally it is the rear half of the floor that grounds first, so
+      // 0.25-1.9 m behind the origin (which sits under the CG).
+      _p.copy(v.position).addScaledVector(_fwd, -(0.25 + this.rng() * 1.65));
+      _p.y = groundY + 0.012;
+      // VELOCITY BASIS. A chip scraped off the plank leaves it moving with the
+      // car and then air-brakes, so its WORLD velocity is a fraction of the
+      // car's own — forward, decaying — and it therefore trails away BEHIND the
+      // car in the car's frame. The old code launched it at -0.55 * speed along
+      // forward: backwards through the world at 48 m/s, i.e. 1.55x the car's
+      // speed rearward, which is what made the streaks shoot off the car
+      // instead of trailing it.
+      _v.copy(_fwd).multiplyScalar(v.u * 0.62).addScaledVector(_rgt, v.v * 0.62);
       this.emitSparks(_p, _v, sparkRate * lod * dt * 60, {
-        floor: groundY + 0.015,
-        spread: 3.0 + (kerbBand ? 4.0 : 0),
+        floor: groundY + 0.012,
+        tangent: _fwd,
+        // A plank scrape throws chips ALONG the floor, not out to the side: a
+        // 5.5 m/s lateral fan over a 0.5 s life put sparks nearly three metres
+        // wide of the car and read as pyrotechnics rather than as titanium on
+        // tarmac. A kerb strike genuinely does spray wider, hence the bonus.
+        spread: 2.4 + (kerbBand ? 3.6 : 0),
+        rise: kerbBand ? 3.4 : 1.9,
+        jitter: 0.30,
       });
       if (kerbBand && this.rng() < 8 * dt) {
         this.emitDust(_p, _v, 2, { surface: 'kerb', density: 0.5 });
@@ -1267,9 +1369,27 @@ export class Particles {
     return this;
   }
 
+  /**
+   * Finite-difference the camera's own world velocity. Streak-rendered families
+   * need it to smear along apparent rather than world motion; a cut, a reset or
+   * a capture restage teleports the rig, so anything superluminal is discarded.
+   */
+  _trackCamera(dt) {
+    if (!this.camera || dt <= 1e-5) return;
+    this.camera.getWorldPosition(_cam);
+    if (this._camPrevValid) {
+      _q.subVectors(_cam, this._camPrev).divideScalar(dt);
+      if (_q.lengthSq() > 4e4) _q.set(0, 0, 0);     // > 200 m/s: a teleport
+      this._camVel.lerp(_q, 0.5);                    // one-pole smoothing
+    }
+    this._camPrev.copy(_cam);
+    this._camPrevValid = true;
+  }
+
   update(dt) {
     this._teleport = false;
     this.time += dt;
+    this._trackCamera(dt);
     this._ambient(dt);
     this._syncLighting();
 
@@ -1336,6 +1456,7 @@ export class Particles {
         u.uFogDensity.value = 0;
       }
       u.uTime.value = this.time;
+      u.uCamVel.value.copy(this._camVel);
       u.uDepth.value = depth;
       u.uSoftOn.value = depth ? 1 : 0;
       if (res) {

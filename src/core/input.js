@@ -53,14 +53,28 @@ export class Input {
     this.actions = { shiftUp: false, shiftDown: false, camera: false, reset: false, pause: false, drsToggle: false };
     this._listeners = new Map();
     this._prevKeys = new Set();
+    /**
+     * Codes that went DOWN since the last `update()`, latched by the DOM handler.
+     *
+     * Edge detection cannot live purely in `update()`. `_pressed()` diffs `keys`
+     * against `_prevKeys`, both sampled inside `update()`, and `update()` only
+     * runs on a FIXED 1/60 simulation step — so on any display faster than 60 Hz
+     * there are render frames with no step at all, and a keydown/keyup pair that
+     * completes between two steps was never visible to the diff. Measured before
+     * this: eight taps of C advanced the camera four times, and every other
+     * gearshift, DRS press and reset was silently swallowed. Latching at the event
+     * makes a tap impossible to miss regardless of frame rate.
+     */
+    this._tapped = new Set();
 
     this._onKeyDown = (e) => {
       if (!this.enabled) return;
+      if (!this.keys.has(e.code)) this._tapped.add(e.code);
       this.keys.add(e.code);
       if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
     };
     this._onKeyUp = (e) => { this.keys.delete(e.code); };
-    this._onBlur = () => this.keys.clear();
+    this._onBlur = () => { this.keys.clear(); this._tapped.clear(); };
 
     target.addEventListener('keydown', this._onKeyDown);
     target.addEventListener('keyup', this._onKeyUp);
@@ -74,7 +88,9 @@ export class Input {
 
   _pressed(action) {
     const codes = KEYMAP[action] ?? [action];
-    return codes.some((c) => this.keys.has(c) && !this._prevKeys.has(c));
+    // `_tapped` catches presses that began AND ended between two fixed steps;
+    // the `_prevKeys` diff still catches a key that is being held down.
+    return codes.some((c) => this._tapped.has(c) || (this.keys.has(c) && !this._prevKeys.has(c)));
   }
 
   /** Register a callback for an edge-triggered action name. */
@@ -119,6 +135,9 @@ export class Input {
     if (this.virtual) {
       Object.assign(s, this.virtual);
       for (const k of Object.keys(this.actions)) this.actions[k] = false;
+      // Drop latched taps too, or a key pressed during a capture fires the
+      // instant the game hands control back to the hardware.
+      this._tapped.clear();
       return s;
     }
 
@@ -170,6 +189,7 @@ export class Input {
     for (const [name, on] of Object.entries(this.actions)) if (on) this._emit(name);
 
     this._prevKeys = new Set(this.keys);
+    this._tapped.clear();
     return s;
   }
 

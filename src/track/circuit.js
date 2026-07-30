@@ -827,18 +827,38 @@ export class Circuit {
             sampledDiffuseColor.rgb *= mix( 1.0, 1.20, patchAmt );
             apexRough = mix( apexRough, 1.0, patchAmt * 0.35 );
 
-            // Tar snakes: near-black sealant, much glossier than the aggregate.
+            // Tar snakes: near-black sealant, glossier than the aggregate — but
+            // 0.42 is a near-mirror. On a horizontal plane seen at the grazing
+            // angles a track spends its screen area at, a 0.42 lobe hands the
+            // sealant the whole sky and each snake blows out to a bright white
+            // ribbon on dark tarmac. Sealant is smooth ASPHALT, not glass.
             float tar = clamp( det.r * 1.15, 0.0, 1.0 );
             sampledDiffuseColor.rgb = mix( sampledDiffuseColor.rgb, vec3( 0.020, 0.019, 0.019 ), tar * 0.86 );
-            apexRough = mix( apexRough, 0.42, tar * 0.9 );
+            apexRough = mix( apexRough, 0.68, tar * 0.9 );
             apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), tar * 0.7 );
 
-            // Laid-in rubber fills the voids: darker, smoother, glossier.
+            // Laid-in rubber fills the voids: darker, smoother, glossier. Same
+            // ceiling argument as the tar above — the racing line is a sheen, not
+            // a reflection.
             float rub = vWear.x;
-            apexRough = mix( apexRough, 0.44, rub * 0.85 );
+            apexRough = mix( apexRough, 0.66, rub * 0.85 );
             apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), rub * 0.55 );
-            // Marbles and dust off-line go the other way.
-            apexRough = mix( apexRough, 1.0, vWear.y * 0.55 );
+            // Marbles and dust off-line go the other way. This is where the
+            // on-line/off-line contrast now lives, since the albedo term that used
+            // to carry it read as paint.
+            apexRough = mix( apexRough, 1.0, vWear.y * 0.80 );
+
+            // SPECULAR ANTI-ALIASING, DRY. weather.js does this in the wet
+            // branch and documents why; the dry surface needs it for the same
+            // reason. The bands above are metre-scale, and a long-lens broadcast
+            // camera views the road at 10-15 deg, which stretches one pixel's
+            // world footprint across the road by ~1/sin(depression). A smooth band
+            // integrated over that footprint hands back a single sky sample and
+            // reads as a painted line. Widening the lobe with the footprint keeps
+            // the sheen where it is resolved and folds it back into the aggregate
+            // where it is not.
+            vec2 apexFoot = fwidth( vWorld.xz );
+            apexRough = clamp( apexRough + clamp( length( apexFoot ) * 1.6, 0.0, 0.32 ), 0.0, 1.0 );
 
             sampledDiffuseColor.rgb *= uTint;
             diffuseColor *= sampledDiffuseColor;
@@ -906,13 +926,27 @@ export class Circuit {
         const dust = clamp(smoothstep(w * 0.52, w * 1.02, al) * (1 - core * 0.9), 0, 1);
         const shoulder = smoothstep(w, w + 1.0, al);
 
+        // TRACK-WEAR CONTRAST IS A NARROW BAND, NOT A PAINT JOB.
+        //
+        // `dust` and `shoulder` are both functions of |lat| while `core` follows
+        // the racing line, so their product is a pair of longitudinal bands whose
+        // inner edge snakes across the road wherever the line does. At the old
+        // gains (1.24 x 1.18 x 1.10 = 1.6x brighter than the racing surface) those
+        // bands stopped reading as a dusty, marbled outside line and started
+        // reading as WHITE PAINTED SQUIGGLES drawn over the corner — the single
+        // most artificial thing in the chase, cockpit, tv and front frames.
+        //
+        // A photograph of an off-line strip is maybe 8-12% lighter than the
+        // rubbered-in line and a lot DULLER; the contrast belongs in roughness
+        // (see `vWear.y` in the shader), not in albedo. Keep the sign of every
+        // term, cut the gains to what a camera actually records.
         let shade = 1.0;
-        shade *= lerp(1, 0.55, rub);
-        shade *= lerp(1, 1.24, dust);
-        shade *= lerp(1, 1.18, shoulder);
-        col[ci++] = clamp(shade * (1 + dust * 0.10), 0, 2);
-        col[ci++] = clamp(shade * (1 + dust * 0.02), 0, 2);
-        col[ci++] = clamp(shade * (1 - dust * 0.12) * (1 + rub * 0.05), 0, 2);
+        shade *= lerp(1, 0.64, rub);
+        shade *= lerp(1, 1.075, dust);
+        shade *= lerp(1, 1.055, shoulder);
+        col[ci++] = clamp(shade * (1 + dust * 0.035), 0, 2);
+        col[ci++] = clamp(shade * (1 + dust * 0.008), 0, 2);
+        col[ci++] = clamp(shade * (1 - dust * 0.045) * (1 + rub * 0.04), 0, 2);
         wear[wi++] = rub; wear[wi++] = dust; wear[wi++] = shoulder;
       }
     }

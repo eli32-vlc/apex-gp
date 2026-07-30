@@ -8,15 +8,24 @@
  * MODES
  *   chase    behind-the-car; smoothed follow YAW (not a positional spring),
  *            corner look-ahead, speed-coupled FOV, roll into lateral g
- *   cockpit  driver eye point under the halo; helmet looks into the corner,
+ *   cockpit  driver eye point behind the halo; helmet looks into the corner,
  *            head is thrown around by g, counter-rolls to stay level
- *   halo     the T-cam above the airbox
- *   bumper   nose cam, just behind the front axle, very low
+ *   halo     the T-cam on the airbox crown
+ *   bumper   nose cam at the tip of the nose, ahead of the front wing
  *   tv       a real world-feed: a ring of fixed trackside cameras that acquire
  *            the car, pan/tilt/zoom with operator lag + hand-held float, and
  *            hand off to each other with a hard cut
  *   hero     cinematic orbit with a dolly move (used by the `beauty` shot)
- *   wide     elevated establishing shot anchored to the circuit, not the car
+ *   wide     elevated helicopter establishing shot anchored to the circuit
+ *
+ * FRAMING IS A NUMBER, NOT A FEELING
+ *   Every solver here decides its lens from a target SUBJECT SIZE and then
+ *   expresses every framing offset (lead room, headroom, follow-yaw swing) as a
+ *   fraction of the resulting half-FOV. That is the difference between a camera
+ *   that composes the same shot at 6 m and at 150 m and one that is centred up
+ *   close and has the car half out of frame down the road. Two of the three big
+ *   faults fixed in this pass were metric offsets on a variable lens; the third
+ *   was a spring with no velocity feed-forward tracking an 80 m/s anchor.
  *
  * WHY THE CHASE CAM IS NOT A POSITION SPRING
  *   A critically damped spring with velocity feed-forward still lags a target
@@ -56,12 +65,26 @@ export const CAMERA_MODES = ['chase', 'cockpit', 'halo', 'bumper', 'tv', 'hero',
 
 /** Car-local mount points. Ground plane under the CoG is the origin, -Z fwd. */
 export const MOUNTS = {
-  // Eye point is a shade above a real driver's (0.80 m): from the true height
-  // the halo pillar sits dead on the horizon and eats the apex. 0.93 m puts the
-  // hoop across the lower third the way a broadcast onboard reads.
-  cockpitEye: new THREE.Vector3(0.00, 0.930, 0.020),
-  tcam: new THREE.Vector3(0.00, 1.165, 0.055),
-  bumper: new THREE.Vector3(0.00, 0.330, -1.980),
+  // Eye point, at the driver's own longitudinal station (the model's `cockpitEye`
+  // anchor is 0.685 / -0.245) but 0.29 m higher, which is where F1's own onboard
+  // ("halo cam") lives. That height is not cosmetic. The halo apex is at y 0.786,
+  // z -0.748 and its rear mounts at y 0.512, z +0.216 — BEHIND the lens. Put the
+  // eye at 0.895 and the apex is only 0.11 m above the sightline while the rear
+  // mounts sweep past 15 cm from the lens, so the hoop renders as a fat tube
+  // eating the top half of the road (captured and compared: shots/eyeA.png).
+  // At 0.975 the whole hoop drops into the lower third with the pillar centred
+  // and both front tyres visible either side of it — the broadcast onboard read.
+  cockpitEye: new THREE.Vector3(0.00, 0.975, -0.215),
+  // T-cam: on a pod on the airbox crown. The engine cover peaks at y 0.995 /
+  // z 0.06, so 1.10 clears it by 10 cm — the real mounting — and z 0.16 puts the
+  // crown lip just inside the bottom of frame the way a T-cam onboard reads.
+  tcam: new THREE.Vector3(0.00, 1.100, 0.160),
+  // Nose cam. It has to be AHEAD of the front wing, not behind it: at z -1.98
+  // the mainplane (top y ~0.30, z -2.7…-3.0) sits dead on the sightline and the
+  // whole middle of the frame is a slab of carbon (shots/cam-bumper.png, v1).
+  // At the nose tip the wing falls away below the lens and only the endplate
+  // tops clip the bottom corners, which is the shot people actually want.
+  bumper: new THREE.Vector3(0.00, 0.410, -2.300),
   chaseFocus: new THREE.Vector3(0.00, 0.560, 0.150),
 };
 
@@ -284,6 +307,10 @@ class SolverState {
     this.prevAim = 0;
     this.prevPitchAim = 0;
     this.prevLook = new THREE.Vector3();
+    // Second finite-difference slot: a solver that springs BOTH its position and
+    // its aim needs a previous-desired for each, or the aim spring runs without
+    // feed-forward and lags 2v/omega — 31 m at racing speed on a k = 26 spring.
+    this.prevAimPos = new THREE.Vector3();
     this.t = 0;
     this.i = 0;          // active trackside camera, tv only
     this.dwell = 0;
@@ -336,13 +363,48 @@ export class CameraRig {
     this.rng = makeRng(hashSeed('camera'));
     this.needsSnap = true;
 
+    /**
+     * Per-rig copies of the car-local mount points, so a game can expose a seat
+     * position slider (and a test can A/B an eye height) without reaching into
+     * the module-level `MOUNTS`, which every rig shares.
+     */
+    this.mounts = {
+      cockpitEye: MOUNTS.cockpitEye.clone(),
+      tcam: MOUNTS.tcam.clone(),
+      bumper: MOUNTS.bumper.clone(),
+      chaseFocus: MOUNTS.chaseFocus.clone(),
+    };
+
+    /**
+     * Chase framing. These are FRAMING numbers, not taste: at 6.4 m of lens-to-
+     * car distance a 2 m wide car subtends 24 % of frame width only if the
+     * horizontal FOV is ~66 deg, which at 16:9 is 41 deg VERTICAL. The old rig
+     * ran 64 deg vertical (= 97 deg horizontal, a fisheye) at 8.8 m, so the car
+     * was 12 % of the frame — a dot on a huge expanse of tarmac. Speed sense is
+     * bought back with the distance/FOV ramp plus motion blur, not with a wide
+     * lens that flattens the car.
+     */
+    this.chase = {
+      back: 5.05, backSpeed: 1.35,        // metres behind the car, + at speed
+      height: 1.44, heightSpeed: 0.30,    // metres above the road behind the car
+      fov: 35, fovSpeed: 8,               // vertical degrees; 43 flat out
+      lookAhead: 0.13, lookAheadSpeed: 0.11,
+      swing: 0.145,                       // rad of follow-yaw lag allowed
+      outside: 0.90,                      // metres of outside-of-corner offset
+      rollPerG: 0.0155,
+    };
+
     // hero orbit (the `beauty` shot pokes these directly)
     this.orbitAngle = 0.72;
     this.orbitSpeed = 0.22;
     this.orbitAngleTrim = 0.42;  // pushes `orbitAngle` toward a true 3/4 front
-    this.orbitRadius = 7.2;
-    this.orbitHeight = 0.50;     // low: the car is shot from below its beltline
-    this.orbitFov = 34;
+    this.orbitRadius = 6.9;
+    // Low, but below the airbox (1.05 m) rather than below the beltline: the car
+    // still breaks the horizon, and the lens can be tipped slightly DOWN, which
+    // is the only thing that gets the empty sky band out of the top of frame.
+    this.orbitHeight = 0.84;
+    this.orbitFov = 31;
+    this.orbitAim = 0.68;        // metres above the ground the lens is aimed at
     this.orbitDolly = 1;         // 0 disables the dolly-in/parallax move
     this.orbitLead = 0.06;       // 0..1 — how far the nose is off frame centre
 
@@ -421,23 +483,44 @@ export class CameraRig {
   /**
    * Play the ring buffer back from `offset` seconds ago. The rig substitutes a
    * synthetic follow-target, so every camera mode works on replayed data.
+   *
+   * RECORDING KEEPS RUNNING while a replay plays back. It has to: the sim is
+   * still stepping, and if the recorder pauses (or worse, the buffer is cleared
+   * on exit) then the *next* replay has nothing but the handful of frames since
+   * the last one — a second "replay that" press showed a third of a second of
+   * footage. Playback advances at `rate` and the write head at 1, so the two
+   * never collide; `sample()` clamps if the playhead falls off the tail.
    */
   startReplay({ offset = 10, rate = 0.6, mode = null } = {}) {
     if (this.replay.count < 4) return false;
     this._replayTime = Math.max(this.replay.oldest, this.replay.newest - offset);
     this._replayRate = rate;
     this.replaying = true;
-    this.recording = false;
     if (mode) this.setMode(mode, { instant: true });
     else this.snap();
     return true;
   }
 
+  /** 0..1 — how far through the recorded window the playhead is. */
+  get replayProgress() {
+    const d = this.replay.duration;
+    if (!this.replaying || d <= 0) return 0;
+    return clamp((this._replayTime - this.replay.oldest) / d, 0, 1);
+  }
+
+  /** Jump the playhead. `t` is seconds before the newest recorded sample. */
+  seekReplay(secondsAgo) {
+    this._replayTime = clamp(this.replay.newest - secondsAgo, this.replay.oldest, this.replay.newest);
+    this.snap();
+    return this;
+  }
+
+  setReplayRate(r) { this._replayRate = r; return this; }
+
   stopReplay() {
     if (!this.replaying) return this;
     this.replaying = false;
     this.recording = true;
-    this.replay.clear();
     this.snap();
     return this;
   }
@@ -477,8 +560,12 @@ export class CameraRig {
       const sm = circuit.sampleAt(s);
       const side = sm.curvature !== 0 ? -Math.sign(sm.curvature) : 1;
       const low = rng() < 0.34;
-      const dist = low ? 8.5 + rng() * 4.5 : 15 + rng() * 13;
-      const height = low ? 2.4 + rng() * 1.4 : 7.5 + rng() * 7.5;
+      const dist = low ? 8.5 + rng() * 4.5 : 17 + rng() * 14;
+      // Tower height is what sets the depression angle, and depression angle is
+      // what decides whether the shot reads as a race or as a map. A real corner
+      // tower is 5–11 m at 25–35 m out, i.e. 9–20 deg down. The old 7.5–15 m
+      // gave 24–30 deg and filled three quarters of the frame with tarmac.
+      const height = low ? 2.2 + rng() * 1.2 : 5.0 + rng() * 5.2;
       // Sit slightly before the apex so the car comes towards the lens.
       const back = 26 + rng() * 30;
       const at = circuit.sampleAt(circuit.wrapS(s - back));
@@ -489,7 +576,13 @@ export class CameraRig {
         s: circuit.wrapS(s - back), aimS: s, position: p, side,
         kind: low ? 'apron' : 'tower',
         lead: -170 - rng() * 60, trail: 70 + rng() * 60,
-        seed: rng() * 1000, minFov: low ? 20 : 10.5, maxFov: low ? 62 : 40,
+        // minFov is what actually decides subject size, and it was the single
+        // reason the world feed looked like a webcam: clamped at 10.5 deg, a
+        // tower 40 m out holds 13 m of frame and the car is 15 % of it. Race
+        // broadcast uses 60–100x box lenses; 2.6 deg vertical (~ a 1000 mm
+        // equivalent) is ordinary for a corner camera and is what lets the
+        // constant-subject-size solver below actually reach its target.
+        seed: rng() * 1000, minFov: low ? 8.0 : 2.6, maxFov: low ? 62 : 40,
       });
     }
 
@@ -498,12 +591,12 @@ export class CameraRig {
       const at = circuit.sampleAt(circuit.wrapS(z.endS - 12));
       const p = new THREE.Vector3().copy(at.position)
         .addScaledVector(at.right, (rng() < 0.5 ? 1 : -1) * (circuit.halfWidth + 11 + rng() * 8));
-      p.y += 9 + rng() * 5;
+      p.y += 5.5 + rng() * 3.5;
       cams.push({
         s: circuit.wrapS(z.endS - 12), aimS: circuit.wrapS(z.endS - 12), position: p,
         side: 1, kind: 'straight',
         lead: -300 - rng() * 90, trail: 45,
-        seed: rng() * 1000, minFov: 6.5, maxFov: 34,
+        seed: rng() * 1000, minFov: 1.8, maxFov: 34,
       });
     }
 
@@ -519,17 +612,27 @@ export class CameraRig {
       const sm = circuit.sampleAt(s);
       const side = sm.curvature !== 0 ? -Math.sign(sm.curvature) : (cams.length % 2 ? 1 : -1);
       const p = new THREE.Vector3().copy(sm.position)
-        .addScaledVector(sm.right, side * (circuit.halfWidth + 13 + rng() * 12));
-      p.y += 6.5 + rng() * 6;
+        .addScaledVector(sm.right, side * (circuit.halfWidth + 15 + rng() * 12));
+      p.y += 4.5 + rng() * 4.5;
       cams.push({
         s, aimS: circuit.wrapS(s + 55), position: p, side, kind: 'tower',
         lead: -180 - rng() * 50, trail: 80,
-        seed: rng() * 1000, minFov: 10.5, maxFov: 42,
+        seed: rng() * 1000, minFov: 2.6, maxFov: 42,
       });
     }
 
     cams.sort((a, b) => a.s - b.s);
     return cams;
+  }
+
+  /**
+   * `circuit.sampleAt` allocates a fresh Sample unless it is handed an `out`, and
+   * this is called from a per-frame solver. Reuse one, lazily shaped by the
+   * circuit's own first return value so we never hard-code its field list.
+   */
+  _sample(s) {
+    if (!this._sampleOut) this._sampleOut = this.circuit.sampleAt(s);
+    return this.circuit.sampleAt(s, this._sampleOut);
   }
 
   /** Signed metres from camera `c` to the car (negative = car approaching). */
@@ -546,11 +649,11 @@ export class CameraRig {
     if (d < 9 || d > 340) return -1;
     // Best when the car is still coming toward the lens and 40–140 m out.
     const approach = rel < 0 ? 1 : 0.35;
-    const near = 1 - clamp(Math.abs(d - 78) / 150, 0, 1);
+    const near = 1 - clamp(Math.abs(d - 62) / 130, 0, 1);
     // Depression angle: a world feed wants some sky in the top of frame. Almost
     // straight down (a crane over the apex) reads as a map, not a race.
     const elev = Math.asin(clamp((c.position.y - carPos.y) / d, -1, 1));
-    const elevOk = 1 - clamp((elev - 0.22) / 0.50, 0, 1) * 0.80;
+    const elevOk = 1 - clamp((elev - 0.13) / 0.30, 0, 1) * 0.92;
     const kindBias = c.kind === 'apron' ? 0.9 : c.kind === 'straight' ? 1.05 : 1;
     return (0.55 + near * 0.9) * approach * kindBias * elevOk;
   }
@@ -569,10 +672,12 @@ export class CameraRig {
     dt = Math.min(Math.max(dt, 1e-4), 0.1);
     this.time += dt;
 
-    if (this.recording && !this.replaying) this.replay.push(dt, t);
+    // Record the LIVE state even while replaying — see startReplay().
+    if (this.recording) this.replay.push(dt, t);
     if (this.replaying) {
       this._replayTime += dt * this._replayRate;
-      if (this._replayTime > this.replay.newest) this._replayTime = this.replay.oldest;
+      if (this._replayTime > this.replay.newest) this._replayTime = this.replay.newest;
+      if (this._replayTime < this.replay.oldest) this._replayTime = this.replay.oldest;
       t = this.replay.sample(this._replayTime);
     }
     this._live = t;
@@ -685,8 +790,11 @@ export class CameraRig {
     const k = 34 - speedN * 10;              // looser at speed = more sweep
     if (first) st.yaw.set(carYaw, yawRate);
     else st.yaw.step(carYaw, k, dt, yawRate * 0.85, 0.92);
-    // Never let the swing exceed 11 deg, or the car walks out of frame.
-    st.yaw.x = carYaw + clamp(wrapAngle(st.yaw.x - carYaw), -0.195, 0.195);
+    // Swing limit. It is a fraction of the half-horizontal-FOV, not a constant:
+    // on the long lens this rig now uses, 11 deg of sweep is a third of the
+    // frame and puts the car on the edge.
+    const swing = this.chase.swing;
+    st.yaw.x = carYaw + clamp(wrapAngle(st.yaw.x - carYaw), -swing, swing);
 
     // Corner look-ahead: aim the whole rig slightly into the coming corner.
     const aheadD = 26 + speedN * 46;
@@ -699,8 +807,9 @@ export class CameraRig {
     yawRight(st.yaw.x, _basisR);
 
     // --- placement ----------------------------------------------------------
-    const back = 6.6 + speedN * 2.0;
-    const height = 2.02 + speedN * 0.30;
+    const C = this.chase;
+    const back = C.back + speedN * C.backSpeed;
+    const height = C.height + speedN * C.heightSpeed;
     // Follow the road's height, not the car's, so kerbs and crests do not
     // launch the camera; blend towards the car under big elevation change.
     _tmp.copy(t.position).addScaledVector(_basis, -back);
@@ -717,7 +826,7 @@ export class CameraRig {
     _pos.set(_tmp.x, baseY + height, _tmp.z);
     // A little outside-of-corner offset: you see into the apex, like a real
     // helicopter-follow shot.
-    _pos.addScaledVector(_basisR, clamp(kA * 260, -1.25, 1.25));
+    _pos.addScaledVector(_basisR, clamp(kA * 260, -C.outside, C.outside));
     // Pitch with the road so a crest does not point the lens at the sky.
     _pos.y += clamp(-this._carPitch, -0.35, 0.35) * back * 0.30;
 
@@ -736,9 +845,9 @@ export class CameraRig {
     // road. Blending DIRECTIONS (not points) bounds how far off-centre the car
     // can ever get, which is what keeps the framing honest in a hairpin.
     _tmp.copy(t.position)
-      .addScaledVector(_fwd, MOUNTS.chaseFocus.z)
-      .addScaledVector(_right, MOUNTS.chaseFocus.x);
-    _tmp.y += MOUNTS.chaseFocus.y + 0.30;
+      .addScaledVector(_fwd, this.mounts.chaseFocus.z)
+      .addScaledVector(_right, this.mounts.chaseFocus.x);
+    _tmp.y += this.mounts.chaseFocus.y + 0.30;
     _dirA.copy(_tmp).sub(out.pos);
     const carDist = _dirA.length() || 1;
     _dirA.divideScalar(carDist);
@@ -746,7 +855,7 @@ export class CameraRig {
     yawDir(basisYaw, _tmp2);
     _tmp2.y = clamp(-this._carPitch, -0.3, 0.3) * 0.55;
     _tmp2.normalize();
-    const w = 0.34 + speedN * 0.16;
+    const w = C.lookAhead + speedN * C.lookAheadSpeed;
     _dirB.copy(_dirA).multiplyScalar(1 - w).addScaledVector(_tmp2, w).normalize();
 
     _look.copy(out.pos).addScaledVector(_dirB, carDist + 14 + speedN * 22);
@@ -754,8 +863,8 @@ export class CameraRig {
     else st.lookS.step(_look, 150, 150, dt, null);
     out.look.copy(st.lookS.x);
 
-    out.fov = this._fovStep(st, 50 + speedN * 15, first, 7, dt);
-    out.roll = -clamp(t.telemetry?.gLat ?? 0, -5, 5) * 0.0155 - this._carRoll * 0.25;
+    out.fov = this._fovStep(st, C.fov + speedN * C.fovSpeed, first, 7, dt);
+    out.roll = -clamp(t.telemetry?.gLat ?? 0, -5, 5) * C.rollPerG - this._carRoll * 0.25;
     out.focus = carDist;
     out.up.set(0, 1, 0);
     out.shakeScale = 0.85;
@@ -769,8 +878,8 @@ export class CameraRig {
     const gLat = clamp(t.telemetry?.gLat ?? 0, -6, 6);
     const gLong = clamp(t.telemetry?.gLong ?? 0, -6, 6);
 
-    const mount = kind === 'cockpit' ? MOUNTS.cockpitEye
-      : kind === 'halo' ? MOUNTS.tcam : MOUNTS.bumper;
+    const mount = kind === 'cockpit' ? this.mounts.cockpitEye
+      : kind === 'halo' ? this.mounts.tcam : this.mounts.bumper;
 
     _pos.copy(t.position)
       .addScaledVector(_right, mount.x)
@@ -795,7 +904,7 @@ export class CameraRig {
       const steer = t.telemetry?.steer ?? 0;
       const want = clamp(-kA * 62 - steer * 0.10, -0.46, 0.46);
       yawOff = first ? st.aux.set(want) : st.aux.step(want, 26, dt, 0, 1);
-      pitchOff = -0.052;
+      pitchOff = -0.082;
       // Drivers keep their eyes level: counter-roll most of the chassis roll,
       // then add a touch of lateral-g head tilt.
       roll = -this._carRoll * 0.40 - gLat * 0.0085;
@@ -809,9 +918,11 @@ export class CameraRig {
       out.shakeScale = 0.95;
     } else {
       yawOff = 0;
-      pitchOff = 0.012;
+      // A nose cam 0.42 m off the deck wants a level-to-slightly-down line, not
+      // the +0.7 deg it had: tipped up, two thirds of the frame is sky.
+      pitchOff = -0.055;
       roll = 0;
-      fov = 66 + speedN * 8;
+      fov = 58 + speedN * 8;
       out.shakeScale = 1.6;
     }
 
@@ -872,10 +983,6 @@ export class CameraRig {
     // --- pan / tilt with operator lag --------------------------------------
     _dirA.copy(_tmp).sub(cam.position);
     const dist = Math.max(2, _dirA.length());
-    // Operators lead a fast car slightly on a long lens, barely at all up close.
-    const leadT = clamp((dist - 45) / 1400, 0, 0.085);
-    _tmp2.copy(_tmp).addScaledVector(_fwd, (t.speed ?? 0) * leadT);
-    _dirA.copy(_tmp2).sub(cam.position);
     const aimYaw = Math.atan2(-_dirA.x, -_dirA.z);
     const aimPitch = Math.asin(clamp(_dirA.y / _dirA.length(), -1, 1));
 
@@ -892,30 +999,50 @@ export class CameraRig {
       st.pitch.step(aimPitch, panK * 0.8, dt, pitchRate * 0.93, 0.86);
     }
 
-    // --- hand-held float ----------------------------------------------------
+    // --- zoom ---------------------------------------------------------------
+    // Constant subject size: hold ~7.5 m of horizontal frame on the car when it
+    // is close and ~16 m at 150 m, so a 2 m car is 27 % of frame width up close
+    // and 13 % on the long shot — broadcast numbers. It has to open out with
+    // distance or the shot loses all context and reads as a tripod tracking a
+    // toy. Let the target breathe so the operator is not a robot.
+    const spanH = 9.0 + clamp((dist - 60) * 0.075, -3.0, 12);
+    const spanV = spanH / 1.778;
     const sd = cam.seed;
+    let want = THREE.MathUtils.radToDeg(2 * Math.atan(spanV * 0.5 / dist));
+    want = clamp(want, cam.minFov, cam.maxFov);
+    want *= 1 + fbm1(st.t * 0.42 + sd * 0.5) * 0.012;
+    out.fov = first ? st.fovS.set(want) : st.fovS.step(want, 26, dt, 0, 1);
+
+    // --- framing bias (must be FOV-relative, never metric) ------------------
+    // Half-angles of the frame we just chose. Every framing offset below is a
+    // fraction of these, so a 6 deg long lens and a 40 deg wide shot compose
+    // identically. Doing it in metres — "lead the car by v * 0.06 s" — is how
+    // you end up with the subject dead centre up close and off the edge at 150 m.
+    const halfV = THREE.MathUtils.degToRad(out.fov) * 0.5;
+    const halfH = Math.atan(Math.tan(halfV) * 1.778);
+    // Headroom: park the car a touch below centre so the shot keeps its horizon.
+    // Scaled by depression angle — a low apron camera needs none.
+    const elev = Math.asin(clamp((cam.position.y - _tmp.y) / dist, -1, 1));
+    const headroom = clamp(elev * 0.55, 0, 0.17) * halfV;
+    // Lead room: the operator leaves space in the direction of travel, which
+    // means aiming AHEAD of the car so the car sits on the trailing side.
+    yawRight(st.yaw.x, _tmp2);
+    const lat = clamp(_fwd.dot(_tmp2), -1, 1);
+    const leadRoom = -0.16 * halfH * lat;
+
+    // --- hand-held float ----------------------------------------------------
     const jitter = clamp(0.0012 + dist * 0.000010, 0, 0.004);
     const ny = fbm1(st.t * 0.85 + sd) * jitter + fbm1(st.t * 3.9 + sd * 1.7) * jitter * 0.30;
     const np = fbm1(st.t * 0.72 + sd + 40) * jitter * 0.8 + fbm1(st.t * 4.3 + sd) * jitter * 0.25;
 
-    const yaw = st.yaw.x + ny;
-    const pitch = clamp(st.pitch.x + np, -1.35, 1.0);
+    const yaw = st.yaw.x + ny + leadRoom;
+    const pitch = clamp(st.pitch.x + np + headroom, -1.35, 1.0);
 
     yawDir(yaw, _dirB).multiplyScalar(Math.cos(pitch));
     _dirB.y = Math.sin(pitch);
 
     out.pos.copy(cam.position);
     out.look.copy(cam.position).addScaledVector(_dirB, dist);
-
-    // --- zoom ---------------------------------------------------------------
-    // Constant subject size: hold ~13 m of horizontal frame on the car, but let
-    // it breathe so the operator is not a robot.
-    const spanH = 10.6 + clamp((dist - 55) * 0.115, -3.5, 26);
-    const spanV = spanH / 1.778;
-    let want = THREE.MathUtils.radToDeg(2 * Math.atan(spanV * 0.5 / dist));
-    want = clamp(want, cam.minFov, cam.maxFov);
-    want *= 1 + fbm1(st.t * 0.42 + sd * 0.5) * 0.012;
-    out.fov = first ? st.fovS.set(want) : st.fovS.step(want, 26, dt, 0, 1);
 
     out.roll = fbm1(st.t * 0.55 + sd + 90) * 0.0045;
     out.focus = dist;
@@ -947,14 +1074,15 @@ export class CameraRig {
     }
     _pos.y = gy + h;
 
-    // Aim ahead of the CoG so the car sits back from centre with running room
-    // in front of the nose, and low enough that the lens looks slightly UP at
-    // the sidepod — the car then breaks the horizon instead of floating on it.
+    // Aim ahead of the CoG so the car sits back from centre with running room in
+    // front of the nose, and at the car's own VISUAL centre in height. Aiming
+    // above the airbox (the obvious "look at the car" choice) tips the lens up
+    // and shoves the car into the bottom third under a half-frame of empty sky.
     const lead = this.orbitLead * r;
     _look.copy(t.position)
       .addScaledVector(_fwd, 0.35 + lead * 0.55)
       .addScaledVector(_right, -Math.sin(a) * lead * 0.9);
-    _look.y = t.position.y + 1.05;
+    _look.y = t.position.y + this.orbitAim;
 
     out.pos.copy(_pos);
     out.look.copy(_look);
@@ -979,25 +1107,45 @@ export class CameraRig {
       out.shakeScale = 0;
       return;
     }
-    // Anchor to the circuit, not the car: a helicopter holding station over the
+    // Anchor to the circuit, not the car: a helicopter flying station off the
     // outside of the corner while the car sweeps through the frame.
+    //
+    // TWO THINGS THIS GETS WRONG IF YOU ARE NOT CAREFUL.
+    //  1. LAG. The anchor travels with the car at ~80 m/s. A critically damped
+    //     spring tracking a ramp settles 2v/omega BEHIND it: at the old k = 1.6
+    //     that is 127 m, so the "helicopter" ended up somewhere near the car,
+    //     steeply above it, and the shot read as a map with no horizon at all.
+    //     Both the body and the aim now feed forward their own anchor velocity.
+    //  2. DEPRESSION vs LENS. A horizon only appears if the depression angle is
+    //     smaller than the half vertical FOV. 24 m up at 60 m out is 17 deg, so
+    //     the lens must stay wider than ~36 deg — which is why the height came
+    //     down from 34 m rather than the FOV going up.
     const s = t.telemetry.trackS ?? 0;
-    const sm = c.sampleAt(c.wrapS(s + 90));
+    const sm = this._sample(c.wrapS(s + 42));
     const side = sm.curvature !== 0 ? -Math.sign(sm.curvature) : 1;
     _pos.copy(sm.position)
-      .addScaledVector(sm.right, side * (c.halfWidth + 58));
-    _pos.y += 34;
-    if (first) st.body.set(_pos);
-    else st.body.step(_pos, 1.6, 1.6, dt, null);
+      .addScaledVector(sm.right, side * (c.halfWidth + 52));
+    _pos.y += 16;
+    if (first) { st.body.set(_pos); st.prevLook.copy(_pos); }
+    else {
+      _tmp2.copy(_pos).sub(st.prevLook).divideScalar(dt);
+      st.body.step(_pos, 5.5, 5.5, dt, _tmp2);
+    }
+    st.prevLook.copy(_pos);
     out.pos.copy(st.body.x);
 
-    _look.copy(t.position).addScaledVector(_fwd, 26 + speedN * 26);
-    _look.y += 2;
-    if (first) st.lookS.set(_look); else st.lookS.step(_look, 26, 26, dt, null);
+    _look.copy(t.position).addScaledVector(_fwd, 14 + speedN * 18);
+    _look.y += 1.6;
+    if (first) { st.lookS.set(_look); st.prevAimPos.copy(_look); }
+    else {
+      _tmp2.copy(_look).sub(st.prevAimPos).divideScalar(dt);
+      st.lookS.step(_look, 30, 30, dt, _tmp2);
+    }
+    st.prevAimPos.copy(_look);
     out.look.copy(st.lookS.x);
 
     const dist = out.pos.distanceTo(t.position);
-    const want = clamp(THREE.MathUtils.radToDeg(2 * Math.atan(26 / dist)), 16, 42);
+    const want = clamp(THREE.MathUtils.radToDeg(2 * Math.atan(26 / dist)), 21, 42);
     out.fov = first ? st.fovS.set(want) : st.fovS.step(want, 8, dt, 0, 1);
     out.roll = 0;
     out.focus = dist;

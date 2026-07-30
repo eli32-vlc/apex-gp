@@ -26,10 +26,26 @@
  *   +Y is up. Azimuth 0 = +Z ("north"), increasing toward +X ("east").
  *   Radiance is scene-referred linear and ABSOLUTE — the numbers this file
  *   emits are the numbers the exposure meter and the bloom threshold reason
- *   about, so they have to be internally consistent. Measured at 15:20:
- *   zenith ~0.18, horizon ~0.42, sunlit cumulus ~1-2, sun disc ~24. Output is
- *   SOFT-clamped toward `uMaxRadiance` (x/(1+x/M)) rather than hard-clipped, so
- *   the disc keeps a gradient and the PMREM integrator never eats a spike.
+ *   about, so they have to be internally consistent. Measured in `chase` at
+ *   15:20: zenith 0.31, mid-sky 0.41, cloud base ~0.20, brightest sunlit cloud
+ *   1.35 (a 3.3:1 cloud-to-sky ratio — a photograph shows about 3:1), sun disc
+ *   ~20. Output is SOFT-clamped toward `uMaxRadiance` (x/(1+x/M)) rather than
+ *   hard-clipped, so the disc keeps a gradient and the PMREM integrator never
+ *   eats a spike, and the cloud source term has its OWN self-calibrating ceiling
+ *   at `uCloudContrast` x the brightest sky probe.
+ *
+ * CLOUDS
+ *   Weather map (two 20-60 km octaves -> local coverage and cloud type) ->
+ *   coverage-thresholded base fbm -> cumulus height profile (hard flat base,
+ *   widest low, eroded crown) -> billow + fine erosion. Every threshold is a
+ *   LINEAR remap, never a smoothstep: a smoothstep flattens the noise gradient
+ *   into a plateau with a narrow transition, which is precisely a cut-out edge.
+ *   Lighting is a three-octave multiple-scattering series (successively dimmer,
+ *   less attenuated, more isotropic) plus a height-dependent sky-view ambient
+ *   and a ground bounce into the base — that asymmetry is the bright-top /
+ *   dark-flat-base signature. The view march uses geometric step growth because
+ *   a uniform march over a grazing ray put ds ABOVE the base-noise wavelength,
+ *   and the detail octaves fade out past ~60 km as a Nyquist LOD.
  */
 
 import * as THREE from 'three';
@@ -226,6 +242,23 @@ float fbm3_4( vec3 p ) {
   s += vnoise3( p ) * 0.0625;
   return s / 0.9375;
 }
+
+/**
+ * Billow noise — |2n-1| folded and inverted. Value/Perlin fbm produces smooth
+ * rolling hills, which is what makes a cloud read as cotton wool; the fold puts
+ * a CREASE at every zero crossing, and a stack of creases is exactly the
+ * cauliflower silhouette of a convective cumulus.
+ */
+float billow3( vec3 p ) { return 1.0 - abs( vnoise3( p ) * 2.0 - 1.0 ); }
+
+float billowFbm3( vec3 p ) {
+  float s = billow3( p ) * 0.5;
+  p = p * 2.31 + vec3( 19.3, 3.7, 11.1 );
+  s += billow3( p ) * 0.25;
+  p = p * 2.31 + vec3( 19.3, 3.7, 11.1 );
+  s += billow3( p ) * 0.125;
+  return s / 0.875;
+}
 `;
 
 const SKY_VERT = /* glsl */ `
@@ -262,6 +295,9 @@ uniform float uCloudScale;
 uniform vec3  uCloudOffset;
 uniform float uCloudAbsorption;
 uniform float uCloudGain;
+uniform float uCloudAmbient;
+uniform float uCloudContrast;
+uniform float uCloudErosion;
 uniform vec3  uSkyZenith;
 uniform vec3  uSkyHorizon;
 
@@ -273,43 +309,119 @@ ${ATMOSPHERE_GLSL}
 ${NOISE_GLSL}
 
 // --- cloud layer -----------------------------------------------------------
+//
+// SHAPE. Three fields multiplied together:
+//   weather map   two very low frequencies -> local coverage and cloud TYPE, so
+//                 the dome breaks into systems instead of uniform popcorn
+//   base fbm      the silhouette, thresholded against coverage by a LINEAR
+//                 remap (see below)
+//   height profile  flat dark base, widest a third of the way up, eroded crown
+//
+// The single most important detail is that the coverage threshold is a LINEAR
+// remap and not a smoothstep. A smoothstep flattens the noise gradient into a
+// plateau with a narrow transition — a cut-out. remap01 lets the base noise's
+// own gradient BE the density falloff, so the edge is as soft or as sharp as the
+// noise is, which is what a real cloud boundary looks like.
 
-/** Coarse silhouette: coverage-thresholded low frequencies plus the profile. */
-float cloudShape( vec3 p ) {
+float remap01( float x, float lo, float hi ) {
+  return clamp( ( x - lo ) / max( hi - lo, 1e-4 ), 0.0, 1.0 );
+}
+
+/**
+ * Vertical density profile. typ 0 = flat stratocumulus sheet, 1 = tall
+ * convective cumulus. The base ramp is short (a cumulus base is a hard, flat
+ * condensation level); the crown tapers over most of the depth.
+ */
+float heightProfile( float h, float typ ) {
+  float baseIn = smoothstep( 0.0, mix( 0.035, 0.10, typ ), h );
+  float topOut = 1.0 - smoothstep( mix( 0.34, 0.58, typ ), mix( 0.78, 1.06, typ ), h );
+  // Slight waist so the widest part sits low: cumulus are wider than they are
+  // tall at the base and taper upward.
+  return baseIn * topOut * ( 1.0 - 0.16 * h );
+}
+
+/**
+ * Low-frequency silhouette in 0..1, NOT scaled by uCloudDensity. Cheap enough
+ * to be the light march's density and the view march's empty-space skip test.
+ */
+float cloudBase( vec3 p ) {
+  float h = ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness;
+  if ( h < -0.03 || h > 1.03 ) return 0.0;
+  h = clamp( h, 0.0, 1.0 );
+  vec3 q = ( p + uCloudOffset ) * uCloudScale;
+
+  float region  = vnoise3( q * 0.0000165 + 19.0 );
+  float region2 = vnoise3( q * 0.0000505 + 4.5 );
+  float cov = clamp( uCloudCoverage * ( 0.40 + 1.15 * region ) * ( 0.80 + 0.40 * region2 ), 0.0, 0.95 );
+
+  // HORIZON THINNING. p.xz is the horizontal offset from the viewer (ro sits
+  // on the +Y axis), so this is literally "how far away is this cloud". Distant
+  // cells lose coverage and lose vertical development, which is what makes a
+  // real cloudscape flatten into a band instead of stamping identical popcorn
+  // all the way to the horizon.
+  float far = smoothstep( 9000.0, 85000.0, length( p.xz ) );
+  cov *= 1.0 - 0.14 * far;
+
+  float base = fbm3_4( q * 0.000400 );
+  // Upper bound < 1 so the cores actually reach density 1 instead of asymptoting.
+  float d = remap01( base, 1.0 - cov, 1.0 - cov * 0.52 );
+  if ( d <= 0.0 ) return 0.0;
+
+  float typ = clamp( 0.16 + 1.20 * region2, 0.0, 1.0 ) * ( 1.0 - 0.35 * far );
+  return d * heightProfile( h, typ );
+}
+
+/**
+ * Full density: base silhouette carved by two more octave families. Erosion is
+ * applied as another linear remap rather than a subtraction — subtracting a
+ * constant shifts the whole field down and clips it flat, remapping rescales it
+ * and keeps a gradient at the new boundary.
+ */
+float cloudDensity( vec3 p ) {
+  float d = cloudBase( p );
+  if ( d <= 0.0 ) return 0.0;
   float h = clamp( ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness, 0.0, 1.0 );
   vec3 q = ( p + uCloudOffset ) * uCloudScale;
 
-  // A very low frequency term breaks the dome into weather systems, so the
-  // layer does not read as uniform popcorn from horizon to horizon.
-  float region = vnoise3( q * 0.000032 + 19.0 );
-  float cov = clamp( uCloudCoverage * ( 0.45 + 1.15 * region ), 0.0, 0.97 );
-
-  float base = fbm3_3( q * 0.00021 );
-  float d = smoothstep( 1.0 - cov, 1.0 - cov + 0.24, base );
-  if ( d <= 0.0 ) return 0.0;
-
-  // Cumulus vertical profile: rounded base, flat-ish sheared top.
-  return d * smoothstep( 0.0, 0.18, h ) * ( 1.0 - smoothstep( 0.42, 1.0, h ) );
+  // Billow for the cauliflower crown, plain fbm for the softer flanks.
+  float erode = mix( billowFbm3( q * 0.00300 ), fbm3_2( q * 0.0135 ), 0.34 );
+  // Strongest where the cloud is already thin (the silhouette) and toward the
+  // top; the base stays a coherent flat sheet.
+  //
+  // DETAIL LOD. The march's step length grows geometrically, so by 60 km a
+  // sample spans several kilometres and the 330 m erosion octave is far below
+  // Nyquist: keeping it there does not add detail, it adds a moving hash of
+  // aliased hard edges along the horizon. Fading it out with distance turns
+  // that aliasing back into the smooth, low-contrast band a distant cloud
+  // layer actually is.
+  float lod = 1.0 - 0.80 * smoothstep( 14000.0, 62000.0, length( p.xz ) );
+  float strength = uCloudErosion * mix( 0.20, 0.52, h ) * ( 0.62 + 0.50 * ( 1.0 - d ) ) * lod;
+  d = remap01( d, erode * strength, 1.0 );
+  return d * uCloudDensity;
 }
 
-/** Full density with edge erosion — only worth paying for on the view ray. */
-float cloudDensityAt( vec3 p ) {
-  float d = cloudShape( p );
-  if ( d <= 0.0 ) return 0.0;
-  float h = clamp( ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness, 0.0, 1.0 );
-  vec3 q = ( p + uCloudOffset ) * uCloudScale;
-  d -= fbm3_2( q * 0.0017 ) * 0.34 * ( 1.0 - 0.6 * h );
-  return max( d, 0.0 ) * uCloudDensity;
-}
-
-float cloudLightMarch( vec3 p, vec3 sun ) {
-  float ds = uCloudThickness / float( CLOUD_LIGHT_STEPS ) * 1.4;
+/**
+ * Optical depth from p toward the sun. Steps grow geometrically and are offset
+ * around a cone: a sample must be shadowed by NEIGHBOURING billows, not only by
+ * the column directly above it, or every cloud lights like a smooth ball.
+ */
+float cloudLightDepth( vec3 p, vec3 sun, vec3 ta, vec3 tb, float jitter ) {
+  float ds = uCloudThickness * 0.085;
+  // Jittered start, shared with the view march. Five geometric strides quantise
+  // self-shadowing into concentric shells; without the offset those shells read
+  // as horizontal bands across a grazing cloud deck.
+  float t = ds * ( 0.25 + 0.65 * jitter );
   float acc = 0.0;
-  float t = ds * 0.5;
   for ( int i = 0; i < CLOUD_LIGHT_STEPS; i ++ ) {
-    acc += cloudShape( p + sun * t ) * uCloudDensity * ds;
-    t += ds * 1.7;   // widening strides: cheap approximation of a light cone
+    float a = float( i ) * 2.39996;                       // golden-angle spiral
+    vec3 off = ( ta * cos( a ) + tb * sin( a ) ) * t * 0.33;
+    acc += cloudBase( p + sun * t + off ) * uCloudDensity * ds;
+    t += ds;
+    ds *= 1.62;
   }
+  // One long stride for the mass further up-sun: cheap self-shadowing from the
+  // rest of the layer, which is what darkens the underside of a deep cumulus.
+  acc += cloudBase( p + sun * ( t + uCloudThickness ) ) * uCloudDensity * uCloudThickness * 0.85;
   return acc;
 }
 
@@ -331,67 +443,97 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, out float transmittance, out float
   tNear = max( tNear, 0.0 );
   if ( tFar <= tNear ) return vec3( 0.0 );
 
-  // Grazing rays run for hundreds of km; cap them and let the haze take over.
-  float span = min( tFar - tNear, 140000.0 );
-  float ds = span / float( CLOUD_STEPS );
+  float span = min( tFar - tNear, 105000.0 );
+
+  // GEOMETRIC STEP DISTRIBUTION. A uniform march over a grazing ray put ds at
+  // 5 km — larger than the 4.8 km base-noise wavelength — so the horizon band
+  // was sampled below Nyquist and came out as hard-edged slabs. Starting at
+  // ~1/8 of the layer thickness and growing 12% per step covers 105 km in 36
+  // steps while resolving the near field properly, which is the half of the
+  // dome the camera can actually see detail in.
+  float ds = min( uCloudThickness * 0.090, span / float( CLOUD_STEPS ) );
+  float growth = 1.12;
+  // Normalise so the geometric series lands exactly on the far edge.
+  float series = ( pow( growth, float( CLOUD_STEPS ) ) - 1.0 ) / ( growth - 1.0 );
+  ds = max( ds, span / series );
+
+  // Interleaved-gradient jitter of the entry point. Without it the first
+  // sample plane is a visible shell boundary across the whole sky.
+  float jitter = fract( sin( dot( rd.xy * 91.7 + rd.z * 47.3, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 );
 
   float mu = dot( rd, sun );
-  // Two-lobe phase: forward lobe for the silver lining, mild back lobe for the
-  // glow on the shadowed side.
-  //
-  // g = 0.78 gave a forward peak of ~11.7x. Every cloud within ~20 degrees of
-  // the sun therefore rendered at 4-10 radiance against a 0.18 sky — a 50:1
-  // ratio that no tone map can hold, and the reason a camera pointed at the sun
-  // washed out while one pointed away from it looked fine. g = 0.60 peaks ~2.2x
-  // and redistributes that energy to the sides, which is what a real cumulus
-  // does anyway.
-  float phase = mix( hgPhase( mu, 0.60 ), hgPhase( mu, -0.22 ), 0.32 ) * 4.0;
-
   vec3 sunT = sunTransmittance( ro + vec3( 0.0, uCloudBase, 0.0 ), sun );
-  vec3 sunCol = sunT * uSunIrradiance * 11.0 * uCloudGain;
+  vec3 sunCol = sunT * uSunIrradiance * uCloudGain;
+
+  // Cone basis for the light march.
+  vec3 ta = normalize( abs( sun.y ) < 0.9 ? cross( sun, vec3( 0.0, 1.0, 0.0 ) ) : vec3( 1.0, 0.0, 0.0 ) );
+  vec3 tb = cross( sun, ta );
+
+  // CEILING, self-calibrating against the sky the cloud is sitting in. Whatever
+  // the phase function peaks at, a cloud may not leave here brighter than
+  // uCloudContrast x the brightest sky probe. This is the hard guarantee that
+  // replaces the old (absent) one: the previous shader's source term had an
+  // effective single-scattering albedo of 182 and nothing bounded it at all.
+  float ceilL = max( dot( uSkyHorizon, vec3( 0.2126, 0.7152, 0.0722 ) ),
+                     dot( uSkyZenith,  vec3( 0.2126, 0.7152, 0.0722 ) ) ) * uCloudContrast;
 
   vec3 acc = vec3( 0.0 );
-  float t = tNear + ds * 0.5;
+  float t = tNear + ds * jitter;
   for ( int i = 0; i < CLOUD_STEPS; i ++ ) {
-    if ( transmittance < 0.012 ) break;
+    if ( transmittance < 0.010 || t > tNear + span ) break;
     vec3 p = ro + rd * t;
-    float d = cloudDensityAt( p );
-    if ( d > 0.001 ) {
+    float d = cloudDensity( p );
+    if ( d > 0.0015 ) {
       if ( firstHit > 1e8 ) firstHit = t;
       float alt = clamp( ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness, 0.0, 1.0 );
-      float ld = cloudLightMarch( p, sun );
-      float beer = exp( -ld * uCloudAbsorption );
-      // Powder term: darkens the lit side of dense cores, which is what makes
-      // a cumulus read as a solid volume instead of a cotton ball.
-      float powder = 1.0 - exp( -ld * uCloudAbsorption * 2.4 );
-      vec3 direct = sunCol * beer * ( 0.35 + 0.65 * powder ) * phase;
-      // AMBIENT ON THE CLOUD = the sky the cloud can see, times its albedo.
-      // uSkyZenith/uSkyHorizon are raw radiances, so the only honest gain here
-      // is <= 1. The old ( x1.25 zenith ) x 2.4 was a ~3.5x invention on top of
-      // a horizon probe that points at the sun — which is why golden hour was
-      // 30x brighter than mid-afternoon instead of dimmer, and why the PMREM
-      // baked off this sky lifted the whole scene's ambient with it.
-      vec3 ambient = mix( uSkyHorizon * 0.60, uSkyZenith, alt ) * ( 0.35 + 0.65 * alt ) * 0.85;
+      float ld = cloudLightDepth( p, sun, ta, tb, jitter );
+      float tau = ld * uCloudAbsorption;
 
-      float ext = d * uCloudAbsorption;
-      float stepT = exp( -ext * ds );
-      // ENERGY CONSERVATION. The previous form built the source as
-      // ( direct + ambient ) * d and then divided by ext = d * uCloudAbsorption,
-      // which cancels the density and leaves a single-scattering albedo of
-      // 1 / uCloudAbsorption = 182. A cloud cannot scatter 182x what falls on
-      // it; that factor is where a sunlit cumulus at 24 scene-referred radiance
-      // (against a 0.18 sky) came from, and it scaled with the step length, so
-      // grazing horizon rays — exactly the ones a chase camera looks along —
-      // got the worst of it.
-      //
-      // The correct segment integral for a source radiance S is S * (1 - T),
-      // which saturates at S: an opaque cloud reaches the radiance actually
-      // incident on it and no more. uCloudGain is now a real albedo-ish scale.
+      // MULTIPLE SCATTERING, as a sum of successively dimmer, more attenuated,
+      // more isotropic scattering orders (Wrenninge's octave trick). Single
+      // scattering alone leaves the interior of a cumulus black and its lit rim
+      // a hard white line — which IS the cut-out look. The higher orders are
+      // what carry light sideways through the volume and give the interior its
+      // gradient. The series is strictly decreasing, so it is bounded by
+      // sum(b^i) = 1/(1-b) times the single-scatter peak.
+      float a = 1.0, b = 1.0, c = 1.0;
+      vec3 direct = vec3( 0.0 );
+      for ( int o = 0; o < 3; o ++ ) {
+        float ph = mix( hgPhase( mu, 0.48 * c ), hgPhase( mu, -0.24 * c ), 0.30 ) * 4.0 * PI;
+        direct += sunCol * ( b * exp( -tau * a ) * ph );
+        a *= 0.44; b *= 0.56; c *= 0.58;
+      }
+
+      // Powder / dark-edge: an optically THIN patch lit from the viewer's own
+      // side scatters less back at them, so the sunward fringe of a cumulus goes
+      // dark before it goes white. Only applies in backscatter (mu > 0 means we
+      // are looking away from the sun, i.e. the sun is behind us).
+      float powder = 1.0 - exp( -tau * 3.2 );
+      direct *= mix( 1.0, 0.30 + 0.70 * powder, 0.55 * clamp( mu, 0.0, 1.0 ) );
+
+      // AMBIENT = the sky this parcel can see. The crown sees the whole dome,
+      // the base sees almost none of it (its own mass is in the way) plus a
+      // little warm bounce off the ground. That asymmetry is the bright-top /
+      // dark-flat-base signature; a single ambient term gives a flat white blob.
+      float skyView = ( 0.42 + 0.58 * alt ) * exp( -tau * 0.08 );
+      vec3 ambient = mix( uSkyHorizon, uSkyZenith, 0.30 + 0.55 * alt ) * skyView * uCloudAmbient
+                   + uGroundColour * uSunIrradiance * 0.020 * ( 1.0 - alt ) * ( 0.4 + 0.6 * max( sun.y, 0.0 ) );
+
       vec3 S = direct + ambient;
+      // Soft luminance ceiling: a cubic knee that is the identity well below
+      // ceilL and asymptotic to it, applied on LUMINANCE so the cloud keeps its
+      // (slightly warm) hue instead of desaturating to paper white.
+      float sl = max( dot( S, vec3( 0.2126, 0.7152, 0.0722 ) ), 1e-5 );
+      S *= 1.0 / pow( 1.0 + pow( sl / ceilL, 3.0 ), 0.33333 );
+
+      // Energy-conserving segment integral: S * (1 - T) saturates AT S, so an
+      // opaque cloud reaches the radiance actually incident on it and no more.
+      float stepT = exp( -d * uCloudAbsorption * ds );
       acc += transmittance * S * ( 1.0 - stepT );
       transmittance *= stepT;
     }
     t += ds;
+    ds *= growth;
   }
   return acc;
 }
@@ -461,10 +603,10 @@ void main() {
   if ( cloudT < 0.999 ) {
     // Aerial perspective on the cloud layer itself: distant cloud fades into
     // the horizon haze, which is what gives the sky its sense of scale.
-    float fade = smoothstep( 25000.0, 120000.0, cloudDist );
+    float fade = smoothstep( 46000.0, 165000.0, cloudDist );
     vec3 hazeCol = uSkyHorizon;
     cloud = mix( cloud, hazeCol * ( 1.0 - cloudT ), fade );
-    cloudT = mix( cloudT, mix( cloudT, 1.0, 0.65 ), fade );
+    cloudT = mix( cloudT, mix( cloudT, 1.0, 0.42 ), fade );
     sky = sky * cloudT + cloud;
   }
 
@@ -672,18 +814,23 @@ export class Sky {
       uCloudScale: { value: opts.cloudScale ?? 1.0 },
       uCloudOffset: { value: new THREE.Vector3() },
       uCloudAbsorption: { value: opts.cloudAbsorption ?? 0.0055 },
-      // CLOUD RADIANCE. The march multiplies uSunIrradiance by a bare 11.0 and
-      // the phase by another 4.0, so a sunlit cumulus was leaving here at 4-24
-      // scene-referred radiance against a 0.18 zenith and a 0.42 horizon — a
-      // 60:1 cloud-to-sky ratio when a photograph shows about 3:1. Every one of
-      // those pixels sat above any sane bloom threshold, over a huge area, and
-      // that is what turned a camera pointed near the sun into a white sheet.
-      // With the march made energy-conserving this is the cloud's effective
-      // scattering albedo scale: an opaque sunlit face saturates at
-      // sunTransmittance * uSunIrradiance * 11 * gain * phase, so 0.032 lands a
-      // mid-afternoon cumulus a few times the sky's own radiance rather than
-      // sixty times it: white on screen, with shading left in it.
-      uCloudGain: { value: opts.cloudGain ?? 0.22 },
+      // CLOUD RADIANCE. Scattering albedo scale on the direct term. The march is
+      // energy conserving (S * (1 - T), saturating at S), so an opaque sunlit
+      // face reaches sunTransmittance * uSunIrradiance * gain * phaseSum and no
+      // more — and `uCloudContrast` puts a hard soft-ceiling on top of that.
+      // Historical note, because this is where a catastrophic bug lived: the old
+      // source term divided by the extinction, cancelling density and leaving a
+      // single-scattering albedo of 1 / uCloudAbsorption = 182. Sunlit cumulus
+      // left the shader at 4-24 radiance against a 0.18 sky and whited out every
+      // frame that contained the sun. Nothing in this file may reintroduce an
+      // unbounded source term.
+      uCloudGain: { value: opts.cloudGain ?? 0.46 },
+      /** Fraction of the sky's own radiance a cloud parcel scatters back. <= 1. */
+      uCloudAmbient: { value: opts.cloudAmbient ?? 1.00 },
+      /** Hard ceiling on cloud radiance as a multiple of the brightest sky probe. */
+      uCloudContrast: { value: opts.cloudContrast ?? 3.4 },
+      /** How hard the detail octaves carve the silhouette. 0 = smooth blobs. */
+      uCloudErosion: { value: opts.cloudErosion ?? 1.0 },
       uSkyZenith: { value: new THREE.Vector3(0.12, 0.2, 0.38) },
       uSkyHorizon: { value: new THREE.Vector3(0.5, 0.6, 0.75) },
 
@@ -694,7 +841,7 @@ export class Sky {
 
     this.material = new THREE.ShaderMaterial({
       uniforms: this.uniforms,
-      defines: { ATMO_STEPS: 16, ATMO_LIGHT_STEPS: 5, CLOUD_STEPS: 28, CLOUD_LIGHT_STEPS: 4 },
+      defines: { ATMO_STEPS: 16, ATMO_LIGHT_STEPS: 5, CLOUD_STEPS: 36, CLOUD_LIGHT_STEPS: 5 },
       vertexShader: SKY_VERT,
       fragmentShader: SKY_FRAG,
       side: THREE.BackSide,
@@ -709,7 +856,7 @@ export class Sky {
     // a much lower step count — the irradiance integral does not care.
     this.envMaterial = new THREE.ShaderMaterial({
       uniforms: this.uniforms,
-      defines: { ATMO_STEPS: 10, ATMO_LIGHT_STEPS: 3, CLOUD_STEPS: 12, CLOUD_LIGHT_STEPS: 2 },
+      defines: { ATMO_STEPS: 10, ATMO_LIGHT_STEPS: 3, CLOUD_STEPS: 14, CLOUD_LIGHT_STEPS: 3 },
       vertexShader: SKY_VERT,
       fragmentShader: SKY_FRAG,
       side: THREE.BackSide,
@@ -804,7 +951,8 @@ export class Sky {
   }
 
   /** Cloud layer controls; `weather/weather.js` drives these. */
-  setClouds({ coverage, density, scale, base, thickness, height } = {}) {
+  setClouds({ coverage, density, scale, base, thickness, height,
+              gain, ambient, contrast, erosion } = {}) {
     const u = this.uniforms;
     if (coverage !== undefined) u.uCloudCoverage.value = coverage;
     if (density !== undefined) u.uCloudDensity.value = density;
@@ -813,6 +961,10 @@ export class Sky {
     // Legacy key: the old API used a unitless "height" multiplier.
     if (height !== undefined && base === undefined) u.uCloudBase.value = 1200 + height * 1400;
     if (thickness !== undefined) u.uCloudThickness.value = thickness;
+    if (gain !== undefined) u.uCloudGain.value = gain;
+    if (ambient !== undefined) u.uCloudAmbient.value = ambient;
+    if (contrast !== undefined) u.uCloudContrast.value = contrast;
+    if (erosion !== undefined) u.uCloudErosion.value = erosion;
     this._dirty = true;
     return this;
   }

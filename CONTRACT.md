@@ -289,18 +289,44 @@ input.setVirtual(partial|null)   // force the state (capture, replay, AI-driven 
 
 ### `render/sky.js`
 ```js
-const sky = new Sky({ timeOfDay, turbidity, cloudCoverage, cloudDensity, intensity });
+const sky = new Sky({ timeOfDay, turbidity, cloudCoverage, cloudDensity, intensity,
+                      cloudGain, cloudAmbient, cloudContrast, cloudErosion });
 sky.mesh                     // add to the scene; renderOrder -1000, depthTest off
+sky.envMesh                  // low-step twin, SHARES the uniform objects, for PMREM
 sky.sunDirection             // unit Vector3, origin -> sun (READ ONLY)
 sky.setTimeOfDay(hours)      // 0..24, retunes turbidity/mie for golden hour
 sky.setSun(elevationDeg, azimuthDeg)
-sky.setClouds({ coverage, density, scale, height })
+sky.setClouds({ coverage, density, scale, base, thickness, height,
+                gain, ambient, contrast, erosion })
 sky.sunColour(target?) / sky.sunIntensity() / sky.skyColour(target?)
+sky.averageLuminance()       // scene-referred, post-uIntensity (the exposure meter)
 sky.update(dt)               // drifts the cloud layer
 ```
-Radiance is scaled by `uIntensity` (0.30) and clamped to `uMaxRadiance` (30).
-The sun disc is deliberately **not** physically bright — the direct sun is a real
-`DirectionalLight`; the disc only needs to bloom.
+Radiance is scaled by `uIntensity` (0.21) and SOFT-clamped toward `uMaxRadiance`
+(40) by `x / (1 + x/M)`. The sun disc IS physically the brightest thing in frame
+(`uSunDiscIntensity` 220 → ~20 after the ceiling); the direct sun is still a real
+`DirectionalLight`.
+
+**Cloud radiance is bounded by construction and must stay that way.** The march
+is energy conserving (`S * (1 - T)`, saturating at `S`) and `S` is then soft-knee
+compressed on LUMINANCE to `uCloudContrast` × the brightest sky probe
+(`uSkyZenith` / `uSkyHorizon`) — self-calibrating, so golden hour allows brighter
+cloud than mid-afternoon without a second tuning pass. Measured at 15:20 in
+`chase`: zenith 0.31, mid-sky 0.41, brightest cloud pixel 1.35 — a **3.3:1**
+cloud-to-sky ratio (a photograph shows ~3:1). Anything that divides the source
+term by the extinction, or scales it by step length, reintroduces the unbounded
+albedo that whited out every sun-facing frame.
+
+Cloud knobs, all on `setClouds`: `gain` direct-scattering albedo scale (0.46),
+`ambient` fraction of sky radiance a parcel re-scatters, ≤ 1 (1.00), `contrast`
+the ceiling multiple (3.4), `erosion` how hard the detail octaves carve the
+silhouette, 0 = smooth blobs (1.0). Shape is a weather map (two ~20–60 km
+octaves) → coverage-thresholded base fbm → cumulus height profile → billow +
+fine erosion, all combined by **linear** remaps (`remap01`), never `smoothstep`:
+a smoothstep flattens the noise gradient into a plateau and gives cut-out edges.
+The view march uses geometric step growth (36 steps, ×1.12, 105 km) because a
+uniform march put `ds` above the base-noise wavelength on grazing rays; detail
+octaves fade out past ~60 km as a Nyquist LOD.
 
 ### `render/lighting.js`
 ```js
@@ -331,34 +357,127 @@ makeLookLUT(size, { contrast, pivot, shadowTint, highlightTint, saturation, lift
 the frame out. Pass ordering (linear before `OutputPass`, display after) is load
 bearing.
 
+### `track/environment.js`
+```js
+const env = new Environment(circuit, { detail: 'low'|'medium'|'high' });
+env.build()                  // -> THREE.Group (the engine adds it to the scene)
+env.update(dt)               // crowd bob, flags, grass wind — call once per RENDER frame
+env.group
+env.terrainHeightAt(x, z)    // -> y, valid everywhere including under the carve
+env.corridorAt(s, side)      // -> { runoff, margin, barrier, tail, type }
+env.setStartLights(n)        // 0..5 columns lit; 0 = all out (race start)
+env.grandstands / env.barriers / env.crowd / env.startLights
+```
+Everything trackside is placed off ONE low-pass-filtered per-sample corridor
+(`corridorAt`), so run-off, verge, barrier, hoardings, catch fence, terrain carve,
+grandstands and marshal posts can never gap or z-fight. Named scene children the
+rest of the engine may look up: `Terrain`, `RunOff`, `Verge`, `ServiceRoad`,
+`Trackside` (`Barrier` / `Hoarding` / `CatchFence`), `TyreWalls`, `Grandstands`,
+`Crowd`, `PitLane`, `Gantries`, `MarshalPosts`, `Towers`, `TracksideFurniture`,
+`SpectatorEstate` (`ParkedCars` / `Coaches`), `GrassCards`, `Trees`
+(`Canopy-0..3`), `FarLandscape` (`Hedgerows`, `Woodland-{near,mid,far}-0..3`),
+`Skyline` (`City{band}-{kind}`).
+
+**Ground colour is owned by one function.** `turfGrade(material, opts)` throws the
+baked `grass()` albedo's *luminance* through a four-stop turf ramp
+(`shadow → mid → dry`, plus `dirt` for tilled parcels) and adds mown stripes, a
+158 m agricultural parcel mosaic with per-parcel corduroy, and two rotated
+tuft-scale octaves. The verge, the open field and the instanced grass cards all
+read from the same pair of turf colours, which is what keeps them inside one
+tonal range — if you retune one, retune all three. Stripe profiles are a
+*flattened sine*, never a square wave: a hard band pair aliases into fine
+corduroy at grazing angles.
+
+`detail` scales the grass-card budget (0 / 46 k / 132 k), tree count and whether
+the spectator estate is built at all.
+
 ### `car/livery.js`
 ```js
 TEAMS                 // 10 teams x 2 drivers
 teamById(id) / fullGrid() -> [{ team, driver, number, index, seat }]
-buildLiveryTexture(team, driver) -> CanvasTexture   // memoised, flipY = false
+buildLiveryTexture(team, driver, seat?) -> CanvasTexture   // memoised, flipY = false
+bodySurfaceMaps() -> { normalMap, ormMap, clearcoatMap }   // shared body relief
+numberPanelTexture(team, driver) -> CanvasTexture
+buildTeamDecals(entry, materials) -> Group   // rear-wing panels + halo tip sleeve
 makeDecalPlane(name, w, h, material) -> Mesh
-BODY_Z0 / BODY_Z1 / bodyU(z) / BODY_V
+circumferenceAt(u) -> metres
+BODY_Z0 / BODY_Z1 / BODY_LENGTH / bodyU(z) / BODY_V / LIVERY_W / LIVERY_H
+
+// driver helmet (per DRIVER, not per team)
+helmetTexture(team, driver) -> CanvasTexture        // sphere unwrap, see below
+createHelmetMaterial(team, driver) -> MeshPhysicalMaterial
+HELMET_UV_SPARE       // v below this is a flat strip for UV-pinned sub-parts
+
+// halo — the spline lives here because the coloured tip must share it
+haloCurve() -> CatmullRomCurve3
+haloProfile(n, grow?) -> Vector2[]                 // teardrop, (across, vertical)
+sweepUpLocked(curve, profile, segments) -> { geometry, sections }
 ```
 **BODY-UV SPACE** (shared with `chassis.js` and `materials.js`):
 `u` = longitudinal, 0 at the nose tip → 1 at the tail (`bodyU(z)`);
 `v` = circumferential, `0.00` right flank → `0.25` top → `0.50` left flank →
 `0.75` floor → `1.00` right again. The livery canvas is 2048×1024 and
 `flipY = false`, so canvas Y maps straight to v.
-A new team is just a new `TEAMS` entry; override `team.paint(ctx, W, H, team, driver)`
+
+**THE RIGHT FLANK IS ROTATED 180°, NOT MIRRORED.** Two flips stack there and
+fixing only one is what makes sponsor wordmarks read backwards:
+`v` is the ring angle measured **up** from +X, so on the right flank increasing
+`v` climbs the car while increasing canvas Y goes down (the texture is upside
+down); and an observer on that side sees the nose on their right, so increasing
+`u` runs right-to-left for them. Hence `painter.text(..., { face: 'right' })`
+draws with `scale(-1, -1)`. `face: 'left'` is drawn as-is; `face: 'top'` is
+rotated −90° and reads from behind the car. `mirrorPoly` reflects `v` about 0.25
+and is already correct for both flanks.
+
+**HELMET-UV SPACE** — authored directly against `THREE.SphereGeometry`:
+`u = phi/2π` with the seam at the **back** of the helmet, `v = 1 − θ/π` so
+`v = 1` is the crown. The visor aperture is painted at `u 0.235..0.765`,
+`v 0.115..0.665` and the glass patch sits inside it. `chassis.js` rotates the
+sphere a quarter turn about +Y so `u = 0.5` faces −Z. Parts merged into the
+helmet bucket that have no meaningful unwrap (aero fin, chin bar) pin every UV
+into the flat strip at `v < HELMET_UV_SPARE`.
+
+A new team is just a new `TEAMS` entry; override `team.paint(ctx, W, H, team, driver, seat)`
 for a bespoke painter.
 
 ### `car/chassis.js`
 ```js
-buildChassisGeometry() -> { buckets: Map<materialName, BufferGeometry>, drsFlap }
+buildChassisGeometry(detail?) -> { buckets: Map<materialName, BufferGeometry>, drsFlap }
 createCarModel(entry, { liveryTexture, detail }) -> CarModel
 model.group / model.materials / model.wheels / model.anchors
 model.setDRS(0..1) / setSteer(rad) / setWheelSpin([4]) / setSuspension([4]) / setBrakeHeat(t)
 AXLE_FRONT_Z, AXLE_REAR_Z, WHEELBASE, TRACK_FRONT, TRACK_REAR, CAR_LENGTH, CAR_WIDTH
 ```
-Body pieces are **merged per material** (~8 meshes) and the geometry is cached
+Body pieces are **merged per material** (9 meshes) and the geometry is cached
 and shared by all 20 cars; only materials differ. Anything that animates must be
 a separate child (see `drsPivot`).
 `anchors = { cockpitEye, chaseTarget, nose, tail, exhaust, roll, frontWing }`.
+
+Bucket names are `paint, carbon, carbonMatte, cockpitTrim, helmet, darkMetal,
+glass, exhaust, rainLight`. All but `helmet` are keys on the `materials.js`
+bundle. **`helmet` is not** — `CarModel` attaches
+`materials.helmet = createHelmetMaterial(team, driver)` before it walks the
+buckets, because helmets are per driver while the geometry is shared. Anything
+else added to the bundle from outside is disposed correctly, since
+`materials.dispose()` walks its own values.
+
+**WEAVE UV SCALE (do not ship raw loft/extrude UVs into a carbon bucket).**
+`materials.js` tiles the shared 0.25 m weave by `(4, 8)` for `carbon` and
+`(3.4, 3.4)` for `carbonMatte`, so one UV unit must span `repeat * TOW_TILE`
+metres of real surface. `chassis.js` exposes that as the `WEAVE` table and three
+helpers — `loftUV(g, sections, tileU, tileV)` (perimeter/arc-length, for
+anything from `loft`), `metricUV(g, tileU, tileV)` (per-vertex triplanar, for
+extrudes and boxes) and the `matteUV` / `glossUV` shorthands. Default loft UVs
+run 0..1 across a 30 mm blade and 0..1 along a 2 m halo, which stretches 5 mm
+tows into 100:1 bands: that is what makes a halo read as a rubber hose and aero
+furniture read as painted plastic.
+
+**Gloss vs matte carbon is a LOOK decision, not a naming one.** `carbon` is a
+full clearcoat lobe at `envMapIntensity 1.5`; any large, near-flat, sky-facing
+panel put there mirrors the whole hemisphere and silhouettes as one uniform navy
+slab. The entire front wing, all endplates, footplates, pylons and the underbody
+are therefore `carbonMatte`; only the rear plane, beam wing, DRS flap and mirror
+housings — which sit edge-on to the sky — keep the gloss.
 
 ### `car/materials.js`
 `createCarMaterials(team, liveryMap)` → `{ carbon, carbonMatte, paint,
@@ -408,16 +527,51 @@ the only thing that touches the scene graph — call it once per RENDER frame.
 
 ### `camera/cameras.js`
 ```js
-const rig = new CameraRig(camera, { circuit, topSpeed });
+const rig = new CameraRig(camera, { circuit, topSpeed, replaySeconds = 24 });
 rig.follow({ position, quaternion, speed, telemetry })   // live references
-rig.setMode('chase'|'cockpit'|'halo'|'tv'|'hero'|'wide') / rig.cycleMode()
-rig.update(dt) / rig.snap() / rig.addShake(0..1)
-rig.orbitSpeed   // set to 0 for a deterministic hero pose
-CAMERA_MODES
+rig.setMode(mode, { instant, transition })  / rig.cycleMode()
+rig.update(dt) / rig.snap() / rig.addShake(0..1) / rig.setBaseFov(deg)
+
+// read-back after update(dt)
+rig.position / rig.lookAt / rig.velocity / rig.fov / rig.roll / rig.focusDistance
+rig.mode / rig.roadShake / rig.shake
+
+// tunables (all live)
+rig.chase = { back, backSpeed, height, heightSpeed, fov, fovSpeed,
+              lookAhead, lookAheadSpeed, swing, outside, rollPerG }
+rig.mounts = { cockpitEye, tcam, bumper, chaseFocus }   // per-rig Vector3 copies
+rig.orbitAngle / orbitAngleTrim / orbitSpeed / orbitRadius / orbitHeight
+rig.orbitFov / orbitAim / orbitDolly / orbitLead        // hero; orbitSpeed = 0 = static
+rig.transitionTime / rig.tvHoldMin / rig.tvHoldMax
+rig.tvCameras           // the generated world-feed plan (read only)
+
+// replay
+rig.replay              // ReplayBuffer — always recording, even during playback
+rig.startReplay({ offset, rate, mode }) -> bool
+rig.stopReplay() / rig.seekReplay(secondsAgo) / rig.setReplayRate(r)
+rig.replaying / rig.replayProgress / rig.recording
+
+CAMERA_MODES = ['chase','cockpit','halo','bumper','tv','hero','wide']
+MOUNTS                  // module-level defaults for rig.mounts
+ReplayBuffer            // { push(dt, state), sample(t), oldest, newest, duration, clear() }
 ```
+`setMode` cross-fades position/look/FOV/roll over `transitionTime` (smootherstep);
+any change **into or out of `tv` is a hard cut**, because a world feed cuts.
+
 Springs use **velocity feed-forward** (damping is relative to the target's own
-velocity), otherwise a chase camera lags by `2v/ω` — ~35 m at racing speed.
-Cockpit/halo are rigid (`stiffness = 1e6`); only the look direction lags.
+velocity), otherwise a camera lags by `2v/ω` — ~35 m at racing speed. Chase
+springs the follow **yaw**, not the position, so cornering lag reads as a
+broadcast swing rather than as bad framing. `wide` feeds forward its circuit
+anchor for the same reason. Cockpit/halo/bumper are rigid; only the look
+direction and the helmet lag.
+
+**Framing rule.** Every solver picks its FOV from a target subject size, then
+expresses lead room / headroom / swing limits as a *fraction of the half-FOV*.
+Do not add framing offsets in metres — they compose correctly at one distance
+only.
+
+`rig.focusDistance` is the live subject distance; `core/engine.js` feeds it to
+`postfx.settings.dof.focus` for rig-driven DOF shots.
 
 ### `hud/hud.js`
 ```js
@@ -430,14 +584,40 @@ formatLapTime(seconds) / formatGap(seconds)
 
 ### `fx/particles.js`
 ```js
-const fx = new Particles(scene, { maxSmoke, maxDust, maxSpark, maxSpray, maxDebris });
-fx.emitSmoke(pos, vel, n, { colour }) / emitDust / emitSparks / emitSpray / emitDebris
+const fx = new Particles(scene, { maxSmoke, maxDust, maxSpark, maxSpray, maxDebris, maxHaze, maxWind });
+fx.attachRenderer(renderer, camera, postfx)      // soft particles + heat refraction
+fx.emitSmoke(pos, vel, n, { colour }) / emitDust / emitSpray / emitDebris
+fx.emitSparks(pos, vel, n, { floor, tangent, spread, rise, jitter, drag, colour })
+fx.emitLockupHaze / emitMarbles / emitCarbonShards / emitContact / emitHeatHaze
 fx.driveFromCar(car, dt, wetness)   // reads telemetry and emits the right effects
-fx.update(dt) / fx.setWetness(w) / fx.setViewport(heightPx, fovDeg) / fx.dispose()
+fx.update(dt) / fx.setWetness(w) / fx.setViewport(heightPx, fovDeg) / fx.reset() / fx.dispose()
 ```
 **Particle `size` is a world-space RADIUS IN METRES**, converted to pixels in the
 vertex shader by `uPixelScale = viewportHeight / (2 tan(fov/2))`. Call
 `setViewport` whenever the viewport or FOV changes.
+
+**`pos` / `vel` may be the caller's scratch vectors.** Every emitter jitters into
+its own private scratch, so passing the module-level `_p` / `_v` (which is what
+`driveFromCar` does, to stay allocation-free) is safe. Emitters used to
+`set()` the vector they were still reading their origin from: x/z random-walked
+and y — with no zero-mean term — climbed monotonically per particle, which lifted
+the tail of each frame's burst up to a metre off the ground. Do not reintroduce
+that pattern.
+
+**`emitSparks(pos, vel, …)` takes a WORLD velocity**, not a car-relative one. A
+chip scraped off the plank leaves at a fraction of the car's own velocity
+(`driveFromCar` uses `0.62 · (fwd·u + right·v)`) and air-brakes from there, so it
+trails the car in the car's frame while still moving forward in the world.
+`tangent` (unit direction of travel) orients the launch fan across the direction
+of travel; `floor` is the bounce plane.
+
+**Streaked families (`STRETCH`) smear along APPARENT motion**, `aVel - uCamVel`,
+scaled by `uCamRel` (1 for sparks, 0 for the wind pool) and capped at
+`uMaxStreak` pixels. `Particles.update()` finite-differences the camera's own
+world velocity, discarding teleports. The sprite stays centred on the particle's
+true position with a one-sided capsule inside it — centring it on the middle of
+the streak pushes a ground-skimming spark below the tarmac and the depth test
+eats it.
 
 ### `audio/engine.js`
 ```js
@@ -451,15 +631,67 @@ capture silent and error-free.
 
 ### `weather/weather.js`
 ```js
-const weather = new Weather({ sky, lighting, circuit, scene, carMaterials, trackMaterial });
-weather.setState('dry'|'cloudy'|'damp'|'wet'|'storm', { immediate })
-weather.update(dt, cars, focusPos)
-weather.wetness / weather.rain / weather.label
-weather.gripAt(s, lateral) -> 0..1     // feed into Vehicle.surfaceProbe
-weather.dryness                        // Float32Array per circuit sample
+const weather = new Weather({ sky, lighting, circuit, scene,
+                              camera, rig, particles,      // optional
+                              carMaterials, trackMaterial });
+
+weather.setState(name, { immediate, transition })
+weather.update(dt, cars, focus)        // cars = field.cars; focus = player position
+
+// --- state -----------------------------------------------------------------
+weather.state / .label / .params       // params = the live interpolated set
+weather.wetness / .rain                // 0..1, what the SKY is doing
+weather.surfaceWater / .lineWater      // 0..1, what the ROAD is actually like
+weather.conditions                     // HUD-ready summary object
+
+// --- surface, for physics/vehicle.js ---------------------------------------
+weather.gripAt(s, lateral) -> 0..1          // feed into Vehicle.surfaceProbe
+weather.probe(s, lateral, speed)            // -> { grip, drag, water, aquaplane }
+weather.waterDepthAt(s, lateral) -> 0..1    // 1 = standing water
+weather.aquaplaneRisk(s, lateral, speed)    // -> 0..1
+weather.drynessAt(s, lateral) -> 0..1
+
+// --- fields ----------------------------------------------------------------
+weather.dryness                        // Float32Array per circuit sample (racing line)
+weather.water / .basin / .rubber       // Float32Array[n * 21], (sample, lane) grid
 weather.trackWetnessTexture            // DataTexture, u = s / circuit.length
-WEATHER_STATES
+weather.wetMapTexture                  // DataTexture, world-XZ projection
+weather.dispose()
+
+WEATHER_STATES / WEATHER_ORDER
 ```
+**States** (wettest-last): `dry`, `lightCloud`, `overcast`, `drying`, `lightRain`,
+`heavyRain`. The old names `cloudy | damp | wet | storm | rain` are still accepted
+and alias onto these. Every state is a set of continuously interpolated scalars,
+so a transition between *any* two is valid; `?weather=<name>` pins a state for the
+live game and for every capture shot.
+
+**The water field is simulated, not painted.** A `n x 21` (arc length x lane) grid
+holds film depth. Rain fills it, sun and wind evaporate it, cars wipe it, and each
+node's *capacity* comes from a boot-time measurement of how much of a local minimum
+the road mesh actually is (`basin`) times how rubbered-in it is (`rubber`, a slow
+integral of traffic). Because removal is proportional to depth, the equilibrium is
+`inflow / removal`: a swept lane settles at a thinner film under rain and goes dry
+when the rain stops, so **the drying line and the puddles are emergent**, not
+authored. `setState(..., { immediate })` seeds the closed-form equilibrium so a
+capture opens on the right-looking track instead of needing minutes of running.
+
+**Exposure discipline.** Nothing here may cross the `postfx` calibration (diffuse
+white 1.0, bloom threshold 1.25). Measured, all six states at `tv`/`chase`: p99 ≤
+0.93, clipped pixels ≤ 0.06%. Two hard-won rules:
+- **Only `exposureBias` changes image brightness.** `lighting`'s meter is driven by
+  sky radiance, so dimming the sky, the ambient or the haze makes the meter open up
+  by the same amount — measured, `skyDim`, `envScale` and `fogScale` are all
+  *self-cancelling*. The per-state `ev` (stops) is applied as
+  `lighting.exposureBias *= 2^ev`. It must **not** go through
+  `sky.exposureCompensation`: `sky.js` assigns that field itself every update, so a
+  weather trim written there is silently discarded.
+- **Wet tarmac gets `envMapIntensity ≤ 1.0`.** At the grazing angles a wet track
+  spends its screen area at, Fresnel is already ~1, so anything above 1.0 has the
+  road out-radiating the sky it reflects and the far field goes milky.
+
+`core/engine.js` adds `rain * 0.0020` to `scene.fog.density` on top of a ~0.00044
+base, so the wet states carry `fogScale < 1` to keep the *product* sane.
 
 ### `game/race.js`
 Race control (the session) **and** the game's front end. The constructor
@@ -478,9 +710,14 @@ session.carDots()          // minimap positions
 // weekend
 session.beginWeekend(format?, opts?)     // 'quick'|'grandPrix'|'sprint'|'timeTrial'
 session.beginSession(type, opts?)        // 'practice'|'q1'|'q2'|'q3'|'race'|'timeTrial'
+                                         // opts: { laps, minutes, formation, formationMetres,
+                                         //         playerSlot, seedGrid }
 session.advanceWeekend() / session.nextSessionType
 session.classify()                       // -> [{ position, code, timeText, points, ... }]
 session.setDifficulty('rookie'|'amateur'|'pro'|'expert'|'legend')
+session.seedGrid({ scatter?, playerSlot? })   // invent a qualifying-shaped grid
+session.gridTimes                        // pole-relative quali deficits, parallel to gridOrder
+session.playerSlot                       // 1-based forced grid slot, or null
 
 // race control
 session.setFlag(f) / session.localFlag(sector, kind, seconds)
@@ -500,17 +737,48 @@ chequered`.
 
 **It writes to the sim**, in three documented places only: `_kinematic()` poses
 a car along the circuit where the tyre model cannot help (formation lap, pit
-lane, garage); SC/VSC/limiter clamp `vehicle.u/v` *after* `field.update()` has
-stepped physics; and `cfg.mass` / `cfg.tyreWearRate` track fuel and compound
+lane, garage, and `_updateParked()` for eliminated/retired cars, which must be
+re-posed every frame or the field's AI simply drives them out of the garage
+again); SC/VSC/limiter clamp `vehicle.u/v` *after* `field.update()` has stepped
+physics; and `cfg.mass` / `cfg.tyreWearRate` track fuel and compound
 (`_deriveGeometry()` is re-run so the static corner loads stay consistent).
+
+**Never set `car.inPit`.** `OpponentField.update()` reads that flag as "a stop is
+in progress" and hands the car to `_stepPit`, which dereferences `ai._pit` — an
+object only the field creates. Race control parks cars with `_kinematic` instead.
+
+**Gaps and intervals come from a timing trace, not from metres over a speed.**
+Every driver banks `(progress, time)` into a 2048-sample ring at 30 Hz (~68 s,
+about one lap). `_traceTimeAt(st, p)` binary-searches it for when that car was at
+distance `p`, so a gap is literally "how long ago was the car ahead standing where
+I am now" — stable through a braking zone, and interpolated to the millisecond.
+`gap` is the measured quantity and `interval` is its first difference, so the
+intervals telescope into the gap exactly the way a timing screen does. `progress`
+is rebuilt from `lapsDone * length + s` on any jump over 45 m (a restage), never
+integrated across it. `snapshot()` publishes `gap`/`interval` as **`null`**, never
+`NaN`, when a driver has no time to compare.
 It also publishes `telemetry.{fuelKg, compound, tyreAge, tyreLife}` for the HUD,
 drives `environment.setStartLights(n)` for the five-red-lights sequence, and
 rewrites the `aCell` attribute of the `MarshalPosts` flag instances so local
 yellow/blue/chequered flags actually fly.
 
+DRS follows the real rule: entitlement is latched when a car crosses a zone's
+`detectS` within `DRS_WINDOW` (1.0 s) of the car ahead **on the road**, holds for
+that zone only, and is re-decided at every detection loop. `state[i].drs` is the
+entitlement; `state[i].drsOpen` (what `snapshot()` publishes as `drs`) is the flap
+actually being open, which is what a tower's DRS pill means.
+
+Starting compounds are chosen by `_startingCompound()` — softs and hards get
+likelier toward the front and back of the grid respectively, so no contiguous
+block of one compound can form. `seedGrid()` invents a qualifying-shaped order
+from the AI personas plus ~0.2 s of driver scatter, calibrated so the pecking
+order survives but team-mates interleave.
+
 Exports: `RaceSession` (default too), `RaceFrontEnd`, `POINTS`, `TYRES`,
 `DRY_COMPOUNDS`, `DIFFICULTIES`, `SESSION_DEFS`, `WEEKEND_FORMATS`,
-`PIT_SPEED_LIMIT`, `formatDelta`, `formatClock`, `formatSector`.
+`PIT_SPEED_LIMIT`, `formatDelta`, `formatClock`, `formatSector`,
+`formatRaceTime` (hours field; `formatLapTime` has none, so a grand prix
+classified through it reads "63:12.480" instead of "1:03:12.480").
 
 **Front end.** `RaceFrontEnd` mounts `#apex-frontend` (z-index 40) into `#app`
 and owns the title, setup, pause, settings and results screens, styled to the
@@ -521,11 +789,22 @@ HUD's design language. It drives the engine only through documented API
 `tools/shot.mjs` output is untouched. Query flags: `?ui=0` force off,
 `?ui=1` force on (which is how the shell itself can be screenshotted).
 
+The setup screen adds a **STARTING GRID** row (`AS QUALIFIED | POLE | P5 | P10 |
+P16 | LAST`) which sets `session.playerSlot`. Attract mode borrows the hero rig
+and hands its defaults back in `_startSession()`; the shell owns `orbitAngle`
+while it is up (bounded sway around `ATTRACT_ANGLE`) because the rig's own
+`orbitSpeed` integrates without bound and would rotate the framing away.
+
 Race control likewise gets out of the way during a capture: it observes timing
 and standings but never steers, and `seedReferenceTimes()` gives the staged
 field a coherent set of lap/sector times derived from the AI speed profile so
-the `hud` shot shows a real timing tower instead of dashes. The `grid` shot gets
-five red lights on the gantry.
+the `hud` shot shows a real timing tower instead of dashes — seeded so the
+timesheet AGREES with the running order (the car in front is, on average, the
+quicker car), because a leader a second a lap slower than P4 is what makes a
+tower read as fake. The `grid` shot gets five red lights on the gantry **and is
+restaged into `gridOrder`** — the harness stages by car index, which is the entry
+list, and produced a photograph with both cars of every team side by side in all
+ten rows.
 
 ---
 

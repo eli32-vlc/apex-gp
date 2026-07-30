@@ -392,7 +392,12 @@ export function createCarMaterials(team, liveryMap) {
     aoMap: floorWeave.ormMap,
     roughnessMap: floorWeave.ormMap,
     roughness: 1, metalness: 0.08,
-    color: 0xbfbdbb,
+    // A brake duct is a CARBON fairing. `0xbfbdbb` is a 0.75-albedo dielectric —
+    // white plastic — and it multiplied a carbon weave that is already pale in
+    // its own right, so the ducts read as cream-coloured tubes poking out of
+    // every wheel and were the last thing on the car that looked like a toy.
+    // Keep a touch of grey so the weave and the AO still read.
+    color: 0x2e2f31,
     clearcoat: 0.3, clearcoatRoughness: 0.4,
     envMapIntensity: 0.9,
   });
@@ -411,7 +416,13 @@ export function createCarMaterials(team, liveryMap) {
 
   const haloTip = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(team.accent),
-    roughness: 0.24, metalness: 0.35,
+    // The halo sleeve is PAINTED CARBON under a clearcoat, and from the cockpit
+    // camera it fills the bottom third of the frame. At roughness 0.24 plus a
+    // full clearcoat the base lobe was as sharp as the coat, so the hoop picked
+    // up one broad specular band down its length and read as a glossy rubber
+    // hose. Let the clearcoat own the sharp highlight; the paint under it is
+    // matte, which is what makes it read as a painted structural part.
+    roughness: 0.46, metalness: 0.22,
     clearcoat: 1, clearcoatRoughness: 0.06,
     clearcoatNormalMap: flake,
     clearcoatNormalScale: new THREE.Vector2(0.12, 0.12),
