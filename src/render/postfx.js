@@ -185,7 +185,7 @@ const RESOLVE_FRAG = /* glsl */ `
    * This is THE reason a 0.90-blend TAA reads as vaseline. Reprojection lands on
    * a subpixel offset every single frame, so a bilinear fetch low-passes the
    * accumulator once per frame; at 0.90 the frame you are looking at is ~10
-   * generations of that filter deep. Measured on `chase`, the car region's mean
+   * generations of that filter deep. Measured on 'chase', the car region's mean
    * gradient went 9.51 (TAA off) -> 7.53 (TAA on, bilinear): a 21% loss of edge
    * energy on the SUBJECT, which is four times what the motion-blur pass was
    * costing it. A 9-tap Catmull-Rom collapsed to 5 bilinear fetches has a
@@ -527,7 +527,7 @@ const MOTION_BLUR_FRAG = /* glsl */ `
    * reconstruction filter cannot produce it on its own: the car sits inside
    * 32 px tiles that also contain 226 px/frame of tarmac, so neighbour-max hands
    * every car pixel the tarmac's velocity and the gather smears the ground's
-   * colour up to half a tile inside the silhouette. Measured on `chase`: the car
+   * colour up to half a tile inside the silhouette. Measured on 'chase': the car
    * body's own screen velocity is 0.8 px/frame, the wing 0.35, while the kerb
    * beside it is 226 and the near tarmac 176. The subject is not ambiguous — it
    * is simply the only thing that is both CLOSE and STATIONARY IN SCREEN SPACE,
