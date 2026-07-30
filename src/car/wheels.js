@@ -563,10 +563,12 @@ const coverPlaneX = (halfWidth) => halfWidth * 0.80;
  * opens 28 % of a narrow annulus, which works out at 11 % of the cover face, so
  * every web is 2.6x wider than the slot beside it.
  *
- *   COVER_SLOT_R0 / R1   0.545 .. 0.822 of RIM_RADIUS. The hub boss inside and
- *                        the outer 18 % of the radius are solid.
+ *   COVER_SLOT_R0 / R1   0.640 .. 0.838 of RIM_RADIUS: a 45 mm vent ring out by
+ *                        the flange. The hub boss inside and the outer 16 % of
+ *                        the radius are solid.
  *   COVER_SLOT_HALF      angular half-width, rad. Pitch is 2pi/12 = 0.5236, so
- *                        2*0.080 / 0.5236 = 31 % open, i.e. 12 % of the face.
+ *                        2*0.074 / 0.5236 = 28 % open over an annulus that is
+ *                        itself 30 % of the face area — 8 % of the cover opens.
  *   COVER_DISH           the face is pulled 14 mm inboard toward the hub and
  *   COVER_LIP            rolls 5.5 mm back out over the last 10 % of the radius.
  *                        That roll is what catches a rim highlight; without it a
@@ -577,9 +579,14 @@ const COVER_HUB_HOLE = 0.040;
 const COVER_DISH = 0.014;
 const COVER_LIP = 0.0055;
 const COVER_SLOTS = 12;
-const COVER_SLOT_R0 = RIM_RADIUS * 0.525;    // 0.1200
-const COVER_SLOT_R1 = RIM_RADIUS * 0.822;    // 0.1879
-const COVER_SLOT_HALF = 0.0800;              // 2*0.08/0.5236 = 30.6 % open, webs 2.3x
+// The slots were 0.525..0.822 R — 68 mm long on a 217 mm radius, i.e. a third of
+// the way to the centre. At that length twelve of them read as twelve SPOKES
+// however solid the paint between them is, because the eye reads the long thin
+// dark bars, not the field they sit in. A real cover's vent ring is short and
+// sits out near the flange.
+const COVER_SLOT_R0 = RIM_RADIUS * 0.640;    // 0.1463
+const COVER_SLOT_R1 = RIM_RADIUS * 0.838;    // 0.1916
+const COVER_SLOT_HALF = 0.0740;              // 2*0.074/0.5236 = 28 % open, webs 2.5x
 const COVER_SLOT_TWIST = 0.115;
 
 /** Outboard offset of the cover face at radius `r`, metres. */
@@ -629,27 +636,35 @@ function dishRadially(g, bias) {
 }
 
 /**
- * Bake the wheel-well gradient into the cover's vertex colours.
+ * The wheel-well gradient, as GLSL rather than as vertex colours.
  *
  * A dished cover sunk 40 mm inside a 720 mm tyre is DARKER and BLUER toward the
  * hub: the well shades it and what light does reach the recess is sky ambient,
- * not sun. Without that gradient a one-colour painted disc renders as a flat
- * saturated plastic lid however good its clearcoat is — the specular has nothing
- * to sit against. `_coverMaterial()` runs with `vertexColors`, so EVERY geometry
- * it is used on has to come through here, including the merged low-detail rim.
+ * not sun. Two occluders, not one — the well shades the hub, and the tyre's own
+ * bead flange overhangs the last 14 % of the radius, which is the darkest band
+ * on a real cover and the thing that stops the disc silhouetting as a sticker.
+ *
+ * IT CANNOT BE A VERTEX ATTRIBUTE. `ExtrudeGeometry` runs earcut, and earcut
+ * triangulates a 96-gon with twelve slot holes into long radial SLIVERS: a
+ * single triangle can span r = 0.03 to r = 0.21, so a per-vertex ramp gets
+ * linearly interpolated across the whole radius and the face renders as a set of
+ * hard straight bands. (That is visible in `shots/w1-crop2.png` — the horizontal
+ * streaks across the paint.) Evaluated per fragment from the fragment's own
+ * radius it is exact whatever the triangulation does.
  */
-function coverVertexShade(g) {
-  const p = g.attributes.position;
-  const col = new Float32Array(p.count * 3);
-  for (let i = 0; i < p.count; i++) {
-    const t = smoothstep(0.06, 0.90, Math.hypot(p.getY(i), p.getZ(i)) / COVER_OUTER);
-    col[i * 3] = lerp(0.40, 1.00, t);
-    col[i * 3 + 1] = lerp(0.45, 1.00, t);
-    col[i * 3 + 2] = lerp(0.56, 1.00, t);
+const COVER_SHADE_GLSL = `
+  {
+    float r = vCoverR;
+    // The recess is 14 mm deep in a 217 mm disc, not a cave: at a 0.34 floor
+    // spread over 86 % of the radius the middle of the cover read as a black
+    // hole with a bump in it. Keep the ramp tight and shallow so it models a
+    // dish, and let the flange band carry the strong occlusion.
+    float well = smoothstep(0.00, 0.46, r);
+    float flange = 1.0 - 0.40 * smoothstep(0.87, 1.02, r);
+    float k = mix(0.62, 1.0, well) * flange;
+    diffuseColor.rgb *= vec3(k, k * mix(1.05, 1.0, well), k * mix(1.18, 1.0, well));
   }
-  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  return g;
-}
+`;
 
 /** Rim barrel: the structural wheel, bead flanges seated on the tyre profile. */
 function buildRimBarrelGeometry(halfWidth) {
@@ -746,17 +761,29 @@ function buildWheelCoverGeometry(halfWidth) {
   // Flush: 4 mm of total relief. It reads as a machined cap sitting IN the dish,
   // where the old 43 mm hex read as a road-car centre lock sitting on top of it.
   const capX = plane + coverDish(0.030) + DEPTH;
-  for (const [r0, r1, len, at] of [
-    [0.058, 0.0555, 0.0055, -0.0030],
-    [0.036, 0.0285, 0.0040, 0.0020],
-  ]) {
-    const step = new THREE.CylinderGeometry(r1, r0, len, 32);
-    step.rotateZ(-Math.PI / 2);
-    step.translate(capX + at + len / 2, 0, 0);
-    parts.push(step);
-  }
 
-  return coverVertexShade(mergeGeometries(parts));
+  // NO HUB BOSS. A 3.5 mm machined step at r = 0.062..0.092 was tried to break
+  // up the soft dark patch where the dish bottoms out, and at this camera
+  // obliquity its side wall projects into a fat drum sitting on the paint — it
+  // cost more than the smudge did. The dish reads as a dish; leave it.
+  const collar = new THREE.CylinderGeometry(0.0555, 0.058, 0.0055, 32);
+  collar.rotateZ(-Math.PI / 2);
+  collar.translate(capX - 0.0002, 0, 0);
+  parts.push(collar);
+
+  // A SPUN DOME, not a second cylinder. A flat disc facing straight outboard
+  // takes almost no sun at this camera height, so the old stepped cap rendered as
+  // a bright collar with a dead black ellipse inside it — a donut, or a nipple,
+  // depending on the light. A 5 mm dome sweeps its normal through the whole
+  // upper hemisphere, so it always carries a gradient and a highlight.
+  const CAP_R = 0.036, CAP_H = 0.0050;
+  const R = (CAP_R * CAP_R + CAP_H * CAP_H) / (2 * CAP_H);
+  const dome = new THREE.SphereGeometry(R, 28, 6, 0, Math.PI * 2, 0, Math.asin(CAP_R / R));
+  dome.rotateZ(-Math.PI / 2);
+  dome.translate(capX + 0.0060 - R, 0, 0);
+  parts.push(dome);
+
+  return mergeGeometries(parts);
 }
 
 /**
@@ -770,13 +797,17 @@ function buildWheelNutGeometry(halfWidth) {
   const parts = [];
   const plane = coverPlaneX(halfWidth);
 
-  // Retaining bolts, sunk into the dish around the cap.
+  // Retaining bolts, sunk into the dish around the cap. At 5.8 mm standing
+  // 1.5 mm proud they caught a specular each and rendered as six blown white
+  // dots on the paint — the one thing on the cover that was not the cover.
+  // Halved and dropped flush, so they read as fasteners at 1 m and as nothing
+  // at 5 m, which is what they do on the car.
   for (let i = 0; i < 6; i++) {
     const a = (i / 6) * Math.PI * 2 + 0.26;
     const r = 0.080;
-    const b = new THREE.CylinderGeometry(0.0058, 0.0058, 0.0065, 6);
+    const b = new THREE.CylinderGeometry(0.0040, 0.0040, 0.0055, 6);
     b.rotateZ(-Math.PI / 2);
-    b.translate(plane + coverDish(r) + 0.0115, Math.cos(a) * r, Math.sin(a) * r);
+    b.translate(plane + coverDish(r) + 0.0095, Math.cos(a) * r, Math.sin(a) * r);
     parts.push(b);
   }
 
@@ -947,10 +978,51 @@ function buildBrakeDuctGeometry(side, front, high, halfWidth) {
   // instead of framing daylight. Two rings back to back — RingGeometry is
   // single sided and the wheel is seen from both flanks.
   for (const n of [1, -1]) {
-    const plate = new THREE.RingGeometry(0.058, 0.1945, 48, 1);
+    const plate = new THREE.RingGeometry(0.022, 0.1945, 48, 1);
     plate.rotateY(n * out * Math.PI / 2);
     plate.translate(-out * (0.093 + (n > 0 ? 0 : 0.0015)), 0, 0);
     parts.push(plate);
+  }
+
+  // --- outboard shroud -----------------------------------------------------
+  // MEASURED FROM THE FRAME, not assumed: at `wheel` the cover's slot ring was
+  // showing the yellow caliper and a lit background patch straight through it.
+  // The backplate above is 215 mm behind the cover face, and a sight line into a
+  // slot is oblique — at 25 deg it drifts 100 mm radially over that distance, so
+  // it clears the drum mouth (r 0.194) and the plate edge alike and comes out in
+  // daylight. Nothing 200 mm back can close a 6 mm slit; the closure has to sit
+  // just behind the slits.
+  //
+  // So: a top-hat backing 30-86 mm inboard of the cover face, full circle, from
+  // the barrel bore right across to the hub. Every slot now looks into a
+  // shadowed conical recess about 40 mm deep — real machined depth — and because
+  // this is the DUCT material it carries the disc's radial glow bleed, which is
+  // what actually reads through a spinning slot ring on a real car. You never
+  // see the disc itself through a 6 mm slit at 120 mm; you see the drum interior
+  // it is cooking.
+  const sx = (d) => out * (halfWidth * 0.80 - d);
+  const SHROUD = [[0.2085, 0.1180, 0.030, 0.068], [0.1180, 0.0200, 0.068, 0.086]];
+  for (const [rA, rB, dA, dB] of SHROUD) {
+    // `rotateZ(-pi/2)` puts radiusTop at +X, so the OUTBOARD radius has to be
+    // handed to `radiusTop` on the +X side and to `radiusBottom` on the -X side.
+    // Mirroring with `scale(-1,1,1)` instead would invert the winding.
+    const cone = new THREE.CylinderGeometry(out > 0 ? rA : rB, out > 0 ? rB : rA,
+      Math.abs(sx(dA) - sx(dB)), 56, 1, true);
+    cone.rotateZ(-Math.PI / 2);
+    cone.translate(sx((dA + dB) / 2), 0, 0);
+    parts.push(cone);
+  }
+
+  // Twelve shallow ribs on the shroud cone, clocked half a pitch off the cover
+  // slots so a slot always frames a rib edge rather than dead flat carbon. This
+  // is the only structure in the aperture when the brakes are cold.
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2 + Math.PI / 12;
+    const rib = new THREE.BoxGeometry(0.040, 0.088, 0.0075);
+    rib.translate(0, 0.163, 0);
+    rib.rotateX(a);
+    rib.translate(out * (halfWidth * 0.80 - 0.052), 0, 0);
+    parts.push(rib);
   }
 
   // Inboard fence plate — the visible carbon "cake tin" behind the wheel.
@@ -1299,9 +1371,9 @@ export class WheelSet {
         // One mesh for the whole wheel at distance. The barrel and the nut live
         // inside the tyre, so the COVER material is the one that has to be
         // right: a dark-metal disc at 70 m loses the team colour that reads at 3 m.
-        const rim = new THREE.Mesh(assets.geometry(geoKey(`rimLow/${hw}`), () => coverVertexShade(mergeGeometries([
+        const rim = new THREE.Mesh(assets.geometry(geoKey(`rimLow/${hw}`), () => mergeGeometries([
           buildRimBarrelGeometry(hw), buildWheelCoverGeometry(hw), buildWheelNutGeometry(hw),
-        ]))), this._coverMaterial());
+        ])), this._coverMaterial());
         rim.scale.x = c.side;
         spinGroup.add(rim);
       }
@@ -1327,7 +1399,7 @@ export class WheelSet {
       );
       steerPivot.add(caliper);
 
-      const ductMat = this._ductMaterial();
+      const ductMat = this._ductMaterial(c.side);
       this.ductMaterials.push(ductMat);
       const duct = new THREE.Mesh(
         assets.geometry(geoKey(`duct/${c.side}/${c.front}/${high}`), () => buildBrakeDuctGeometry(c.side, c.front, high, hw)),
@@ -1480,15 +1552,76 @@ export class WheelSet {
       // so under sun irradiance the red channel clips while the other two stay at
       // 0 and the part renders as pure #ff0000 plastic. Real automotive red has a
       // few per cent of broadband reflectance from the pigment binder, and it is
-      // what stops the highlight going neon. 14 % of a dark neutral supplies it.
-      m.color = liveryBaseColour(this.materials.paint)
-        .multiplyScalar(0.58)
-        .lerp(new THREE.Color(0.095, 0.100, 0.115), 0.14);
-      m.roughness = 0.46;
-      m.clearcoat = 1.0;
-      m.clearcoatRoughness = 0.13;
-      m.envMapIntensity = 0.90;
-      m.vertexColors = true;      // see `coverVertexShade`
+      // what stops the highlight going neon.
+      //
+      // MEASURED, and the previous 0.58 / 14 % pass was nowhere near enough: the
+      // cover face came out rgb(221, 12, 27) mean over its whole area, saturation
+      // 0.945, with 5.3 % of it clipped at 255 red. That is not a red object, it
+      // is the red channel of the framebuffer. The reason is that the look grade
+      // pushes saturation ABOUT LUMINANCE, and the luminance of a Rec.709 red is
+      // almost all in G — so a pigment with G ~= 0 has `G - luma` strongly
+      // negative and the grade drives it through zero and clamps. The albedo has
+      // to carry enough broadband reflectance to survive that.
+      //
+      // So: scale the base coat down (it is recessed in a wheel well and it was
+      // out-radiating the bodywork), then add a WHITE binder floor proportional to
+      // the coat's own strongest channel. Proportional, not absolute, or a dark
+      // livery gets washed to grey while a bright one stays neon.
+      const base = liveryBaseColour(this.materials.paint);
+      const mx = Math.max(base.r, base.g, base.b, 1e-4);
+      //
+      // Calibrated against the CAR, which is the only reference that matters:
+      // at `wheel` the sidepod flank measures rgb(193, 77, 94), saturation 0.60.
+      // At 0.30/0.30 the cover came out rgb(205, 37, 48) — same value, saturation
+      // 0.82 — so it still out-radiated the bodywork in red and read as a
+      // different, hotter material bolted to the same car. 0.25/0.54 lands it at
+      // roughly 0.70, a shade deeper and a shade richer than the flank, which is
+      // what a recessed part in the same paint should do.
+      // Cross-checked at `beauty` too (golden hour, sun square on the cover):
+      // 0.25/0.54 put the face at rgb(246, 122, 81), a salmon lid next to a red
+      // car. The bodywork itself clips 86 % red in that frame, so matching it
+      // exactly is not the goal — staying a shade under it, in hue, is.
+      // RE-MEASURED AT INTEGRATION. 0.19 / 0.40 still photographed as a flat
+      // salmon lid: rgb(205, 110, 118) across the cover face at `wheel`, lighter
+      // in value than the tarmac it sits on and lighter than the sidepod above
+      // it, so the whole wheel read as moulded plastic rather than a painted
+      // part in a shadowed well. A wheel cover is 40 mm inside a barrel with a
+      // tyre wall on both sides — it sees maybe a quarter of the hemisphere and
+      // is the DARKEST painted surface on the car, not the brightest. Halving
+      // the coat and trimming the binder puts it a stop and a half under the
+      // flank, which is where a recessed part belongs; the team hue survives
+      // because the binder floor is still proportional to the coat.
+      const K = 0.095;                // recess + headroom under the clip point
+      const BINDER = 0.30;            // broadband reflectance, fraction of `mx`
+      m.color = base.multiplyScalar(K).addScalar(mx * K * BINDER);
+      // A cover is sprayed and lacquered but it lives in road spray and brake
+      // dust; a mirror-flat clearcoat is what made it read as injection-moulded
+      // plastic. Widening the lobe is what puts a broad, soft rim highlight on
+      // the dish instead of a pinpoint.
+      m.roughness = 0.44;
+      m.clearcoat = 0.55;
+      m.clearcoatRoughness = 0.30;
+      // The cover sits 40 mm down a wheel well and sees maybe a third of the
+      // hemisphere; at 1.05 it reflected as much sky as a wing top surface and
+      // went milky at golden hour. 0.80 was still too much: measured off `tv`,
+      // the cover face came out rgb(67, 45, 70) — MORE BLUE THAN RED on a red
+      // car, because a dished disc pointing up-and-outboard is aimed straight at
+      // the brightest part of the sky and the clearcoat lobe was wide enough to
+      // catch all of it. A wheel well sees roughly a quarter of the hemisphere.
+      m.envMapIntensity = 0.38;
+      m.vertexColors = false;
+      m.onBeforeCompile = (shader) => {
+        shader.vertexShader = 'varying float vCoverR;\n' + shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+           vCoverR = length(position.yz) * ${(1 / COVER_OUTER).toFixed(5)};`
+        );
+        shader.fragmentShader = 'varying float vCoverR;\n' + shader.fragmentShader.replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>\n${COVER_SHADE_GLSL}`
+        );
+      };
+      m.customProgramCacheKey = () => 'apex-wheelcover';
       this._coverMat = m;
     }
     return this._coverMat;
@@ -1598,7 +1731,7 @@ export class WheelSet {
    * one, banded to the same radii as the disc and at 0.20 of its radiance so the
    * disc still reads as the source.
    */
-  _ductMaterial() {
+  _ductMaterial(side) {
     const m = this.materials.brakeDuct.clone();
     m.emissive = new THREE.Color(0x000000);
     m.emissiveIntensity = 1.0;
@@ -1607,20 +1740,41 @@ export class WheelSet {
     m.onBeforeCompile = (shader) => {
       shader.uniforms.uGlowHot = { value: new THREE.Color(0, 0, 0) };
       shader.uniforms.uGlowCool = { value: new THREE.Color(0, 0, 0) };
-      shader.vertexShader = 'varying float vDuctR;\n' + shader.vertexShader.replace(
+      shader.uniforms.uOut = { value: side };
+      // `vDuctA` is object-space axial distance measured OUTBOARD. The geometry
+      // bakes the side in, so the sign has to come back out through a uniform.
+      shader.vertexShader = 'varying float vDuctR;\nvarying float vDuctA;\nuniform float uOut;\n' + shader.vertexShader.replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-         vDuctR = length(position.yz) * ${(1 / DISC_RADIUS).toFixed(5)};`
+         vDuctR = length(position.yz) * ${(1 / DISC_RADIUS).toFixed(5)};
+         vDuctA = position.x * uOut;`
       );
       shader.fragmentShader = `
-        uniform vec3 uGlowHot; uniform vec3 uGlowCool; varying float vDuctR;
+        uniform vec3 uGlowHot; uniform vec3 uGlowCool; varying float vDuctR; varying float vDuctA;
       ` + shader.fragmentShader.replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
          {
-           // Only the drum interior, and it falls off past the disc's own edge.
-           float g = smoothstep(0.42, 0.78, vDuctR) * (1.0 - smoothstep(1.22, 1.62, vDuctR));
-           totalEmissiveRadiance += mix(uGlowCool, uGlowHot, 0.40) * g * 0.55;
+           // Banded to sit UNDER the cover's vent ring (r 0.146..0.192, i.e.
+           // 0.89..1.17 of DISC_RADIUS) — with the shroud closing the aperture
+           // this is the glow you actually see through the slots, so the band
+           // has to be where the slots are rather than where the disc is.
+           float g = smoothstep(0.44, 0.86, vDuctR) * (1.0 - smoothstep(1.20, 1.58, vDuctR));
+           totalEmissiveRadiance += mix(uGlowCool, uGlowHot, 0.46) * g * 0.78;
+
+           // Cold-brake aperture fill. With the brakes off there is no glow, and
+           // the shroud 40 mm behind the vent ring gets no direct sun and no
+           // bounce, so every slot rendered as a punched black hole — "reads as a
+           // hole, not as machined depth", which is the finding. A real wheel is
+           // open on its inboard side and through the duct mouth, so skylight
+           // does reach the drum: this is that one bounce, weighted by how far
+           // OUTBOARD the surface is (only the shroud sees the aperture) and by
+           // how much sky its normal faces. Small — it lifts black to charcoal
+           // and lets the cone and its ribs shade, nothing more.
+           vec3 wN = inverseTransformDirection(normal, viewMatrix);
+           float sky = 0.34 + 0.66 * clamp(wN.y * 0.5 + 0.5, 0.0, 1.0);
+           totalEmissiveRadiance += vec3(0.030, 0.034, 0.046) * sky
+             * smoothstep(0.010, 0.070, vDuctA);
          }`
       );
       m.userData.heatUniforms = shader.uniforms;
@@ -1641,8 +1795,28 @@ export class WheelSet {
 
   _blurMaterial() {
     if (!this._blurMat) {
+      // THE ROTATION-BLUR OVERLAY HAS TO LOOK LIKE THE WHEEL IT IS BLURRING.
+      //
+      // `blurTexture()` is a neutral grey ring stack, and on an UNLIT
+      // MeshBasicMaterial at 0.80 opacity it simply replaced the wheel face with
+      // a flat mid-grey plate: measured off `tv`, the front wheel came out
+      // rgb(68, 46, 70) — a lavender disc on a red car — where the cover under
+      // it is rgb(42, 6, 21). Two errors compounding: the plate carried no team
+      // colour, and being unlit it did not darken with the sun, so it also
+      // glowed out of a shadowed wheel arch.
+      //
+      // It stays a MeshBasic (a blur overlay must not take a lighting pass of
+      // its own, and the wheel spins ~0.8 of a revolution per frame, which no
+      // 24-tap reconstruction filter can resolve), but it is tinted with the
+      // cover's own base colour lifted toward neutral — an angular average of a
+      // coloured wheel IS that colour, desaturated by the specular sweep — and
+      // the peak opacity comes down so the cover reads through it.
+      const cover = this._coverMaterial().color;
+      const lift = 0.55;   // fraction of the average that is specular sweep
+      const tint = cover.clone().multiplyScalar(1 - lift)
+        .addScalar(Math.max(cover.r, cover.g, cover.b) * lift + 0.02);
       this._blurMat = new THREE.MeshBasicMaterial({
-        map: blurTexture(), transparent: true, opacity: 0,
+        map: blurTexture(), color: tint, transparent: true, opacity: 0,
         depthWrite: false, side: THREE.DoubleSide, toneMapped: true,
       });
     }
@@ -1855,7 +2029,10 @@ export class WheelSet {
     if (this.blur === t) return;
     this.blur = t;
     if (!this._blurMat) return;
-    this._blurMat.opacity = t * 0.80;
+    // 0.80 buried the cover entirely; post's own velocity blur is already
+    // smearing the wheel, so this only has to carry the part of the spin the
+    // reconstruction filter cannot reach.
+    this._blurMat.opacity = t * 0.55;
     const on = t > 0.02;
     for (const w of this.wheels) if (w.blurPlane) w.blurPlane.visible = on;
   }

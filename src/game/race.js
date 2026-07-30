@@ -888,12 +888,23 @@ export class RaceSession {
       st.sectorStart = this.time - (elapsed - ref.splits[sector] * k);
       st.currentSectors = [0, 0, 0];
       st.sectorStatus = ['', '', ''];
-      st.lastSectors = ref.sectors.map((t) => t * k);
+      // THE PREVIOUS LAP'S SPLITS MUST ADD UP TO IT. The HUD carries them
+      // forward under the lap in progress and prints `LAST` two rows below, so
+      // scaling the reference sectors by `k` while the lap itself got `k*1.011`
+      // put `28.237 + 32.946 + 31.013` next to `LAST 1:33.210` — a one-second
+      // hole, and exactly the kind of tell that makes a timesheet read as
+      // generated. Skew redistributes between the three, then one factor closes
+      // the sum on the lap exactly.
+      const lastK = k * 1.011;
+      st.lastLap = ref.lap * lastK;
+      const skew = ref.sectors.map(() => 1 + (rng() - 0.5) * 0.020);
+      const raw = ref.sectors.map((t, i) => t * lastK * skew[i]);
+      const sum = raw[0] + raw[1] + raw[2];
+      st.lastSectors = raw.map((t) => (t * st.lastLap) / sum);
       st.lastSectorStatus = ['yellow', 'yellow', 'yellow'];
       for (let i = 0; i < sector; i++) st.currentSectors[i] = ref.sectors[i] * k;
       st.bestSectorTimes = ref.sectors.map((t) => t * k * 1.004);
       st.bestLap = ref.lap * k * 1.004;
-      st.lastLap = ref.lap * k * 1.011;
       st.lapValid = true;
       if (st.bestLap < bestSeen) { bestSeen = st.bestLap; bestBy = st; }
     }

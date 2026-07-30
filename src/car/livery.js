@@ -657,7 +657,8 @@ export function buildLiveryTexture(team, driver, seat) {
  */
 function paintGrime(W, H) {
   const canvas = makeCanvas(W, H);
-  const ctx = canvas.getContext('2d');
+  // Returned as raw pixels (getImageData at the end), so hint the readback.
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const rng = makeRng('livery/grime');
   ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, W, H);
@@ -739,7 +740,9 @@ function paintGrime(W, H) {
 /** Height field for the body relief: panel steps, shutlines, gills, rivets. */
 function paintRelief(W, H) {
   const canvas = makeCanvas(W, H);
-  const ctx = canvas.getContext('2d');
+  // Read back once with getImageData below; the hint keeps Chrome from putting
+  // this canvas on the GPU and then warning about the readback stall.
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#808080';
   ctx.fillRect(0, 0, W, H);
 
@@ -1055,7 +1058,12 @@ export function createHelmetMaterial(team, driver) {
     metalness: 0.0,
     clearcoat: 1.0,
     clearcoatRoughness: 0.055,
-    envMapIntensity: 1.1,
+    // 1.0, not 1.1, because 1.1 would be a lie: nothing on the car binds its own
+    // `envMap`, so three overwrites `envMapIntensity` with
+    // `scene.environmentIntensity` before every draw (see `envResponse` in
+    // car/materials.js, which patches around it). A helmet wants unity anyway;
+    // importing the helper here would close a livery -> materials -> livery cycle.
+    envMapIntensity: 1.0,
   });
 }
 

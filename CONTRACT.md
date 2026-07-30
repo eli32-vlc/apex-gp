@@ -47,8 +47,8 @@ curvature k = dT/ds . right     (POSITIVE = the track turns right)
 ### Render order / layers
 | renderOrder | contents |
 |---|---|
-| `-1000` | `Sky` mesh (depthTest **off**, depthWrite off, drawn first) |
 | `0` | all opaque world geometry |
+| `1000` | `Sky` mesh (depthTest **on**, depthWrite off, drawn LAST of the opaque list — it emits depth 1 in the vertex shader, so an LEQUAL test is identical to drawing it first with the test off, except the world's pixels never pay for the 128-step cloud march). Carries `userData.excludeFromGBuffer`. |
 | `20` | particle systems (`fx/particles.js`) |
 | `30` | rain (`weather/weather.js`) |
 | DOM `z-index: 10` | HUD canvas overlay |
@@ -291,7 +291,8 @@ input.setVirtual(partial|null)   // force the state (capture, replay, AI-driven 
 ```js
 const sky = new Sky({ timeOfDay, turbidity, cloudCoverage, cloudDensity, intensity,
                       cloudGain, cloudAmbient, cloudContrast, cloudErosion });
-sky.mesh                     // add to the scene; renderOrder -1000, depthTest off
+sky.mesh                     // add to the scene; renderOrder 1000, depthTest on,
+                             // depthWrite off, userData.excludeFromGBuffer
 sky.envMesh                  // low-step twin, SHARES the uniform objects, for PMREM
 sky.sunDirection             // unit Vector3, origin -> sun (READ ONLY)
 sky.setTimeOfDay(hours)      // 0..24, retunes turbidity/mie for golden hour

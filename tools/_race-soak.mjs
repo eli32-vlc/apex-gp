@@ -5,7 +5,7 @@ const p = await b.newPage({ viewport: { width: 640, height: 360 } });
 const errs = [];
 p.on('pageerror', e => errs.push('PAGEERR ' + e.message));
 p.on('console', m => { if (m.type() === 'error') errs.push('CONSOLE ' + m.text().slice(0,200)); });
-await p.goto('http://localhost:5303/?ui=0', { waitUntil: 'load' });
+await p.goto('http://localhost:5420/?ui=0', { waitUntil: 'load' });
 await p.waitForFunction(() => window.__APEX__?.ready === true, null, { timeout: 120000 });
 const LAPS = parseInt(process.argv[2] ?? '4', 10);
 const r = await p.evaluate(async (LAPS) => {

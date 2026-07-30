@@ -40,6 +40,7 @@ import { Particles } from '../fx/particles.js';
 import { EngineAudio } from '../audio/engine.js';
 import { Weather } from '../weather/weather.js';
 import { RaceSession } from '../game/race.js';
+import { applyWakes } from '../physics/vehicle.js';
 import { clamp } from './rng.js';
 
 export const FIXED_DT = 1 / 60;
@@ -120,6 +121,37 @@ const BODY_LOD = {
 };
 
 /**
+ * Coarsest tier at which each `body:*` bucket still CASTS. A shadow is a
+ * silhouette: past ~55 m (tier 2) the only thing a mirror housing, an exhaust
+ * trumpet or a rain light contributes to the blob on the tarmac is a draw call.
+ * The paint / carbon shells and the tyres carry the whole silhouette.
+ */
+const BODY_SHADOW_LOD = {
+  paint: 3, carbonMatte: 3, carbon: 3,
+  cockpitTrim: 1, helmet: 1,
+  glass: 0, darkMetal: 1, exhaust: 0, rainLight: 0,
+};
+
+/**
+ * Metres from the camera past which nothing needs to cast at all. This is a
+ * cheap conservative early-out in front of three's own per-cascade frustum
+ * cull, and it has to be derived from the cascades or it eats real shadows.
+ *
+ * `lighting.js` compiles `CASCADE_FAR = 260` into the shader and fits each
+ * cascade to the BOUNDING SPHERE of its frustum slice, so the last cascade's
+ * box is centred near 260 m with a ~164 m radius and therefore reaches ~424 m
+ * down the view axis, plus light-space headroom in front of it for casters
+ * standing outside the box. 620 m clears all of that.
+ *
+ * MEASURED THE HARD WAY: at 320 m — which is what "past the cascade far plane"
+ * naively suggests — the `wide` establishing shot lost the self-shadow under
+ * the marshal cabin roof at ~400 m and the structure read flat. The shot is
+ * elevated and the camera sits a long way from the subject; the cascade ladder
+ * is anchored to the CAMERA, not to the car.
+ */
+const SHADOW_CAST_RANGE = 620;
+
+/**
  * Screen-size level of detail and off-frustum culling for the twenty cars.
  *
  * Owns nothing but `Object3D.visible`, and only on parts it has resolved by
@@ -148,12 +180,22 @@ class CarLOD {
     if (t) return t;
     const parts = [];
     const marbles = [];
-    const add = (o, tier) => { if (o) parts.push(o, tier); };
+    /** Flat `[mesh, maxShadowTier]`, every mesh that had `castShadow` set. */
+    const casters = [];
+    const add = (o, tier, shadowTier = tier) => {
+      if (!o) return;
+      parts.push(o, tier);
+      if (o.castShadow) casters.push(o, Math.min(tier, shadowTier));
+    };
+    /** Always-drawn parts (tyre, rim face) still take part in shadow grading. */
+    const addCaster = (o, shadowTier) => { if (o && o.castShadow) casters.push(o, shadowTier); };
 
     for (const child of model.group.children) {
       const n = child.name || '';
-      if (n.startsWith('body:')) add(child, BODY_LOD[n.slice(5)] ?? 3);
-      else if (n === 'teamDecals') add(child, 0);
+      if (n.startsWith('body:')) {
+        const bucket = n.slice(5);
+        add(child, BODY_LOD[bucket] ?? 3, BODY_SHADOW_LOD[bucket] ?? 3);
+      } else if (n === 'teamDecals') add(child, 0);
     }
 
     const set = model.wheels;
@@ -163,10 +205,12 @@ class CarLOD {
         for (const o of w.spinGroup.children) {
           if (!o.isMesh && !o.isInstancedMesh) continue;
           if (o === w.marbles) { marbles.push(o); continue; }
-          if (o.material === w.tyreMat) continue;            // the tyre always draws
+          if (o.material === w.tyreMat) { addCaster(o, 3); continue; }  // the tyre always draws
           if (o.material === w.discMat) { add(o, 0); continue; }
           if (!seenBand) { seenBand = true; add(o, 1); continue; }   // sidewall band
-          // rim barrel / cover / nut — the wheel face. Never dropped.
+          // rim barrel / cover / nut — the wheel face. Never dropped, but past
+          // tier 1 it is entirely inside the tyre's own shadow.
+          addCaster(o, 1);
         }
         for (const o of w.steerPivot.children) {
           if (!o.isMesh || o === w.blurPlane) continue;
@@ -174,10 +218,10 @@ class CarLOD {
         }
       }
       // Suspension linkage: per-link aerofoils (high) or one merged mesh (low).
-      for (const o of set.group.children) if (o.isMesh) add(o, 1);
+      for (const o of set.group.children) if (o.isMesh) add(o, 1, 0);
     }
 
-    t = { parts, marbles, set };
+    t = { parts, marbles, casters, set };
     this._tables.set(model, t);
     return t;
   }
@@ -225,6 +269,17 @@ class CarLOD {
       for (let i = 0; i < parts.length; i += 2) parts[i].visible = tier <= parts[i + 1];
       const pickup = table.set ? table.set.pickup > 0.02 : false;
       for (const m of table.marbles) m.visible = tier === 0 && pickup;
+
+      // SHADOW LOD. Cars were 478 of the 633 shadow-pass draw calls, because
+      // every one of the ~16 meshes a car still draws at tier 2 was submitted
+      // again into each cascade it touched. A shadow only needs the silhouette:
+      // grade the casters on their own, coarser ladder, and stop casting
+      // entirely past the cascade ladder's reach.
+      const inRange = !enabled || group.position.distanceTo(camera.position) < SHADOW_CAST_RANGE;
+      const casters = table.casters;
+      for (let i = 0; i < casters.length; i += 2) {
+        casters[i].castShadow = inRange && tier <= casters[i + 1];
+      }
     }
   }
 
@@ -243,8 +298,380 @@ class CarLOD {
       for (let i = 0; i < parts.length; i += 2) parts[i].visible = true;
       const pickup = table.set ? table.set.pickup > 0.02 : false;
       for (const m of table.marbles) m.visible = pickup;
+      const casters = table.casters;
+      for (let i = 0; i < casters.length; i += 2) casters[i].castShadow = true;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// WORLD CHUNKING  (the environment's half of the frame budget)
+// ---------------------------------------------------------------------------
+//
+// PROFILE, 1600x900, `grid`, before this existed — attributed by wrapping
+// `renderer.renderBufferDirect` and walking each object's ancestor chain:
+//
+//   pass          calls   triangles
+//   shadow          633     6.46 M      <- four cascades
+//   G-buffer        487     3.73 M      <- postfx depth+normal+velocity prepass
+//   colour          442     3.36 M
+//   TOTAL          1562    13.56 M
+//
+// Of the 13.56 M, 5.13 M was the ENVIRONMENT INSIDE THE SHADOW PASS: single
+// draws whose bounds span the whole 4.8 km circuit, so three's per-cascade
+// frustum cull can never reject them and each one is submitted into all four
+// cascades at full triangle count. `SpectatorEstate/ParkedCars` alone is 1675
+// instances / 274 k triangles, drawn 4x for a car park nobody is looking at.
+// `Trackside/BarrierPosts` is 5002 instances / 240 k, `Circuit/TrackSurface`
+// 203 k in one call that covers every corner of the lap at once.
+//
+// So the review's diagnosis — "something trackside is not instanced or is split
+// per chunk far too finely" — is exactly inverted. Everything IS instanced, and
+// that is the problem: an InstancedMesh has ONE bounding sphere, so instancing a
+// set across the whole circuit converts twenty cullable objects into one
+// uncullable one. The fix is to split, not to merge. `environment.js` already
+// arcs its trackside furniture into 14 chunks for precisely this reason; the
+// track-wide sets never got the same treatment.
+//
+// This does it generically and from the outside, so no other specialist's file
+// has to change:
+//   * InstancedMesh  -> N InstancedMeshes over a spatial bucket of the instance
+//                       transforms, with instanceMatrix / instanceColor / any
+//                       custom InstancedBufferAttribute sliced to match.
+//   * indexed Mesh   -> N Meshes that SHARE the original vertex buffers and own
+//                       only a subset of the index. One GPU upload, N cullable
+//                       objects; an indexed draw only fetches the vertices its
+//                       own index references, so the vertex cost splits too.
+// Bounds are computed from the chunk's own contents (three's
+// `computeBoundingSphere` ignores the index, so it cannot be used here) and
+// padded, because several of these materials displace in the vertex shader.
+//
+// `?chunk=0` restores the original meshes for A/B measurement.
+
+/** Below this a mesh is already cheap enough that another draw call costs more. */
+const CHUNK_MIN_TRIS = 12000;
+/**
+ * Aim for roughly this many triangles per chunk. Measured at `grid`, 1080p,
+ * over 9000 / 14000 / 20000: the triangle saving is flat across that range
+ * (the cull is dominated by WHICH corner of the circuit you are looking at,
+ * not by the cell size) while the draw-call cost is linear in chunk count.
+ */
+const CHUNK_TARGET_TRIS = 16000;
+/** Hard ceiling on chunks per source mesh — chunking must not cost more calls. */
+const CHUNK_MAX = 14;
+/**
+ * Metres of bounding-sphere slack. Two jobs, and the second sets the number:
+ *  1. crowd bob, grass wind and tree sway displace in the vertex shader, so a
+ *     mathematically exact bound pops at the frustum edge;
+ *  2. a little slack in the caster direction is free — chunks are 60-200 m
+ *     across, so 6 m of pad changes nothing measurable in the colour pass.
+ *
+ * KNOWN, ACCEPTED COST. The CSM's last cascade is the SHADER's catch-all for
+ * everything past `CASCADE_FAR` (260 m), but its box is only fitted to that
+ * frustum slice — so geometry well beyond it used to be shadowed anyway, purely
+ * because its whole-circuit bounding sphere dragged it into the cascade and
+ * nothing was ever culled. With tight bounds three culls it correctly and the
+ * self-shadow under far structures goes. Measured in `wide` (an elevated shot
+ * whose subject sits ~400 m from the camera): 0.19% of pixels change, the
+ * marshal-post canopy reads about two levels lighter. Padding does not recover
+ * it (tried at 12 m) because those chunks are genuinely outside the box; the
+ * real fix is a fifth, coarse cascade, which lives in `render/lighting.js`.
+ */
+const CHUNK_PAD = 6;
+
+/**
+ * Names that must survive as single objects because something outside
+ * `environment.js` looks them up or holds a reference:
+ *   `MarshalPosts`  — `game/race.js` rewrites its `aCell` instance attribute.
+ *   `Grandstands`   — `audio/engine.js` reads `environment.grandstands`.
+ *   `Crowd`         — `environment.crowd`, and it is `frustumCulled = false`.
+ *   `StartLights`   — `environment.setStartLights()` writes its instanceColor.
+ */
+const CHUNK_PROTECT = /MarshalPosts|Grandstand|Crowd|StartLight|Flag/i;
+
+const _bsA = new THREE.Sphere();
+const _boxA = new THREE.Box3();
+const _vA = new THREE.Vector3();
+const _mA = new THREE.Matrix4();
+
+/**
+ * Spatially bucket `n` items whose XZ centroids are `cx`/`cz`, targeting
+ * `want` buckets. Returns an array of Uint32Array index lists (never empty).
+ *
+ * A uniform XZ grid rather than a k-d tree: the world is a 4.8 km ribbon, so
+ * the overwhelming majority of cells are empty and get dropped for free, and
+ * the whole thing is O(n) instead of O(n log n) on a 200 k-triangle terrain.
+ */
+function bucketXZ(n, cx, cz, want) {
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < n; i++) {
+    if (cx[i] < minX) minX = cx[i];
+    if (cx[i] > maxX) maxX = cx[i];
+    if (cz[i] < minZ) minZ = cz[i];
+    if (cz[i] > maxZ) maxZ = cz[i];
+  }
+  const span = Math.max(maxX - minX, maxZ - minZ, 1);
+  // Seed from the ribbon's own scale, then coarsen until the bucket count is
+  // inside budget. Occupied cells are a fraction of the grid, so this converges
+  // in two or three steps.
+  let cell = Math.max(24, span / Math.max(2, Math.sqrt(want) * 3));
+  let out = null;
+  for (let guard = 0; guard < 12; guard++) {
+    const map = new Map();
+    const cols = Math.max(1, Math.ceil(span / cell) + 1);
+    for (let i = 0; i < n; i++) {
+      const gx = ((cx[i] - minX) / cell) | 0;
+      const gz = ((cz[i] - minZ) / cell) | 0;
+      const key = gz * cols + gx;
+      let list = map.get(key);
+      if (!list) map.set(key, (list = []));
+      list.push(i);
+    }
+    out = [...map.values()];
+    if (out.length <= want) break;
+    cell *= 1.7;
+  }
+  if (out.length < 2) return null;
+
+  // A grid over a ribbon leaves a long tail of nearly empty cells, and a cell
+  // holding forty triangles still costs a full draw call in three passes. Fold
+  // anything under a quarter of the target into its nearest surviving
+  // neighbour: all of the culling, none of the tail.
+  const floor = Math.max(1, (n / want) * 0.25);
+  const cen = out.map((l) => {
+    let x = 0, z = 0;
+    for (const i of l) { x += cx[i]; z += cz[i]; }
+    return [x / l.length, z / l.length];
+  });
+  for (;;) {
+    if (out.length <= 2) break;
+    let worst = -1;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].length >= floor) continue;
+      if (worst < 0 || out[i].length < out[worst].length) worst = i;
+    }
+    if (worst < 0) break;
+    let best = -1, bestD = Infinity;
+    for (let i = 0; i < out.length; i++) {
+      if (i === worst) continue;
+      const dx = cen[i][0] - cen[worst][0], dz = cen[i][1] - cen[worst][1];
+      const d = dx * dx + dz * dz;
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    const a = out[best].length, b = out[worst].length;
+    cen[best] = [(cen[best][0] * a + cen[worst][0] * b) / (a + b),
+      (cen[best][1] * a + cen[worst][1] * b) / (a + b)];
+    out[best] = out[best].concat(out[worst]);
+    out.splice(worst, 1); cen.splice(worst, 1);
+  }
+  if (out.length < 2) return null;
+  return out.map((l) => Uint32Array.from(l));
+}
+
+/** A BufferGeometry that shares `src`'s vertex buffers but owns `index`. */
+function shareGeometry(src, index, instancePick) {
+  const g = new THREE.BufferGeometry();
+  if (index !== null) g.setIndex(index);
+  else if (src.index) g.setIndex(src.index);
+  for (const name in src.attributes) {
+    const a = src.attributes[name];
+    if (a.isInstancedBufferAttribute && instancePick) {
+      const it = a.itemSize;
+      const dst = new a.array.constructor(instancePick.length * it);
+      for (let k = 0; k < instancePick.length; k++) {
+        const s = instancePick[k] * it;
+        for (let c = 0; c < it; c++) dst[k * it + c] = a.array[s + c];
+      }
+      const na = new THREE.InstancedBufferAttribute(dst, it, a.normalized);
+      na.setUsage(a.usage);
+      g.setAttribute(name, na);
+    } else {
+      g.setAttribute(name, a);   // shared — one GPU upload for every chunk
+    }
+  }
+  return g;
+}
+
+/** Tight bounds over the vertices actually referenced by `index`. */
+function boundsFromIndex(position, index, out) {
+  out.makeEmpty();
+  for (let i = 0; i < index.length; i++) {
+    const v = index[i] * 3;
+    _vA.set(position.array[v], position.array[v + 1], position.array[v + 2]);
+    out.expandByPoint(_vA);
+  }
+  return out;
+}
+
+/**
+ * Split one oversized mesh. Returns the replacement meshes, or null if the mesh
+ * is not a safe or worthwhile candidate.
+ */
+function chunkMesh(mesh) {
+  const geo = mesh.geometry;
+  const mat = mesh.material;
+  if (!geo || !mat || Array.isArray(mat)) return null;       // multi-material groups
+  if (geo.groups && geo.groups.length > 1) return null;
+  if (geo.morphAttributes && Object.keys(geo.morphAttributes).length) return null;
+  if (mat.transparent) return null;                          // splitting reorders blending
+  const pos = geo.attributes.position;
+  if (!pos) return null;
+
+  const baseTris = (geo.index ? geo.index.count : pos.count) / 3;
+
+  // --- instanced ------------------------------------------------------------
+  if (mesh.isInstancedMesh) {
+    const n = mesh.count;
+    if (n < 16 || baseTris * n < CHUNK_MIN_TRIS) return null;
+    const cx = new Float32Array(n), cz = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      mesh.getMatrixAt(i, _mA);
+      cx[i] = _mA.elements[12];
+      cz[i] = _mA.elements[14];
+    }
+    const want = Math.min(CHUNK_MAX, Math.max(2, Math.round(baseTris * n / CHUNK_TARGET_TRIS)));
+    const buckets = bucketXZ(n, cx, cz, want);
+    if (!buckets) return null;
+
+    const out = [];
+    for (const pick of buckets) {
+      const g = shareGeometry(geo, null, pick);
+      const im = new THREE.InstancedMesh(g, mat, pick.length);
+      for (let k = 0; k < pick.length; k++) {
+        mesh.getMatrixAt(pick[k], _mA);
+        im.setMatrixAt(k, _mA);
+      }
+      im.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) {
+        const src = mesh.instanceColor.array;
+        const dst = new Float32Array(pick.length * 3);
+        for (let k = 0; k < pick.length; k++) {
+          dst[k * 3] = src[pick[k] * 3];
+          dst[k * 3 + 1] = src[pick[k] * 3 + 1];
+          dst[k * 3 + 2] = src[pick[k] * 3 + 2];
+        }
+        im.instanceColor = new THREE.InstancedBufferAttribute(dst, 3);
+        im.instanceColor.needsUpdate = true;
+      }
+      im.computeBoundingSphere();
+      if (im.boundingSphere) im.boundingSphere.radius += CHUNK_PAD;
+      out.push(im);
+    }
+    return out;
+  }
+
+  // --- indexed / non-indexed regular mesh ----------------------------------
+  if (!mesh.isMesh || baseTris < CHUNK_MIN_TRIS) return null;
+  const nTris = baseTris | 0;
+  const idx = geo.index;
+  const cx = new Float32Array(nTris), cz = new Float32Array(nTris);
+  const px = pos.array;
+  const at = (t, c) => (idx ? idx.getX(t * 3 + c) : t * 3 + c);
+  for (let t = 0; t < nTris; t++) {
+    const a = at(t, 0) * 3, b = at(t, 1) * 3, c = at(t, 2) * 3;
+    cx[t] = (px[a] + px[b] + px[c]) / 3;
+    cz[t] = (px[a + 2] + px[b + 2] + px[c + 2]) / 3;
+  }
+  const want = Math.min(CHUNK_MAX, Math.max(2, Math.round(nTris / CHUNK_TARGET_TRIS)));
+  const buckets = bucketXZ(nTris, cx, cz, want);
+  if (!buckets) return null;
+
+  const out = [];
+  for (const pick of buckets) {
+    const index = new Uint32Array(pick.length * 3);
+    for (let k = 0; k < pick.length; k++) {
+      index[k * 3] = at(pick[k], 0);
+      index[k * 3 + 1] = at(pick[k], 1);
+      index[k * 3 + 2] = at(pick[k], 2);
+    }
+    const g = shareGeometry(geo, new THREE.BufferAttribute(index, 1), null);
+    // three's computeBoundingSphere ignores the index and would hand back the
+    // parent mesh's bounds — which is the very thing that made this uncullable.
+    boundsFromIndex(pos, index, _boxA);
+    g.boundingBox = _boxA.clone();
+    g.boundingSphere = _boxA.getBoundingSphere(new THREE.Sphere());
+    g.boundingSphere.radius += CHUNK_PAD;
+    out.push(new THREE.Mesh(g, mat));
+  }
+  return out;
+}
+
+/**
+ * Re-chunk every oversized static mesh under `roots`, in place.
+ *
+ * @returns {{ chunks: Array, replaced: number, before: number, after: number }}
+ *   `chunks` is every static world mesh with a world-space bounding sphere,
+ *   which is what the per-frame shadow-caster gate iterates.
+ */
+function chunkWorld(roots) {
+  const chunks = [];
+  const log = [];
+  let replaced = 0, before = 0, after = 0;
+  for (const root of roots) {
+    root.updateMatrixWorld(true);
+    const jobs = [];
+    root.traverse((o) => {
+      if (!o.isMesh && !o.isInstancedMesh) return;
+      let cur = o;
+      while (cur && cur !== root.parent) {
+        if (CHUNK_PROTECT.test(cur.name || '')) return;
+        cur = cur.parent;
+      }
+      jobs.push(o);
+    });
+    for (const o of jobs) {
+      before++;
+      const parts = chunkMesh(o);
+      if (!parts) { after++; continue; }
+      replaced++;
+      after += parts.length;
+      log.push(`${o.name || '?'}${o.isInstancedMesh ? `[${o.count}]` : ''}->${parts.length}`);
+      for (const p of parts) {
+        p.name = o.name;
+        p.position.copy(o.position);
+        p.quaternion.copy(o.quaternion);
+        p.scale.copy(o.scale);
+        p.castShadow = o.castShadow;
+        p.receiveShadow = o.receiveShadow;
+        p.renderOrder = o.renderOrder;
+        p.layers.mask = o.layers.mask;
+        p.userData = o.userData;
+        p.frustumCulled = true;
+        p.matrixAutoUpdate = o.matrixAutoUpdate;
+        o.parent.add(p);
+      }
+      o.parent.remove(o);
+      o.__apexChunked = parts;
+    }
+  }
+  // Second walk: cache a WORLD-space bounding sphere on every static mesh, so
+  // the per-frame caster gate is a distance compare and never touches matrices.
+  for (const root of roots) {
+    root.updateMatrixWorld(true);
+    root.traverse((o) => {
+      if (!o.isMesh && !o.isInstancedMesh) return;
+      if (!o.castShadow) return;
+      // AN INSTANCED MESH MUST BE MEASURED THROUGH `InstancedMesh`, NOT THROUGH
+      // ITS GEOMETRY. `geometry.boundingSphere` is one 3 m fence post at the
+      // local origin; the object's own `boundingSphere` is the hull of all 5002
+      // instance transforms. Reading the geometry here handed the gate a tiny
+      // sphere at the world origin, which for anything far from the middle of
+      // the circuit reads as "beyond 620 m" and switches its shadow off for
+      // good. three computes this lazily on the first frustum test, so at this
+      // point in boot it is still null and has to be asked for.
+      let local = null;
+      if (o.isInstancedMesh) {
+        if (!o.boundingSphere) o.computeBoundingSphere();
+        local = o.boundingSphere;
+      } else if (o.geometry) {
+        if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
+        local = o.geometry.boundingSphere;
+      }
+      if (!local) return;
+      chunks.push({ mesh: o, sphere: _bsA.copy(local).clone().applyMatrix4(o.matrixWorld) });
+    });
+  }
+  return { chunks, replaced, before, after, log };
 }
 
 export class Engine {
@@ -263,6 +690,8 @@ export class Engine {
       fps: 0, drawCalls: 0, triangles: 0, simMs: 0, renderMs: 0,
       /** Cars in each LOD tier, and cars culled off-frustum. Additive. */
       carLod: [0, 0, 0, 0], carsOffscreen: 0,
+      /** Static world meshes after chunking, and casters gated out this frame. */
+      worldChunks: 0, castersGated: 0,
     };
     /** Screen-size car LOD. `?lod=0` disables it for A/B measurement. */
     this.carLod = new CarLOD();
@@ -331,7 +760,21 @@ export class Engine {
     this.scene.add(this.circuit.group);
 
     this.environment = new Environment(this.circuit, { detail: this.opts.detail ?? 'high' });
-    this.scene.add(this.environment.build());
+    const envGroup = this.environment.build();
+    this.scene.add(envGroup);
+
+    // Split the track-wide meshes so the frustum and the shadow cascades can
+    // actually reject them (see the WORLD CHUNKING block above). This runs
+    // before anything caches a scene-graph reference, and `?chunk=0` skips it.
+    this._worldChunks = [];
+    if (new URLSearchParams(location.search).get('chunk') !== '0') {
+      const r = chunkWorld([this.circuit.group, envGroup]);
+      this._worldChunks = r.chunks;
+      this.stats.worldChunks = r.after;
+      console.info(`[apex] world chunking: split ${r.replaced} oversized meshes; `
+        + `static world meshes ${r.before} -> ${r.after}, ${r.chunks.length} shadow casters gated per frame`);
+      if (new URLSearchParams(location.search).get('chunk') === 'log') console.info('[apex] chunked: ' + r.log.join(' '));
+    }
 
     // --- cars ---------------------------------------------------------------
     this.entries = fullGrid();
@@ -531,6 +974,23 @@ export class Engine {
 
     this.input.endFrame();
 
+    // DIRTY AIR / SLIPSTREAM — this was built and never called.
+    //
+    // `vehicle.js` exports `applyWakes`, the aero model reads `wake.dirty` and
+    // `wake.tow` (see `_aero`), and `telemetry.dirtyAir` / `.slipstream` publish
+    // them — but nothing in the tree invoked it, so every `wake` stayed at zero
+    // for the whole race. The opponents were unaffected because `opponents.js`
+    // had quietly grown its OWN copy, writing `veh.cfg.cdA` / `cfg.clA` directly
+    // from its rival scan; the PLAYER, who is not driven by an AIDriver, got no
+    // tow and no dirty air at all and the HUD's two telemetry channels were
+    // permanently dead.
+    //
+    // Wire the shared model here, once, for the whole field — BEFORE the
+    // vehicles integrate, so this frame's aero sees this frame's gaps — and let
+    // `opponents.js` keep its scan for TACTICS only (see the note there). One
+    // owner for the physics, one for the decisions.
+    applyWakes(this.field.cars, this.circuit);
+
     this.field.update(dt);
     this.session.update(dt);
     this.weather.update(dt, this.field.cars, player.position);
@@ -626,6 +1086,11 @@ export class Engine {
       this.lodEnabled
     );
 
+    // Same idea as the car shadow gate, for the static world: a chunk further
+    // from the camera than the cascade ladder reaches cannot land in any
+    // cascade, so it should not be walked by the shadow pass at all.
+    this._gateWorldShadows();
+
     this.lighting.update(dt, player.position);
 
     // --- camera motion --------------------------------------------------------
@@ -683,8 +1148,17 @@ export class Engine {
     // and the sparks streak. Onboard footage is the opposite — a long shutter is
     // most of what sells the speed.
     const onboard = ONBOARD_MODES.has(this.rig.mode);
-    this.postfx.setShutter(onboard ? 0.42 : 0.11, onboard ? 13 : 5);
-    this.postfx.setMotionBlur(clamp(along / 105, 0, 1) * (this.rig.mode === 'cockpit' ? 1.15 : 0.85));
+    // SHUTTER CALIBRATION. 0.42 / 13 px put a ~49 px near-field ceiling on a
+    // 900-line frame and the onboard shots came back as mush: the barriers, the
+    // grandstands and the skyline were all unreadable, and the plank sparks —
+    // which already bake a 54 px camera-relative streak into the SPRITE — came
+    // out of the pipe as 200 px ribbons because the two smears compose. A real
+    // onboard camera runs about 1/100 s at 60 fps, i.e. a 0.6 shutter on paper,
+    // but a game frame is a single sample and reads far softer than film at the
+    // same angle. 0.30 / 8 px (a ~30 px ceiling at 900, 36 at 1080) keeps the
+    // tarmac under the front wing dissolving and hands the far field back.
+    this.postfx.setShutter(onboard ? 0.30 : 0.10, onboard ? 8 : 4);
+    this.postfx.setMotionBlur(clamp(along / 105, 0, 1) * (this.rig.mode === 'cockpit' ? 1.0 : 0.8));
     if (along > 2) {
       const vp = _tmp.copy(this.camera.position).addScaledVector(_camVel, 400 / along).project(this.camera);
       this.postfx.setBlurCenter(clamp(vp.x, -1.6, 1.6) * 0.5 + 0.5, clamp(vp.y, -1.6, 1.6) * 0.5 + 0.5);
@@ -705,6 +1179,25 @@ export class Engine {
     }
 
     this.audio.update(dt);
+  }
+
+  /**
+   * Turn `castShadow` off for static world chunks outside the cascade ladder's
+   * reach. Pure distance compare against a world-space sphere cached at boot —
+   * ~300 iterations, no allocation, no matrix work.
+   */
+  _gateWorldShadows() {
+    const chunks = this._worldChunks;
+    if (!chunks || !chunks.length) return;
+    const p = this.camera.position;
+    let gated = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      const on = c.sphere.center.distanceTo(p) - c.sphere.radius < SHADOW_CAST_RANGE;
+      if (c.mesh.castShadow !== on) c.mesh.castShadow = on;
+      if (!on) gated++;
+    }
+    this.stats.castersGated = gated;
   }
 
   render(dt) {
@@ -885,6 +1378,41 @@ export class Engine {
       return best * c.step;
     };
 
+    /**
+     * PUT THE SUN WHERE THE SHOT NEEDS IT.
+     *
+     * A clock time alone does not decide whether a frame has shadows in it; the
+     * BEARING of the sun relative to the lens does. `grid` photographed with
+     * literally no shadow on the tarmac and it was not the cascade ladder: at
+     * 10:24 the sun sat 173 deg round from the camera — dead behind it — so
+     * every car's shadow fell along the track, straight away from the lens, and
+     * hid underneath its own caster. Measured with tools/_sunprobe.mjs.
+     *
+     * So author the bearing off the TRACK, not off the clock. `side` is which of
+     * the driver's hands the sun stands over at `s` (+1 = right), which makes
+     * shadows rake ACROSS the frame for any camera looking along the road, at
+     * any point of any circuit. Elevation still comes from the clock so the sky
+     * colour, turbidity and the metered exposure stay honest — only the compass
+     * bearing is a directorial choice.
+     *
+     * `skewDeg` rotates that bearing off the perpendicular. Dead square to the
+     * road is right for a head-on shot but WRONG for a broadside one: a car seen
+     * from the side with the sun square across the track throws its shadow along
+     * its own 5.5 m length, entirely underneath itself, and `tv` photographed
+     * with no shadow for exactly that reason. Skewing puts the shadow diagonally
+     * out from under the car where the lens can see it.
+     */
+    const stageSun = (hour, atS, side = 1, elevationDeg = null, skewDeg = 0) => {
+      this.sky.setTimeOfDay(hour);
+      const sm = c.sampleAt(atS);
+      const k = THREE.MathUtils.degToRad(skewDeg) * side;
+      // Rotate `right` about +Y by the skew, staying in the ground plane.
+      const x = sm.right.x * Math.cos(k) + sm.right.z * Math.sin(k);
+      const z = -sm.right.x * Math.sin(k) + sm.right.z * Math.cos(k);
+      const az = Math.atan2(x * side, z * side) * 180 / Math.PI;
+      this.sky.setSun(elevationDeg ?? this.sky.elevation, az);
+    };
+
     // Default look: mid-afternoon, dry, HUD off.
     this.sky.setTimeOfDay(15.2);
     this.weather.setState(this._weatherFlag ?? 'dry', { immediate: true });
@@ -908,6 +1436,14 @@ export class Engine {
 
       case 'tv':
         put(lead(c.wrapS(CORNER_S - 20)), c.racingLineOffset(lead(c.wrapS(CORNER_S - 20))));
+        // The clock's own bearing put the sun 22 deg off the lens axis: a world
+        // feed straight into the sun, with the car, the tarmac and the barriers
+        // all showing the camera their shaded side. A tower camera is broadside
+        // to the car, so the sun goes three-quarter across the road (55 deg off
+        // square) at a late-afternoon elevation: the flank the lens sees is lit,
+        // and the 2.4x shadow rakes diagonally out from under the floor instead
+        // of hiding along the car's own length.
+        stageSun(16.5, CORNER_S, +1, null, 55);
         this.rig.setMode('tv');
         // See the note in `updateVisuals`: a world feed is a long lens wide open,
         // and the shallow depth of field is what turns the foreground catch fence
@@ -918,7 +1454,13 @@ export class Engine {
         break;
 
       case 'beauty': {
-        this.sky.setTimeOfDay(17.6);
+        // Golden hour, keyed from the car's right — the same side the hero rig
+        // orbits to — so the flank the lens sees is the lit one and the shadow
+        // rakes away to the left of frame. At the clock's own 11 deg the car sat
+        // in the main grandstand's shadow (a 15 m stand throws 75 m at that
+        // elevation) and the frame had no contact shadow at all; 17 deg still
+        // reads as low sun and still throws 3.3x the car's height.
+        stageSun(17.6, HERO_S, +1, 17);
         put(HERO_S, 0, 0);
         this.frozen = true;
         this.rig.setMode('hero');
@@ -934,11 +1476,24 @@ export class Engine {
 
       case 'wide':
         put(lead(CORNER_S), c.racingLineOffset(lead(CORNER_S)));
+        // An elevated establishing shot looks DOWN on the cars, so the only
+        // shadow it can see is the one that reaches out from under the floor.
+        // At the clock's 36 deg a car throws 1.2 m — entirely inside its own
+        // 2 m width from above — and the field read as decals on the tarmac.
+        // 26 deg doubles that, and skewing 30 deg off square walks it out past
+        // the front wing instead of along the car.
+        stageSun(15.2, CORNER_S, -1, 26, 30);
         this.rig.setMode('wide');
         break;
 
       case 'grid': {
-        this.sky.setTimeOfDay(10.4);   // side light so the liveries read
+        // Mid-morning, but raked ACROSS the grid rather than down it: at the
+        // clock's own bearing every one of the twenty shadows fell along the
+        // road and vanished under its own car. 38 deg of elevation is the
+        // trade — high enough that the pit building and the main grandstand do
+        // not throw the whole grid into shade, low enough that a car's shadow
+        // is 1.2x its own height and reads as a contact shadow from 100 m.
+        stageSun(10.4, c.gridSlot(0).s, +1, 38);
         this.field.cars.forEach((car, i) => {
           const slot = c.gridSlot(i);
           car.vehicle.reset({ s: slot.s, lateral: slot.lateral, speed: 0 });

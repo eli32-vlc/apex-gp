@@ -74,6 +74,9 @@ const HOARD_REPEAT = HOARD_H * 4 * HOARD_PANELS;   // 38.4 m
 const FENCE_POST_SPACING = 12.0;
 /** Metres of real fence per debris-mesh texture tile. */
 const FENCE_TILE = 0.8;
+// TecPro element width (1.02 m) plus a 20 mm interlock gap: the pitch a
+// continuous run is laid at.
+const TECPRO_PITCH = 1.04;
 
 /** Default metres past the barrier that the sculpted grass verge keeps running. */
 const VERGE_TAIL = 16;
@@ -611,11 +614,17 @@ function fenceTexture() {
         // Which family sits on top alternates every knuckle — that weave is the
         // only thing that stops a diagonal grid looking printed.
         const over = ((x + y) % (CELL * 2) < CELL) ? 1 : 0;
-        // Line posts carry a 6 mm tension cable top and bottom of each panel.
-        const cy = Math.min(y % (S / 2), (S / 2) - (y % (S / 2)));
-        const cable = clamp(2.0 - cy, 0, 1);
-        const a = Math.max(Math.max(m1, m2), cable * 0.92);
-        const lit = cable > 0.4 ? 0.92 : (over ? (m1 > m2 ? 1.0 : 0.62) : (m2 > m1 ? 1.0 : 0.62));
+        // NO TENSION CABLE IN THE TILE. There used to be a 6 mm cable baked at
+        // every half tile, i.e. every 0.4 m of fence height. A real run carries
+        // two, at the head and the foot of a ~3 m panel — and because the tile
+        // repeats nine times over this fence's height, the baked version drew
+        // NINE bright horizontal lines. Seen down the barrier they smear under
+        // 16x anisotropy into hard stripes that dominate the fence completely:
+        // in `wide` the catch fence read as six dark wires with air between
+        // them rather than as a screen. The real cables are geometry now
+        // (`_fenceRails`), at the two heights they actually occupy.
+        const a = Math.max(m1, m2);
+        const lit = over ? (m1 > m2 ? 1.0 : 0.62) : (m2 > m1 ? 1.0 : 0.62);
         px[i] = 118 * lit; px[i + 1] = 124 * lit; px[i + 2] = 130 * lit;
         px[i + 3] = Math.round(clamp(a, 0, 1) * 255);
       }
@@ -763,9 +772,92 @@ function garageInteriorTexture() {
       for (let i = 1; i < 6; i++) { ctx.beginPath(); ctx.moveTo(i * S / 6, 0); ctx.lineTo(i * S / 6, S); ctx.stroke(); }
       ctx.fillStyle = '#5b6268'; ctx.fillRect(0, S * 0.10, S, S * 0.035);
       ctx.fillStyle = '#a8291f'; ctx.fillRect(S * 0.12, S * 0.55, S * 0.05, S * 0.11);
-      ctx.fillStyle = '#2e343a'; ctx.fillRect(S * 0.62, S * 0.42, S * 0.20, S * 0.58);
-      ctx.strokeStyle = 'rgba(240,244,248,0.35)'; ctx.lineWidth = 2;
-      ctx.strokeRect(S * 0.62, S * 0.42, S * 0.20, S * 0.58);
+      /**
+       * THE PERSONNEL DOOR. This was `#2e343a` — a 1.4 x 2.7 m patch at 0.028
+       * linear on a surface whose only light is `albedo x fill`, so it rendered
+       * at sRGB 0,3,22 and became the black rectangle standing in the middle of
+       * every bay in the `grid` frame. It is the void the review is about; the
+       * garage shell around it had already been rebuilt.
+       *
+       * A door in a lit room is a MID-VALUE panel with a dark reveal around it,
+       * not a hole. Painted steel, two recessed panels, a kick plate, a lever
+       * handle and a lit exit sign over the head.
+       */
+      const dx = S * 0.70, dy = S * 0.55, dw = S * 0.125, dh = S * 0.45;
+      ctx.fillStyle = '#4c535a'; ctx.fillRect(dx - 5, dy - 5, dw + 10, dh + 5);   // frame/reveal
+      ctx.fillStyle = '#a9b0b6'; ctx.fillRect(dx, dy, dw, dh);                     // leaf
+      ctx.fillStyle = '#949ba2';
+      ctx.fillRect(dx + dw * 0.13, dy + dh * 0.07, dw * 0.74, dh * 0.34);
+      ctx.fillRect(dx + dw * 0.13, dy + dh * 0.47, dw * 0.74, dh * 0.34);
+      ctx.strokeStyle = 'rgba(240,244,248,0.45)'; ctx.lineWidth = 1.5;
+      ctx.strokeRect(dx + dw * 0.13, dy + dh * 0.07, dw * 0.74, dh * 0.34);
+      ctx.strokeRect(dx + dw * 0.13, dy + dh * 0.47, dw * 0.74, dh * 0.34);
+      ctx.fillStyle = '#7e858c'; ctx.fillRect(dx, dy + dh * 0.88, dw, dh * 0.12);  // kick plate
+      ctx.fillStyle = '#2c3238'; ctx.fillRect(dx + dw * 0.80, dy + dh * 0.46, dw * 0.14, dh * 0.03);
+      ctx.fillStyle = '#2b6b3c'; ctx.fillRect(dx + dw * 0.22, dy - S * 0.055, dw * 0.56, S * 0.042);
+      ctx.fillStyle = '#dff2e2';
+      ctx.font = `700 ${Math.round(S * 0.026)}px ${DISPLAY}`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('EXIT', dx + dw * 0.5, dy - S * 0.034);
+      /**
+       * The side wall carries the load, not the back wall. A pit garage 40 m
+       * down a row is seen at a very oblique angle — the sightline through a
+       * 12.6 m opening into a 7.2 m bay lands on the near side wall long before
+       * it reaches the back one — so all the detail authored on the back wall
+       * (cabinets, monitors, tyre rack) is essentially never in shot from the
+       * `grid` camera. Everything below is here for that reason.
+       */
+      // Parts racking with stock on it.
+      ctx.fillStyle = '#565d64';
+      for (let r = 0; r < 3; r++) ctx.fillRect(S * 0.05, S * (0.30 + r * 0.13), S * 0.30, S * 0.016);
+      for (let r = 0; r < 3; r++) {
+        for (let b = 0; b < 4; b++) {
+          ctx.fillStyle = ['#8d949b', '#6d747b', '#9aa1a8', '#7c838a'][(r + b) % 4];
+          ctx.fillRect(S * (0.055 + b * 0.075), S * (0.30 + r * 0.13) - S * 0.048, S * 0.062, S * 0.048);
+        }
+      }
+      // Cable tray and a conduit drop.
+      ctx.fillStyle = '#61686f'; ctx.fillRect(0, S * 0.185, S, S * 0.022);
+      ctx.fillStyle = '#787f86'; ctx.fillRect(S * 0.455, S * 0.20, S * 0.014, S * 0.34);
+      // Tool cabinets along the base — the single strongest read at distance,
+      // because they band the bottom third of the wall in a darker value.
+      for (let i = 0; i < 6; i++) {
+        const x = S * (0.03 + i * 0.108), w2 = S * 0.094, y = S * 0.74, h2 = S * 0.26;
+        ctx.fillStyle = i % 2 ? '#454c53' : '#394047';
+        ctx.fillRect(x, y, w2, h2);
+        ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(x, y, w2, S * 0.010);
+        ctx.strokeStyle = 'rgba(186,196,206,0.32)'; ctx.lineWidth = 1.4;
+        for (let d = 1; d < 4; d++) {
+          ctx.beginPath(); ctx.moveTo(x + 2, y + (d * h2) / 4); ctx.lineTo(x + w2 - 2, y + (d * h2) / 4); ctx.stroke();
+        }
+        ctx.fillStyle = 'rgba(226,234,242,0.5)';
+        for (let d = 0; d < 4; d++) ctx.fillRect(x + w2 * 0.34, y + (d * h2) / 4 + h2 * 0.10, w2 * 0.32, 3);
+      }
+      // Engineer's bench with two screens, under the racking.
+      ctx.fillStyle = '#2b3138'; ctx.fillRect(S * 0.50, S * 0.44, S * 0.16, S * 0.10);
+      for (let i = 0; i < 2; i++) {
+        ctx.fillStyle = '#16303f'; ctx.fillRect(S * (0.512 + i * 0.078), S * 0.455, S * 0.062, S * 0.072);
+        ctx.strokeStyle = 'rgba(126,222,255,0.7)'; ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        for (let t = 0; t <= 16; t++) {
+          const px = S * (0.512 + i * 0.078) + (t / 16) * S * 0.062;
+          const py = S * 0.491 + Math.sin(t * 1.1 + i * 2) * S * 0.020;
+          if (t === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      // Hose reel and a fire point beside the door.
+      ctx.strokeStyle = '#b8bec4'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(S * 0.615, S * 0.60, S * 0.032, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = '#8d949b'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(S * 0.615, S * 0.60, S * 0.018, 0, Math.PI * 2); ctx.stroke();
+      // A wide sponsor/team band high on the wall, which is what actually reads
+      // from the pit lane once everything else has fallen under a pixel.
+      ctx.fillStyle = 'rgba(28,34,40,0.82)'; ctx.fillRect(0, S * 0.235, S * 0.92, S * 0.075);
+      ctx.fillStyle = 'rgba(236,242,248,0.86)';
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.font = `700 ${Math.round(S * 0.050)}px ${DISPLAY}`;
+      ctx.fillText('T E A M   O P E R A T I O N S', S * 0.035, S * 0.274);
     });
     // --- floor (bottom-left) -------------------------------------------------
     cell(0, S, () => {
@@ -1543,16 +1635,25 @@ function figureMaterial() {
   return assets.material('env/figureMat', () => {
     const m = new THREE.MeshStandardMaterial({
       color: 0xffffff, vertexColors: true, roughness: 0.82, metalness: 0.02, envMapIntensity: 0.8,
+      emissive: 0xffffff, emissiveIntensity: 1.0,
     });
     m.onBeforeCompile = (shader) => {
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>',
-          '#include <common>\nattribute vec3 aKit;\nattribute vec3 aSkin;\nattribute float aMask;')
+          '#include <common>\nattribute vec3 aKit;\nattribute vec3 aSkin;\nattribute float aMask;\n'
+          + 'attribute float aFill;\nvarying float vApexFill;')
         .replace('#include <color_vertex>', /* glsl */`
           #include <color_vertex>
+          vApexFill = aFill;
           vColor.xyz *= aMask < 0.5 ? vec3( 1.0 ) : ( aMask < 1.5 ? aKit : aSkin );`);
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying float vApexFill;')
+        // Emissive is the material's own colour, so a figure lit this way keeps
+        // its kit hue instead of turning into a white silhouette.
+        .replace('#include <emissivemap_fragment>',
+          '#include <emissivemap_fragment>\ntotalEmissiveRadiance *= vApexFill * diffuseColor.rgb;');
     };
-    m.customProgramCacheKey = () => 'apex-figure-kit';
+    m.customProgramCacheKey = () => 'apex-figure-kit-fill';
     return m;
   });
 }
@@ -2404,6 +2505,20 @@ varying vec4 vBlend;`)
         // Galvanised W-beam, not chrome: it must not be the brightest thing in
         // the frame or the eye reads a white fence rather than a steel barrier.
         color: 0xb8bdc2, roughness: 1, metalness: 1, envMapIntensity: 0.85,
+        /**
+         * DOUBLE SIDED, and this is the other half of "the catch fence renders
+         * as bare poles".
+         *
+         * The ribbon's winding faces the racing surface, and an elevated camera
+         * on the OUTSIDE of a corner looks at the near-side barrier from behind
+         * — where the Armco, the hoarding and everything else on that line were
+         * back-face culled and only the fence masts and Armco posts survived.
+         * That is exactly the "row of naked hooked poles standing in the grass
+         * with absolutely nothing between them" in the `wide` frame: the mesh
+         * was there, the thing it hangs off was not. An Armco run is a physical
+         * object with a back, so it renders from both sides.
+         */
+        side: THREE.DoubleSide,
       });
       // PANEL JOINTS. A W-beam run is bolted up out of 4 m panels and every
       // joint is a 20 mm dark line plus a lap shadow. Without them the ribbon
@@ -2433,6 +2548,27 @@ varying vec4 vBlend;`)
       roughness: 0.52, metalness: 0.02, envMapIntensity: 0.85,
       side: THREE.FrontSide,
     }));
+    // The BACK of the advertising band. It cannot be the same material — the
+    // artwork would read mirrored — and it cannot be nothing, or the barrier
+    // vanishes when a camera sits outside the corner (see `railMat`). What a
+    // hoarding shows from behind is its galvanised support frame on a dull
+    // backing sheet, so that is what this is: `BackSide`, sharing the geometry.
+    const hoardBackMat = assets.material('env/hoardingBack', () => {
+      const t = canvasTexture('env/hoardBack', 128, 128, (ctx, w, h) => {
+        ctx.fillStyle = '#8e9399'; ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = '#767c82';
+        ctx.fillRect(6, 0, 10, h);                                              // stiffener
+        ctx.fillRect(0, h * 0.46, w, 9);                                        // mid rail
+        ctx.fillStyle = 'rgba(48,54,60,0.35)';
+        ctx.fillRect(16, 0, 4, h);
+      }, { wrapT: THREE.RepeatWrapping });
+      // uv.x spans 1.0 per HOARD_REPEAT (38.4 m); a stiffener every 1.2 m.
+      t.repeat.set(HOARD_REPEAT / 1.2, 1);
+      return new THREE.MeshStandardMaterial({
+        map: t, color: 0xffffff, roughness: 0.78, metalness: 0.25,
+        envMapIntensity: 0.6, side: THREE.BackSide,
+      });
+    });
     const fenceTex = fenceTexture();
     // The fence has to be BLENDED, not alpha-tested, and this is worth being
     // precise about. The mesh's coverage is ~22 %, so every mip below the top
@@ -2461,55 +2597,67 @@ varying vec4 vBlend;`)
         // compensation below is what makes it read at every distance.
         color: 0x4a5056, envMapIntensity: 0.30,
       });
-      // NEAR FADE — this is the defocus the post stack cannot do for us.
+      // COVERAGE IS DRIVEN BY THE TEXTURE FOOTPRINT, NOT BY DISTANCE.
       //
-      // A debris fence a few metres in front of a long lens is so far outside the
-      // depth of field that a photograph records it as a faint loss of contrast
-      // and nothing more; that is the entire reason a world feed reads *through* a
-      // fence at all. The engine's DOF is depth-buffer driven, and this material
-      // is blended with `depthWrite: false` (per the render-order contract), so
-      // every fence pixel carries the depth of the ROAD behind it — in focus. The
-      // result was a razor-sharp black lattice across the bottom of every `tv`
-      // frame while everything genuinely at that distance was correctly soft.
-      // Approximate the missing defocus analytically instead: the closer a wire is
-      // to the lens, the less of it survives. Beyond ~34 m the fence is fully
-      // present, which is where it belongs — a grey veil over the far side of the
-      // circuit.
+      // Both ends of this problem are really the same quantity: how many 50 mm
+      // apertures a single pixel covers. `fwidth(vMapUv) * CELLS_PER_TILE` is
+      // exactly that, and it is free (the hardware already computes it to pick
+      // the mip), self-calibrating across focal lengths, and correct at grazing
+      // angles where distance is not.
       //
-      // FAR COMPENSATION — the other half of the ramp, and the one that was
-      // missing. Once a 50 mm aperture drops below a pixel the mip chain returns
-      // the AREA average of the tile, 0.22, and stops there. A real fence does
-      // not: the further and the more obliquely you look at it, the more courses
-      // of wire a single ray crosses, so its apparent opacity climbs toward a
-      // solid screen. Model that as Beer-Lambert over `layers` stacked copies of
-      // the tile — `1 - (1-a)^layers` — with `layers` driven by
-      //   * obliquity   1 / |dot(view, normal)|, clamped, and
-      //   * footprint   how far past sub-pixel the tile is,
-      // so at 150 m and 60 degrees off-normal 0.22 coverage becomes ~0.6: a grey
-      // screen you cannot see individual wires in, which is the photograph.
+      // NEAR (cells/px << 1) — a debris fence a few metres in front of a long
+      // lens is so far outside the depth of field that a photograph records it
+      // as a faint loss of contrast and nothing more; that is the entire reason
+      // a world feed reads *through* a fence. The engine's DOF is depth-buffer
+      // driven and this material is blended with `depthWrite: false` (per the
+      // render-order contract), so every fence pixel carries the depth of the
+      // ROAD behind it — in focus. The distance-only version of this ramp used
+      // 5..34 m, which is a perfectly reasonable near field for the 40-degree
+      // chase lens and completely wrong for the `tv` tower's long one: the fence
+      // sat inside the ramp's floor and laid a razor-sharp 55 px lattice across
+      // the whole broadcast frame. In footprint terms that frame is 0.018
+      // cells/px — two orders of magnitude inside the near field — and it now
+      // vanishes, which is what the same shot looks like on television.
+      //
+      // FAR (cells/px >> 1) — once an aperture drops below a pixel the mip chain
+      // returns the AREA average of the tile, ~0.18, and stops there. A real
+      // fence does not: the further and the more obliquely you look at it, the
+      // more courses of wire a single ray crosses, so its apparent opacity
+      // climbs toward a solid screen. Model that as Beer-Lambert over `layers`
+      // stacked copies of the tile — `1 - (1-a)^layers` — with `layers` driven
+      // by obliquity (1/|dot(view, normal)|) and by the footprint, so at 150 m
+      // and 60 degrees off-normal 0.18 coverage becomes ~0.75: a grey screen you
+      // cannot see individual wires in, which is the photograph.
       m.onBeforeCompile = (shader) => {
         shader.vertexShader = shader.vertexShader
           .replace('#include <common>',
-            '#include <common>\nvarying float vApexCamDist;\nvarying vec3 vApexNrm;\nvarying vec3 vApexView;')
+            '#include <common>\nvarying vec3 vApexNrm;\nvarying vec3 vApexView;')
           .replace('#include <project_vertex>',
-            '#include <project_vertex>\nvApexCamDist = -mvPosition.z;\nvApexView = -mvPosition.xyz;\n'
+            '#include <project_vertex>\nvApexView = -mvPosition.xyz;\n'
             + 'vApexNrm = normalize( normalMatrix * normal );');
         shader.fragmentShader = shader.fragmentShader
           .replace('#include <common>',
-            '#include <common>\nvarying float vApexCamDist;\nvarying vec3 vApexNrm;\nvarying vec3 vApexView;')
+            '#include <common>\nvarying vec3 vApexNrm;\nvarying vec3 vApexView;')
           .replace('#include <alphatest_fragment>', /* glsl */`
+            // One tile is 0.8 m of fence = 16 apertures, so this is cells/pixel.
+            float apexCells = max( fwidth( vMapUv.x ), fwidth( vMapUv.y ) ) * 16.0;
             float apexCov = diffuseColor.a;
-            // Near defocus (see above): a wire 3 m from a long lens is a haze.
-            apexCov *= 0.12 + 0.88 * smoothstep( 5.0, 34.0, vApexCamDist );
+            apexCov *= smoothstep( 0.028, 0.150, apexCells );
             float apexObl = 1.0 / max( 0.26, abs( dot( normalize( vApexView ), normalize( vApexNrm ) ) ) );
-            float apexFar = 1.0 + 1.9 * smoothstep( 32.0, 170.0, vApexCamDist );
+            float apexFar = 1.0 + 2.1 * smoothstep( 0.50, 3.20, apexCells );
             float apexLayers = clamp( apexObl * apexFar, 1.0, 7.0 );
             diffuseColor.a = 1.0 - pow( max( 0.0, 1.0 - apexCov ), apexLayers );
             #include <alphatest_fragment>`);
       };
-      m.customProgramCacheKey = () => 'apex-catchfence-coverage';
+      m.customProgramCacheKey = () => 'apex-catchfence-footprint';
       return m;
     });
+    // The cables themselves — opaque, so they survive to any distance and give
+    // the fence a readable structure once the mesh has faded to a veil.
+    const fenceRailMat = assets.material('env/fenceRail', () => new THREE.MeshStandardMaterial({
+      color: 0x676d73, roughness: 0.58, metalness: 0.80, envMapIntensity: 0.55,
+      side: THREE.DoubleSide,
+    }));
 
     const per = Math.ceil(n / CHUNKS);
     const posts = [], tec = [], rails = [];
@@ -2520,6 +2668,7 @@ varying vec4 vBlend;`)
       const rail = { pos: [], uv: [], col: [], idx: [], base: 0 };
       const ad = { pos: [], uv: [], idx: [], base: 0 };
       const fen = { pos: [], uv: [], idx: [], base: 0 };
+      const frail = { pos: [], uv: [], col: [], idx: [], base: 0 };
 
       for (const side of [-1, 1]) {
         // Gather the rows for this arc, split into runs of non-skipped samples.
@@ -2607,6 +2756,19 @@ varying vec4 vBlend;`)
             [0.09, 4.62, uF, 4.62 / FENCE_TILE],
             [-0.62, 5.92, uF, 6.30 / FENCE_TILE],
           ], false);
+          // TENSION CABLES, as geometry rather than as a baked stripe (see
+          // `fenceTexture`). Three runs: the foot of the panel, the head of the
+          // vertical section where the rake starts, and the lip of the rake.
+          // Each is a 45 mm chamfered ribbon standing 30 mm proud of the mesh —
+          // one crisp horizontal line per real cable, at the height it is
+          // actually at, instead of nine of them every 0.4 m.
+          for (const [ho, hy] of [[0.115, y0 + 0.05], [0.115, 4.60], [-0.60, 5.88]]) {
+            emit(frail, rows, () => [
+              [ho, hy - 0.024, 1.0, 0, true],
+              [ho + 0.030, hy, 1.0, 0.5, true],
+              [ho, hy + 0.024, 1.0, 1, true],
+            ], false);
+          }
 
           for (const row of rows) {
             const sArc = row.i * c.step;
@@ -2616,14 +2778,29 @@ varying vec4 vBlend;`)
             if (row.type !== WALL && sArc % 2.0 < c.step) {
               rails.push({ p: row.p, sm: c.samples[row.i], side });
             }
-            if (row.type === TECPRO && sArc % 1.04 < c.step) {
-              tec.push({ p: row.p, sm: c.samples[row.i], side, k: row.i });
+            /**
+             * TECPRO PITCH. `sArc % 1.04 < c.step` looked like a 1.04 m pitch
+             * and was in fact "every sample": `c.step` is 2.0 m, so the modulo
+             * (always < 1.04) always passed. One 1.02 m element every 2.0 m is
+             * a row of isolated bollards with a metre of daylight between them,
+             * which is exactly how the `wide` foreground read. A TecPro wall is
+             * a CONTINUOUS interlocking run, so step along the row instead and
+             * lay elements end to end at their own width.
+             */
+            if (row.type === TECPRO) {
+              const nPer = Math.max(1, Math.round(c.step / TECPRO_PITCH));
+              for (let t = 0; t < nPer; t++) {
+                tec.push({
+                  p: row.p, sm: c.samples[row.i], side, k: row.i,
+                  along: (t - (nPer - 1) / 2) * (c.step / nPer),
+                });
+              }
             }
           }
         }
       }
 
-      const mk = (t, mat, colour, name, shadow) => {
+      const mk = (t, mat, colour, name, shadow, alsoMat = null) => {
         if (!t.idx.length) return;
         const g = new THREE.BufferGeometry();
         g.setAttribute('position', new THREE.Float32BufferAttribute(t.pos, 3));
@@ -2636,11 +2813,17 @@ varying vec4 vBlend;`)
         mesh.castShadow = shadow;
         mesh.receiveShadow = shadow;
         group.add(mesh);
+        if (alsoMat) {
+          const back = new THREE.Mesh(g, alsoMat);
+          back.name = `${name}Back`;
+          group.add(back);
+        }
         if (colour) this.barriers.push(mesh);
       };
       mk(rail, railMat, true, 'Barrier', true);
-      mk(ad, hoardMat, false, 'Hoarding', true);
+      mk(ad, hoardMat, false, 'Hoarding', true, hoardBackMat);
       mk(fen, fenceMat, false, 'CatchFence', false);
+      mk(frail, fenceRailMat, false, 'CatchFenceRails', false);
     }
 
     group.add(this._fencePosts(posts));
@@ -2777,16 +2960,24 @@ varying vec4 vBlend;`)
     for (let i = 0; i < list.length; i++) {
       const o = list[i];
       this._faceTrack(o.sm, o.side, _q);
-      _q.multiply(_qb.setFromAxisAngle(UP, (rng() - 0.5) * 0.105));
+      _q.multiply(_qb.setFromAxisAngle(UP, (rng() - 0.5) * 0.055));
       _v.copy(o.p)
-        .addScaledVector(o.sm.right, -o.side * (0.44 + (rng() - 0.5) * 0.10))
-        .addScaledVector(o.sm.tangent, (rng() - 0.5) * 0.30);
+        .addScaledVector(o.sm.right, -o.side * (0.44 + (rng() - 0.5) * 0.055))
+        // `along` walks the element down the run at its own width; the jitter on
+        // top of it has to stay well inside the 20 mm interlock or the wall
+        // opens up again.
+        .addScaledVector(o.sm.tangent, (o.along ?? 0) + (rng() - 0.5) * 0.045);
       _m.compose(_v, _q, _one);
       inst.setMatrixAt(i, _m);
       // Weathered polyethylene: 28 % less chroma, darker, and each block sun-
-      // bleached by its own amount.
-      _col.setHex(Math.floor(o.k / 6) % 2 ? 0xa8393c : 0x2c4a92);
-      _col.offsetHSL(0, 0, (rng() - 0.5) * 0.05);
+      // bleached by its own amount. Colour runs in blocks of ~6 m, which is how
+      // a real installation is delivered and stacked.
+      // A polyethylene element that has stood in the sun for three seasons is
+      // nothing like the colour it was moulded in. These were still reading as
+      // the most saturated objects in an otherwise desaturated frame, so take
+      // another 22 % of chroma out and let each block bleach by its own amount.
+      _col.setHex(Math.floor(o.k / 6) % 2 ? 0x94494a : 0x3c5480);
+      _col.offsetHSL(0, -0.06 * rng(), (rng() - 0.5) * 0.07);
       tecCol[i * 3] = _col.r; tecCol[i * 3 + 1] = _col.g; tecCol[i * 3 + 2] = _col.b;
     }
     geo.setAttribute('aTec', new THREE.InstancedBufferAttribute(tecCol, 3));
@@ -2822,21 +3013,28 @@ varying vec4 vBlend;`)
       for (let i = 0; i < n; i++) {
         const ix = this._ci(i, side);
         if (this.corr.type[ix] !== TYRES) continue;
-        if ((i * c.step) % 0.82 >= c.step) continue;
         const sm = c.samples[i];
         const lat = side * this.corr.barrier[ix];
         _v.copy(sm.position).addScaledVector(sm.right, lat);
         _v.y = this._vergeY(i, side, lat);
         const p = _v.clone();
         this._faceTrack(sm, side, _q);
-        for (let row = 0; row < 2; row++) {
-          _v.copy(p).addScaledVector(sm.right, -side * (0.44 + row * 0.74));
+        // Same pitch trap as the TecPro run: `(i * step) % 0.82 >= step` reads
+        // as a 0.82 m pitch and is in fact never true, because `c.step` is 2 m.
+        // A tyre wall is stacks touching each other, so step along the sample.
+        const nPer = Math.max(1, Math.round(c.step / 0.76));
+        for (let t = 0; t < nPer; t++) {
+          const along = (t - (nPer - 1) / 2) * (c.step / nPer);
+          for (let row = 0; row < 2; row++) {
+            _v.copy(p).addScaledVector(sm.right, -side * (0.44 + row * 0.74))
+              .addScaledVector(sm.tangent, along + (row ? 0.38 : 0));
+            _m.compose(_v, _q, _one);
+            stacks.push(_m.clone());
+          }
+          _v.copy(p).addScaledVector(sm.right, -side * 0.44).addScaledVector(sm.tangent, along);
           _m.compose(_v, _q, _one);
-          stacks.push(_m.clone());
+          belts.push(_m.clone());
         }
-        _v.copy(p).addScaledVector(sm.right, -side * 0.44);
-        _m.compose(_v, _q, _one);
-        belts.push(_m.clone());
       }
     }
 
@@ -3135,7 +3333,16 @@ varying vec4 vBlend;`)
       const phase = new Float32Array(seats.length);
       const uTime = { value: 0 };
       this.animated.push(uTime);
-      const inst = new THREE.InstancedMesh(geo, spriteMaterial(crowdSprite({}), uTime, 1.22), seats.length);
+      // THE CROWD IS UNLIT AND IT IS SITTING UNDER A ROOF. `CROWD_FRAG` has no
+      // light term beyond this constant, so at 1.22 every spectator rendered at
+      // full brightness no matter what the sun was doing — in `front` and
+      // `beauty` the grandstand structure around them was in deep shade at a
+      // 17-20 deg sun while the people inside it glowed, which is most of why
+      // the stand read as a lightbox of confetti rather than as part of the
+      // scene. A roofed stand sees a slice of sky and no sun at all: 0.72 puts
+      // the crowd a stop and a half under open tarmac, which is where the
+      // structure they are sitting in already is.
+      const inst = new THREE.InstancedMesh(geo, spriteMaterial(crowdSprite({}), uTime, 0.72), seats.length);
       for (let i = 0; i < seats.length; i++) {
         const s = seats[i];
         const sc = s.scale ?? 1;
@@ -3144,7 +3351,17 @@ varying vec4 vBlend;`)
         const cell = Math.floor(rng() * CROWD_COLS * CROWD_ROWS);
         cells[i * 2] = (cell % CROWD_COLS) / CROWD_COLS;
         cells[i * 2 + 1] = Math.floor(cell / CROWD_COLS) / CROWD_ROWS;
-        _col.setHSL(rng(), 0.35 + rng() * 0.5, 0.42 + rng() * 0.32);
+        // TWO FIXES FOUGHT HERE AND THE TINT WON. `crowdSprite` authors a
+        // clothing palette per atlas cell; this attribute MULTIPLIES it, and a
+        // uniform random HUE at 0.35-0.85 saturation threw that palette away and
+        // repainted all ~4000 spectators in pure spectrum — which is why the
+        // main stand was the most saturated object in `beauty`, `front` and
+        // `wheel`, louder than the car. The tint exists only to stop 60 atlas
+        // cells reading as 60 repeated clones, so vary VALUE and let the sprite
+        // carry hue; one spectator in eight gets a genuine colour accent, which
+        // is roughly what a photograph of a grandstand shows.
+        if (rng() < 0.12) _col.setHSL(rng(), 0.42 + rng() * 0.2, 0.50 + rng() * 0.14);
+        else _col.setHSL(0.07 + rng() * 0.07, 0.04 + rng() * 0.10, 0.58 + rng() * 0.28);
         tints[i * 3] = _col.r; tints[i * 3 + 1] = _col.g; tints[i * 3 + 2] = _col.b;
         phase[i] = rng();
       }
@@ -3202,8 +3419,8 @@ varying vec4 vBlend;`)
    * `figureGeometry`), `yaw` an extra spin about the figure's own up axis so a
    * group never stands to attention in a row.
    */
-  _person(p, q, kit, pose, yaw = 0, scale = 1) {
-    this._people.push({ p: p.clone ? p.clone() : p, q, kit, pose, yaw, scale });
+  _person(p, q, kit, pose, yaw = 0, scale = 1, fill = 0) {
+    this._people.push({ p: p.clone ? p.clone() : p, q, kit, pose, yaw, scale, fill });
   }
 
   /** All trackside humans, one InstancedMesh per pose. */
@@ -3222,8 +3439,16 @@ varying vec4 vBlend;`)
       inst.name = `People-${pose}`;
       const kit = new Float32Array(list.length * 3);
       const skin = new Float32Array(list.length * 3);
+      // `aFill` stands in for the strip lighting inside a pit garage. The bay is
+      // a closed box in the sun's shadow with no local light source in the
+      // scene, so a mechanic standing in one rendered at sRGB 0,4,23 — a black
+      // cut-out against a lit back wall. This is the same one-number stand-in
+      // for a missing bounce the garage facade uses, applied per instance so the
+      // hundred crew out on the sunlit apron are untouched.
+      const fill = new Float32Array(list.length);
       for (let i = 0; i < list.length; i++) {
         const f = list[i];
+        fill[i] = f.fill ?? 0;
         // A person is 1.62–1.88 m; the geometry is authored at 1.78.
         const sc = f.scale * (0.94 + rng() * 0.10);
         _qb.copy(f.q).multiply(_q.setFromAxisAngle(UP, f.yaw));
@@ -3236,6 +3461,7 @@ varying vec4 vBlend;`)
       }
       geo.setAttribute('aKit', new THREE.InstancedBufferAttribute(kit, 3));
       geo.setAttribute('aSkin', new THREE.InstancedBufferAttribute(skin, 3));
+      geo.setAttribute('aFill', new THREE.InstancedBufferAttribute(fill, 1));
       inst.instanceMatrix.needsUpdate = true;
       group.add(inst);
     }
@@ -3376,19 +3602,43 @@ varying vec4 vBlend;`)
     const garageGeo = assets.geometry('env/garageShell', () => {
       const k = new Kit(0.4);
       const pw = (GW - OW) / 2;
+      /**
+       * FACADE RELIEF IS A VALUE PROBLEM HERE, NOT A GEOMETRY ONE.
+       *
+       * The pillars below already stood 0.3 m proud of the wall plane, and the
+       * facade still read as one flat grey slab — because on the morning `grid`
+       * shot this wall faces AWAY from the sun and is lit by nothing but a
+       * uniform ambient plus the flat apron-bounce term. Under perfectly
+       * directionless light, geometric relief produces no shading difference at
+       * all: 0.3 m of projection is worth zero contrast.
+       *
+       * So the relief has to be carried by ALBEDO. Real pit buildings do
+       * exactly this anyway — a painted infill panel between exposed concrete
+       * piers, a darker plinth, a recessed reveal. The spread below is a stop
+       * and a half from plinth to pier, which is what makes the row read as
+       * bays instead of as one extrusion.
+       */
       // Front wall with the aperture, 0.55 thick.
       for (const sx of [-1, 1]) {
-        k.box(pw, GH, 0.55, { x: sx * (OW / 2 + pw / 2), y: GH / 2, z: -0.275, colour: 0xe2e6ea });
+        k.box(pw, GH, 0.55, { x: sx * (OW / 2 + pw / 2), y: GH / 2, z: -0.275, colour: 0xb7bdc3 });
       }
-      k.box(OW, GH - OH, 0.55, { y: OH + (GH - OH) / 2, z: -0.275, colour: 0xdbdfe4 });
-      // Pillar boxes standing 0.3 m PROUD of the wall plane, so the facade
-      // catches side light instead of reading as one flat extrusion.
+      k.box(OW, GH - OH, 0.55, { y: OH + (GH - OH) / 2, z: -0.275, colour: 0xaeb4ba });
+      // Recessed infill panel over the opening, and a string course under it.
+      k.box(OW - 1.2, GH - OH - 1.05, 0.14, { y: OH + (GH - OH) / 2 + 0.10, z: -0.62, colour: 0x9298a0 });
+      k.box(GW, 0.20, 0.68, { y: OH + 0.86, z: -0.24, colour: 0xd4d9de });
+      // Pillar boxes standing 0.3 m PROUD of the wall plane.
       for (const sx of [-1, 1]) {
-        k.box(1.15, GH, 0.34, { x: sx * (OW / 2 + 0.58), y: GH / 2, z: 0.17, colour: 0xeef1f4 });
-        k.box(0.85, GH, 0.30, { x: sx * (GW / 2 - 0.43), y: GH / 2, z: 0.15, colour: 0xe9ecef });
-        k.box(0.34, OH, 0.62, { x: sx * (OW / 2 + 0.17), y: OH / 2, z: -0.31, colour: 0xacb2b8 });
+        k.box(1.15, GH, 0.34, { x: sx * (OW / 2 + 0.58), y: GH / 2, z: 0.17, colour: 0xe6eaee });
+        k.box(0.85, GH, 0.30, { x: sx * (GW / 2 - 0.43), y: GH / 2, z: 0.15, colour: 0xdde2e7 });
+        // Reveal into the opening — the darkest thing on the face, which is
+        // what gives the aperture a visible thickness.
+        k.box(0.34, OH, 0.62, { x: sx * (OW / 2 + 0.17), y: OH / 2, z: -0.31, colour: 0x8b9299 });
         k.box(0.32, GH, GD, { x: sx * (GW / 2 - 0.16), y: GH / 2, z: -GD / 2, colour: 0xd2d7dc });
       }
+      // Plinth, and a shadow gap under the roof slab.
+      k.box(GW, 0.62, 0.72, { y: 0.31, z: -0.20, colour: 0x8f959b });
+      k.box(GW, 0.10, 0.74, { y: 0.64, z: -0.21, colour: 0x767c82 });
+      k.box(GW, 0.16, 0.62, { y: GH - 0.10, z: -0.20, colour: 0x7e848a });
       k.box(GW, GH, 0.35, { y: GH / 2, z: -GD + 0.175, colour: 0xd6dae0 });
       // Rolled-up shutter: soffit box plus the drum itself.
       k.box(OW, 0.60, 0.55, { y: OH + 0.30, z: -0.34, colour: 0x2b3036 });
@@ -3445,49 +3695,127 @@ varying vec4 vBlend;`)
       }
       return k.build();
     });
+    /**
+     * INTERIOR LIGHT. There is no light source inside the bay — it is a closed
+     * box standing in the building's own shadow — so every interior surface is
+     * lit by this term and by nothing else.
+     *
+     * `emissive = albedo x fill` is the right shape (that IS irradiance times
+     * albedo) but it has no floor, so anything painted dark in the sheet fell
+     * straight to black: the personnel door at 0.028 albedo rendered sRGB
+     * 0,3,22. A real room has bounce, which does not care how dark one surface
+     * is. Adding a small constant is the whole difference, and it is cheap.
+     *
+     * Numbers: 0.135 direct + 0.013 bounce puts the lit back wall at sRGB ~115,
+     * the door at ~48 and the shaded facade outside it at ~55 — the interior
+     * reads about a stop and a half under the sunlit apron, which is what a
+     * garage photographed from the pit lane does. Peak linear 0.093, thirteen
+     * times under the 1.25 bloom knee.
+     */
     const interiorMat = assets.material('env/garageInteriorMat', () => {
       const tex = garageInteriorTexture();
-      return new THREE.MeshStandardMaterial({
-        // 0.30 put the interior at sRGB 168,175,180 — brighter than the sunlit
-        // apron in front of it, which reads as a hole cut to the sky rather than
-        // as a room. A strip-lit garage interior photographed from a sunlit pit
-        // lane sits about a stop and a half UNDER the apron.
-        map: tex, emissiveMap: tex, emissive: 0xffffff, emissiveIntensity: 0.115,
+      const m = new THREE.MeshStandardMaterial({
+        map: tex, emissive: 0xffffff, emissiveIntensity: 1.0,
         roughness: 0.86, metalness: 0.0, envMapIntensity: 0.5,
       });
+      m.onBeforeCompile = (shader) => {
+        // Warm white, not neutral: the interior is lit by 4000 K fluorescent
+        // against a 5800 K sun, and a NEUTRAL fill is most of why the opening
+        // read as a hole cut to the sky rather than as a room behind a wall.
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <emissivemap_fragment>', /* glsl */`
+            #include <emissivemap_fragment>
+            totalEmissiveRadiance = diffuseColor.rgb * vec3( 0.142, 0.135, 0.118 )
+                                  + vec3( 0.0140, 0.0128, 0.0106 );`);
+      };
+      m.customProgramCacheKey = () => 'apex-garage-interior-fill';
+      return m;
     });
     const interiors = new THREE.InstancedMesh(interiorGeo, interiorMat, nBoxes);
     interiors.name = 'GarageInteriors';
     interiors.receiveShadow = true;
 
-    // Fit-out: what silhouettes against the lit back wall. Faintly self-lit so
-    // it is not a black cut-out in a shaded recess.
+    /**
+     * Fit-out: what silhouettes against the lit back wall.
+     *
+     * This whole assembly rendered at sRGB 0,4,23 — one flat black slab sitting
+     * in the middle of a pale grey opening, which is precisely the "black
+     * rectangular void" the review is about, just moved 7 m back. The reason is
+     * that the bay is a closed box in the sun's shadow and the scene has no
+     * light inside it: the only term reaching these surfaces was a flat
+     * `emissive 0x24282d`, linear 0.017.
+     *
+     * The fix is to make the fill proportional to each surface's own albedo
+     * (below), which is what a real strip-lit room does, and to stop authoring
+     * the fit-out in near-black greys — a fitted car cover is light, and it is
+     * the biggest single object in the bay.
+     */
     const fitGeo = assets.geometry('env/garageFitout', () => {
       const k = new Kit(0.7);
       // Overhead gantry across the bay.
-      k.box(IW - 0.4, 0.16, 0.30, { y: OH - 0.55, z: -2.6 });
-      k.box(IW - 0.4, 0.16, 0.30, { y: OH - 0.55, z: -5.2 });
-      for (const sx of [-1, 1]) k.box(0.16, 0.9, 0.16, { x: sx * (IW / 2 - 0.6), y: OH - 1.0, z: -3.9 });
+      k.box(IW - 0.4, 0.16, 0.30, { y: OH - 0.55, z: -2.6, colour: 0xaeb4ba });
+      k.box(IW - 0.4, 0.16, 0.30, { y: OH - 0.55, z: -5.2, colour: 0xaeb4ba });
+      for (const sx of [-1, 1]) k.box(0.16, 0.9, 0.16, { x: sx * (IW / 2 - 0.6), y: OH - 1.0, z: -3.9, colour: 0x9ba1a7 });
+      // Strip lights: the only genuinely bright thing in the room, and what
+      // makes the ceiling read as a ceiling rather than as the top of a box.
+      // 0.62 albedo x 2.4 fill = 0.55 linear, still under the 1.25 bloom knee.
+      for (const z of [-1.9, -4.4, -6.9]) k.box(IW - 2.2, 0.10, 0.26, { y: OH - 0.16, z, colour: 0xffffff, mask: 1 });
       // Workbench along the back, with a leg frame.
-      k.box(IW - 2.6, 0.10, 0.70, { y: 0.92, z: -BD - 0.05, colour: 0xa8aeb4 });
-      for (const sx of [-1, 0, 1]) k.box(0.10, 0.90, 0.10, { x: sx * (IW / 2 - 1.7), y: 0.45, z: -BD + 0.15 });
+      k.box(IW - 2.6, 0.10, 0.70, { y: 0.92, z: -BD - 0.05, colour: 0xc2c8ce });
+      for (const sx of [-1, 0, 1]) k.box(0.10, 0.90, 0.10, { x: sx * (IW / 2 - 1.7), y: 0.45, z: -BD + 0.15, colour: 0x8f959b });
       // Two tall tool cabinets and a parts trolley.
-      k.box(1.05, 1.55, 0.62, { x: -IW / 2 + 0.9, y: 0.78, z: -5.9, colour: 0x3b4046 });
-      k.box(1.05, 1.55, 0.62, { x: IW / 2 - 0.9, y: 0.78, z: -5.9, colour: 0x3b4046 });
-      k.box(0.85, 0.95, 0.55, { x: IW / 2 - 1.1, y: 0.48, z: -2.3, colour: 0x4a5056 });
-      // A car under a fitted cover, nose out.
-      k.box(1.75, 0.42, 4.4, { y: 0.34, z: -4.2, colour: 0x6d737a });
-      k.box(1.05, 0.36, 2.2, { y: 0.68, z: -4.0, colour: 0x767d84 });
-      k.box(1.55, 0.14, 0.7, { y: 0.24, z: -1.9, colour: 0x5f656b });
+      k.box(1.05, 1.55, 0.62, { x: -IW / 2 + 0.9, y: 0.78, z: -5.9, colour: 0x5b626a });
+      k.box(1.05, 1.55, 0.62, { x: IW / 2 - 0.9, y: 0.78, z: -5.9, colour: 0x5b626a });
+      k.box(0.85, 0.95, 0.55, { x: IW / 2 - 1.1, y: 0.48, z: -2.3, colour: 0x6e757c });
+      // A tyre bank against the side wall — five stacks of four.
+      for (let t = 0; t < 5; t++) {
+        for (let u = 0; u < 4; u++) {
+          k.cyl(0.35, 0.25, 10, { x: -IW / 2 + 0.55, y: 0.14 + u * 0.26, z: -2.2 - t * 0.78, colour: 0x4b4d50 });
+        }
+      }
+      // A car under a fitted cover, nose out. Light, because a cover is light.
+      k.box(1.75, 0.42, 4.4, { y: 0.34, z: -4.2, colour: 0xbcc2c8 });
+      k.box(1.05, 0.36, 2.2, { y: 0.68, z: -4.0, colour: 0xc8ced4 });
+      k.box(1.55, 0.14, 0.7, { y: 0.24, z: -1.9, colour: 0xa8aeb4 });
+      k.box(1.78, 0.09, 0.55, { y: 0.50, z: -4.2, colour: 0x8a9098 });   // seam over the sidepod
       for (const sx of [-1, 1]) {
-        for (const z of [-2.9, -5.5]) k.cyl(0.34, 0.34, 8, { x: sx * 0.78, y: 0.34, z, rz: Math.PI / 2, colour: 0x1c1e21 });
+        for (const z of [-2.9, -5.5]) k.cyl(0.34, 0.34, 8, { x: sx * 0.78, y: 0.34, z, rz: Math.PI / 2, colour: 0x35383c });
       }
       return k.build();
     });
-    const fitMat = assets.material('env/garageFitout', () => new THREE.MeshStandardMaterial({
-      color: 0x9299a0, vertexColors: true, roughness: 0.8, metalness: 0.15,
-      emissive: 0x24282d, emissiveIntensity: 1.0, envMapIntensity: 0.4,
-    }));
+    /**
+     * INTERIOR FILL. `emissive` in three is a flat per-material constant, which
+     * is why the previous attempt at this had to be set so low that it did
+     * nothing: one value has to serve both a white car cover and a black tyre,
+     * and anything that lifts the tyre off black blows the cover out. Multiply
+     * it by the surface's own albedo instead and it behaves like a room light —
+     * the cover comes up to sRGB ~120, the tyres stay at ~35, and the strip
+     * lights (`aMask`, 2.4x) are the brightest thing in the bay by a factor of
+     * four. That ratio is the whole difference between "a lit room" and "a grey
+     * box".
+     */
+    const fitMat = assets.material('env/garageFitout', () => {
+      const m = new THREE.MeshStandardMaterial({
+        color: 0xf2f4f6, vertexColors: true, roughness: 0.8, metalness: 0.15,
+        emissive: 0xffffff, emissiveIntensity: 1.0, envMapIntensity: 0.4,
+      });
+      m.onBeforeCompile = (shader) => {
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', '#include <common>\nattribute float aMask;\nvarying float vApexLamp;')
+          .replace('#include <color_vertex>', '#include <color_vertex>\nvApexLamp = aMask;');
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', '#include <common>\nvarying float vApexLamp;')
+          // Same fill and bounce constants as the interior shell, so the
+          // fit-out sits in the same room rather than in its own exposure.
+          .replace('#include <emissivemap_fragment>', /* glsl */`
+            #include <emissivemap_fragment>
+            totalEmissiveRadiance = diffuseColor.rgb * vec3( 0.142, 0.135, 0.118 )
+                                  * ( 1.0 + 3.0 * vApexLamp )
+                                  + vec3( 0.0140, 0.0128, 0.0106 );`);
+      };
+      m.customProgramCacheKey = () => 'apex-garage-fitout-fill';
+      return m;
+    });
     const fitouts = new THREE.InstancedMesh(fitGeo, fitMat, nBoxes);
     fitouts.name = 'GarageFitout';
     fitouts.receiveShadow = true;
@@ -3527,14 +3855,17 @@ varying vec4 vBlend;`)
       const team = TEAMS[i % TEAMS.length];
       const kit = _col.set(team.secondary).getHex();
       const rngG = makeRng(hashSeed(`garage-${i}`));
-      const place = (dS, dLat, pose) => {
+      const place = (dS, dLat, pose, fill = 0) => {
         const smj = c.sampleAt(boxS(i) + dS);
         _v3.copy(smj.position).addScaledVector(smj.right, dLat);
-        _v3.y = pitY(smj, dLat) + 0.02;
+        // Inside the bay the floor slab stands 0.16 m over the apron; a figure
+        // pinned to apron height is buried to the ankle in it.
+        _v3.y = pitY(smj, dLat) + (fill > 0 ? 0.18 : 0.02);
         this._person(_v3, this._faceTrack(smj, -1, new THREE.Quaternion()),
-          rngG() < 0.30 ? kit : _col.set(team.primary).getHex(), pose, (rngG() - 0.5) * 2.4);
+          rngG() < 0.30 ? kit : _col.set(team.primary).getHex(), pose, (rngG() - 0.5) * 2.4, 1, fill);
       };
-      for (let j = 0; j < 3; j++) place((j - 1) * 3.4 + (rngG() - 0.5) * 2, outer - 3.0 - rngG() * 3.4, rngG() < 0.5 ? 0 : 1);
+      // Crew inside the bay carry the strip-light fill (see `aFill`).
+      for (let j = 0; j < 3; j++) place((j - 1) * 3.4 + (rngG() - 0.5) * 2, outer - 3.0 - rngG() * 3.4, rngG() < 0.5 ? 0 : 1, 0.19);
       place(-2.6, inner - 3.2, 1);
       place(2.6, inner - 3.2, 1);
       place(-2.6, inner - 6.6, 1);

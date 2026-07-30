@@ -41,7 +41,7 @@
  */
 
 import * as THREE from 'three';
-import { fbm, worley, makeRng, hashSeed, clamp, lerp, smoothstep } from '../core/rng.js';
+import { fbm, worley, valueNoise, makeRng, hashSeed, clamp, lerp, smoothstep } from '../core/rng.js';
 
 // ---------------------------------------------------------------------------
 // Infrastructure
@@ -49,6 +49,82 @@ import { fbm, worley, makeRng, hashSeed, clamp, lerp, smoothstep } from '../core
 
 const _cache = new Map();
 let _anisotropy = 8;
+
+// ---------------------------------------------------------------------------
+// Pre-planned noise, for the bakes big enough that the cache lookup dominates
+// ---------------------------------------------------------------------------
+//
+// `rng.js`'s `fbm` and `worley` build a TEMPLATE-STRING cache key on every call
+// (`lattice()` does it once per octave). At 1024^2 nobody notices; at 2048^2 the
+// asphalt bake makes ~50 M throwaway strings and spends 3.1 s in the garbage
+// collector instead of ~0.9 s doing arithmetic. These resolve the lattice and
+// the feature-point table ONCE and are otherwise bit-identical to the originals,
+// so the baked surface is unchanged — this is a speed fix, not a look change.
+
+const _latPlan = new Map();
+function latticeFor(n, seed) {
+  const k = n * 131071 + seed;
+  let l = _latPlan.get(k);
+  if (!l) {
+    const r = makeRng(seed);
+    l = new Float32Array(n * n);
+    for (let i = 0; i < l.length; i++) l[i] = r();
+    _latPlan.set(k, l);
+  }
+  return l;
+}
+
+/** Hoist an `fbm` option bag into a plan you can evaluate per pixel. */
+function fbmPlan({ freq = 8, octaves = 5, gain = 0.5, lacunarity = 2, seed = 1 } = {}) {
+  const ls = [], ns = [], amps = [];
+  let amp = 1, norm = 0, f = freq;
+  for (let o = 0; o < octaves; o++) {
+    const n = Math.max(2, Math.round(f));
+    ns.push(n); ls.push(latticeFor(n, seed + o * 7919)); amps.push(amp);
+    norm += amp; amp *= gain; f *= lacunarity;
+  }
+  return { ls, ns, amps, inv: 1 / norm };
+}
+
+function fbmAt(p, x, y) {
+  let sum = 0;
+  for (let o = 0; o < p.ns.length; o++) {
+    const n = p.ns[o];
+    sum += p.amps[o] * valueNoise(p.ls[o], n, x * n, y * n);
+  }
+  return sum * p.inv;
+}
+
+const _worPlan = new Map();
+/** Hoisted Worley feature points — same table `rng.js` would have built. */
+function worleyPlan(cells, seed) {
+  const k = cells * 1000003 + seed;
+  let pts = _worPlan.get(k);
+  if (!pts) {
+    const r = makeRng(seed);
+    pts = new Float32Array(cells * cells * 2);
+    for (let i = 0; i < pts.length; i++) pts[i] = r();
+    _worPlan.set(k, pts);
+  }
+  return pts;
+}
+
+function worleyAt(pts, cells, x, y) {
+  const cx = Math.floor(x * cells), cy = Math.floor(y * cells);
+  let best = 1e9;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const gx = ((cx + dx) % cells + cells) % cells;
+      const gy = ((cy + dy) % cells + cells) % cells;
+      const i = (gy * cells + gx) * 2;
+      const px = (cx + dx + pts[i]) / cells;
+      const py = (cy + dy + pts[i + 1]) / cells;
+      const d = (px - x) * (px - x) + (py - y) * (py - y);
+      if (d < best) best = d;
+    }
+  }
+  return Math.min(1, Math.sqrt(best) * cells);
+}
 
 /** Called once by the engine after the renderer exists. */
 export function setTextureAnisotropy(a) {
@@ -226,18 +302,22 @@ export function cloneMaps(m) {
  */
 export function asphalt(o = {}) {
   const { size = 1024, wear = 0.45, coarse = 1 } = o;
+  const cells = Math.max(8, Math.round(143 * coarse));
+  const wStone = worleyPlan(cells, 11), wFine = worleyPlan(cells, 23);
+  const pGrit = fbmPlan({ freq: 160, octaves: 3, seed: 41 });
+  const pPatch = fbmPlan({ freq: 1, octaves: 3, seed: 5 });
+  const pLay = fbmPlan({ freq: 30, octaves: 2, seed: 67 });
   return cached(o.key ?? `asphalt:${size}:${wear}:${coarse}`, () =>
     bakeSurface(size, 0.34 * (size / 1024), 4, (u, v, t) => {
-      const cells = Math.max(8, Math.round(143 * coarse));
-      const stone = 1 - worley(u, v, cells, 11);
-      const fine = 1 - worley((u * 2) % 1, (v * 2) % 1, cells, 23);
-      const grit = fbm(u, v, { freq: 160, octaves: 3, seed: 41 });
+      const stone = 1 - worleyAt(wStone, cells, u, v);
+      const fine = 1 - worleyAt(wFine, cells, (u * 2) % 1, (v * 2) % 1);
+      const grit = fbmAt(pGrit, u, v);
       // Gentle large-scale value drift. At freq 3 this was a 1.3 m blob that
       // tiled into a damp-looking mosaic; at freq 1 it is a 4 m tone gradient.
-      const patch = fbm(u, v, { freq: 1, octaves: 3, seed: 5 });
+      const patch = fbmAt(pPatch, u, v);
       // The screed leaves faint streaks ALONG the laying direction, which on the
       // race surface is the direction of travel (v in the circuit's road UV).
-      const lay = fbm(u, v * 0.09, { freq: 30, octaves: 2, seed: 67 });
+      const lay = fbmAt(pLay, u, v * 0.09);
 
       const agg = clamp(stone * 0.72 + fine * 0.38, 0, 1);
       let l = 0.092 + agg * 0.055 + grit * 0.032 + patch * 0.030 + (lay - 0.5) * 0.014;
@@ -512,7 +592,24 @@ export function crowdSprite(o = {}) {
     const { c, x } = canvas2d(W, H);
     x.clearRect(0, 0, W, H);
     const rng = makeRng(hashSeed('crowd'));
-    const shirts = ['#d92b2b', '#f2f2f2', '#1f4fd8', '#f5c518', '#18a558', '#ff7a1a', '#8e2de2', '#111823', '#00b3c8', '#e8e2d0'];
+    // A GRANDSTAND IS NOT A BAG OF SKITTLES. Ten equally-weighted fully
+    // saturated primaries, picked uniformly, put a pure hue on every one of the
+    // 4000-odd instanced sprites; through a look grade that lifts saturation to
+    // 1.10 the main stand came out as rainbow confetti and was the loudest thing
+    // in `beauty`, `front` and `wheel`. A photograph of a real crowd is mostly
+    // denim, grey, black, white and skin, with team colour as the ACCENT — so
+    // weight the neutrals by repeating them (rng.pick is uniform) and desaturate
+    // what is left. The stand still reads as a crowd, and as team colour from
+    // 200 m, without competing with the car.
+    const shirts = [
+      '#2b3140', '#2b3140', '#39404e', '#39404e', '#1b1f28', '#1b1f28',
+      '#565f6d', '#565f6d', '#7b8494', '#9aa1ac',
+      '#d8d5cd', '#d8d5cd', '#b9b4a8', '#8c8578',
+      '#3a4f7a', '#3a4f7a', '#2f5d8c', '#6b7f9e',
+      '#a33a35', '#a33a35', '#7d2a28', '#c25a4a',
+      '#c9a63c', '#8a7b3a', '#3f7a52', '#2f5d43',
+      '#8a4a2a', '#6d4a7a', '#2f7c8a', '#b06a8a',
+    ];
     const skins = ['#f0c8a0', '#d8a074', '#a86b45', '#6b4326', '#f7d9bd'];
     for (let r = 0; r < CROWD_ROWS; r++) {
       for (let cix = 0; cix < CROWD_COLS; cix++) {
@@ -842,7 +939,12 @@ export function tyreProfileMap(o = {}) {
     // happens twice on one side and once on the other.
     for (let i = 0; i < repeats; i++) {
       const cx = (i + 0.5) * (W / repeats);
-      for (const [v, vScale, uScale] of [[0.09, 1, -1], [0.91, -1, 1]]) {
+      // The glyph top must point AWAY from the hub — i.e. toward the bead, not
+      // toward the tread. Captured at `wheel`, the previous pair of vScales put
+      // it the other way up: 'APEX' at the bottom of the near tyre read upright
+      // with its tops pointing at the wheel centre, which is upside down for
+      // every instance around the circumference at once.
+      for (const [v, vScale, uScale] of [[0.09, -1, -1], [0.91, 1, 1]]) {
         const flip = vScale;
         x.save();
         x.translate(cx, Y(v));

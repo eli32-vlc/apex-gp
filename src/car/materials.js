@@ -124,9 +124,14 @@ function carbonWeaveMaps() {
         // in the highlight.
         const l = 0.030 + bulge * 0.012 * dip + fil * 0.006 + grain * 0.003;
         const i = (y * SIZE + x) * 4;
-        albedo[i] = clamp(l * 0.96, 0, 1) * 255;
+        // Tint: epoxy over black filament is very slightly COOL, but 1.14 in blue
+        // against 0.96 in red is a 19 % channel spread, and on a large flat panel
+        // (front wing, endplates, floor edge) that silhouettes as navy plastic
+        // rather than as carbon. 1.05 / 0.99 keeps the resin's cool cast at the
+        // few-per-cent level a photograph shows.
+        albedo[i] = clamp(l * 0.99, 0, 1) * 255;
         albedo[i + 1] = clamp(l * 1.00, 0, 1) * 255;
-        albedo[i + 2] = clamp(l * 1.14, 0, 1) * 255;
+        albedo[i + 2] = clamp(l * 1.05, 0, 1) * 255;
         albedo[i + 3] = 255;
 
         height[y * SIZE + x] = bulge * dip * 0.86 + fil * 0.06;
@@ -275,12 +280,107 @@ function brushDirectionMap() {
 }
 
 // ---------------------------------------------------------------------------
+// PER-MATERIAL ENVIRONMENT RESPONSE
+// ---------------------------------------------------------------------------
+//
+// `material.envMapIntensity` IS DEAD CODE ON THIS CAR, and it has been all
+// along. three r185, WebGLRenderer.setProgram:
+//
+//   if ( ( material.isMeshStandardMaterial || ... ) &&
+//        material.envMap === null && scene.environment !== null ) {
+//     m_uniforms.envMapIntensity.value = scene.environmentIntensity;
+//   }
+//
+// Nothing on the car binds its own `envMap` — the IBL arrives through
+// `scene.environment` — so every single `envMapIntensity` literal in this file
+// was being overwritten with `scene.environmentIntensity` (1.0) before the draw.
+// Measured live at `front`: setting `paint.envMapIntensity` to 0.0001, to 3, or
+// to 60 produced pixel-identical frames; binding `paint.envMap =
+// scene.environment` by hand and repeating the sweep changed the car
+// dramatically. So the entire material hierarchy this file thought it was
+// authoring — gloss carbon 1.5, titanium 1.7, visor 2.6, tyre 0.5, Nomex 0.35 —
+// was flattened to a single 1.0, and `setWetness`'s env ramps did nothing at all.
+//
+// The fix has to live here rather than in `render/lighting.js` (not mine) and
+// must not depend on a texture that does not exist at construction time (the
+// PMREM is rebuilt periodically and the render target is replaced each time), so
+// it is a shader patch: the two IBL accessors get a per-material `vec2` gain,
+// `x` on the diffuse irradiance and `y` on the specular radiance. It is a
+// UNIFORM, not a `#define`, so one extra program serves the whole car and
+// `setWetness` can still ramp it every frame.
+//
+// SPLITTING DIFFUSE FROM SPECULAR IS THE POINT, not a convenience. The single
+// worst thing in the paint was that a full-strength clearcoat mirror over the
+// whole body erased the livery: on the `front` capture the nose — painted
+// #0e1014, i.e. near black — rendered as a silver-pink smear, because a nose
+// cone seen head-on presents almost nothing but grazing angles and Schlick then
+// hands the coat most of the sky. Cutting the DIFFUSE term would have crushed
+// the shadow side; cutting the SPECULAR term alone gives the paint its colour
+// back and leaves the ambient fill intact.
+const ENV_PARS = THREE.ShaderChunk.envmap_physical_pars_fragment
+  .replace('return PI * envMapColor.rgb * envMapIntensity;',
+    'return PI * envMapColor.rgb * envMapIntensity * apexEnvGain.x;')
+  .replace('return envMapColor.rgb * envMapIntensity;',
+    'return envMapColor.rgb * envMapIntensity * apexEnvGain.y;');
 
 /**
- * Dry-track env gain for painted bodywork. Named because `setWetness` has to
- * interpolate away from it and a stale literal there silently un-does the fix.
+ * Give `mat` a real, live environment response.
+ *
+ * @param {THREE.Material} mat
+ * @param {number} diffuse   gain on `getIBLIrradiance` (ambient fill)
+ * @param {number} specular  gain on `getIBLRadiance` (the reflection itself)
+ * @returns {THREE.Material} `mat`, with `mat.userData.envGain` as the live handle
+ *
+ * NOTE ON CLONES. `Material.copy()` JSON round-trips `userData` and does not
+ * copy own-property `onBeforeCompile`, so a clone silently loses the patch and
+ * its `envGain` decays to a plain `{x, y}`. Every clone below is therefore run
+ * through `envResponse` again.
  */
-const PAINT_ENV = 1.45;
+function envResponse(mat, diffuse, specular) {
+  const gain = new THREE.Vector2(diffuse, specular);
+  mat.userData.envGain = gain;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.apexEnvGain = { value: gain };
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <envmap_physical_pars_fragment>',
+      `uniform vec2 apexEnvGain;\n${ENV_PARS}`,
+    );
+  };
+  mat.customProgramCacheKey = () => 'apexEnvGain';
+  // Other modules legitimately clone these (`wheels.js` derives the aero-cover
+  // paint from `paintSecondary`, `livery.makeDecalPlane` clones `decal`), and a
+  // bare clone would silently drop back to the renderer's 1.0 and stop matching
+  // the part it was derived from. Re-patch on the way out, with a FRESH gain
+  // vector so the clone can be retuned without dragging the original with it.
+  mat.clone = function cloneWithEnv() {
+    const c = Object.getPrototypeOf(this).clone.call(this);
+    return envResponse(c, gain.x, gain.y);
+  };
+  return mat;
+}
+
+/**
+ * Dry-track env response for painted bodywork: [ambient, reflection].
+ *
+ * Reflection 0.42, not 1.45. The review asked for 1.45 on the theory that a
+ * sharp coat reflecting a dim probe reads as an empty grey sheet — but the probe
+ * is not dim. The sky renders at ~0.62 linear and a clearcoat at 70-80 deg of
+ * incidence hands back half of that, which is more than the diffuse red under
+ * it. Swept live (env 0 / 1.0 / 1.45 with the map bound by hand) the nose goes
+ * from a rich black-and-red F1 nose, to a pink smear, to white. 0.55 is where
+ * the sky sheen sits on top of the colour instead of replacing it, and it is
+ * also roughly what a light meter says: F0 = 0.04 gives ~0.13 reflectance at
+ * 70 deg, not the ~0.5 an unattenuated Schlick term produces at the shading
+ * normals a low-poly nose cone actually presents.
+ *
+ * SWEPT ON THE LIVE FRAME, not guessed: [0.98, 0.55] / [0.85, 0.55] / [0.72,
+ * 0.55] / [0.85, 0.40] / [0.98, 0.40] at `front`, via the gain uniform. The pink
+ * wash across the tub shoulders tracks the SPECULAR number and only the specular
+ * number — 0.72 ambient still had it, 0.40 reflection did not — so the ambient
+ * stays high enough to keep the shadow side of `wheel` off the floor and the
+ * reflection takes the cut.
+ */
+const PAINT_ENV = [0.94, 0.42];
 
 /**
  * @param {object} team          entry from car/livery.js TEAMS
@@ -326,12 +426,18 @@ export function createCarMaterials(team, liveryMap) {
     clearcoatRoughness: gloss ? 0.055 : 0.32,
     clearcoatNormalMap: flakeMetric,
     clearcoatNormalScale: new THREE.Vector2(0.10, 0.10),
-    envMapIntensity: gloss ? 1.5 : 1.0,
     specularIntensity: 1.0,
   });
 
-  const carbon = makeCarbon(wingWeave, true);
-  const carbonMatte = makeCarbon(floorWeave, false);
+  // Gloss carbon keeps a strong reflection because the parts left in this bucket
+  // are edge-on to the sky (rear plane, beam wing, DRS flap, mirror pods). Matte
+  // carbon goes BELOW unity: with the env gain silently pinned at 1.0 the front
+  // wing, endplates and footplates were rendering at a mid-grey luminance of 82
+  // with a saturation of 0.06 — flat plastic slabs. Autoclaved carbon under a
+  // satin coat is darker than that and gets its read from the anisotropic streak,
+  // not from ambient.
+  const carbon = envResponse(makeCarbon(wingWeave, true), 1.0, 1.15);
+  const carbonMatte = envResponse(makeCarbon(floorWeave, false), 0.92, 0.80);
   carbonMatte.color = new THREE.Color(0xdad8d6);
 
   // --- painted bodywork ----------------------------------------------------
@@ -344,9 +450,11 @@ export function createCarMaterials(team, liveryMap) {
   // hand smears and dust own the falloff, so this side of the seam has to hold up
   // its half of the deal:
   //
-  //   envMapIntensity 1.45  a sharp coat that reflects a dim probe reads as an
-  //                         empty grey sheet. This is the gain that turns the
-  //                         horizon step and the sun into an identifiable image.
+  //   envGain [0.94, 0.42]  see PAINT_ENV. The ambient stays at unity so the
+  //                         shadow side keeps its fill; the REFLECTION is halved,
+  //                         because at unity the coat's grazing Schlick term was
+  //                         out-radiating the pigment under it and the livery
+  //                         simply vanished off the nose and the shoulders.
   //   clearcoatNormalScale 0.34  was 0.16, and with metalness only 0.17 that put
   //                         the flake below the visible threshold at 1600x900.
   //                         0.34 against the rebuilt `flakeNormalMap` (sparse
@@ -366,7 +474,7 @@ export function createCarMaterials(team, liveryMap) {
   // sun to show, but no barrier verticals and no advertising colour. Adding the
   // trackside band and ground plane to `Lighting.envScene` is a one-line change
   // in a file I do not own; it would make this paint noticeably better.
-  const paint = new THREE.MeshPhysicalMaterial({
+  const paint = envResponse(new THREE.MeshPhysicalMaterial({
     map: liveryMap ?? null,
     color: liveryMap ? 0xffffff : new THREE.Color(team.primary),
     normalMap: body.normalMap,
@@ -382,12 +490,11 @@ export function createCarMaterials(team, liveryMap) {
     clearcoatRoughnessMap: body.clearcoatMap,
     clearcoatNormalMap: flake,
     clearcoatNormalScale: new THREE.Vector2(0.34, 0.34),
-    envMapIntensity: PAINT_ENV,
     specularIntensity: 1.0,
     sheen: 0.0,
-  });
+  }), PAINT_ENV[0], PAINT_ENV[1]);
 
-  const paintSecondary = paint.clone();
+  const paintSecondary = envResponse(paint.clone(), PAINT_ENV[0], PAINT_ENV[1]);
   paintSecondary.map = null;
   paintSecondary.normalMap = null;
   paintSecondary.color = new THREE.Color(team.secondary);
@@ -401,48 +508,46 @@ export function createCarMaterials(team, liveryMap) {
 
   // Anodised accent — a coloured oxide over aluminium: metallic, slightly
   // rough, and it keeps its hue in reflection.
-  const accent = new THREE.MeshPhysicalMaterial({
+  const accent = envResponse(new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(team.accent),
     roughness: 0.24, metalness: 0.85,
     clearcoat: 0.6, clearcoatRoughness: 0.10,
-    envMapIntensity: 1.5,
-  });
+  }), 1.0, 1.35);
 
   // --- metals --------------------------------------------------------------
   const alu = metalMaps('alu', { roughBase: 0.26, anisotropy: 1.0 }, [3, 3]);
   const tita = metalMaps('titanium', { roughBase: 0.34, anisotropy: 1.4 }, [5, 1.4]);
   const brushDir = brushDirectionMap();
 
-  const metal = new THREE.MeshPhysicalMaterial({
+  // Bare metal is a pure specular surface — for a metal the diffuse gain does
+  // nothing, and the reflection gain is the whole material. These are the
+  // numbers this file always intended; until `envResponse` they were all 1.0.
+  const metal = envResponse(new THREE.MeshPhysicalMaterial({
     ...mapsToMaterial(alu),
     color: 0xc4c8ce,
     roughness: 0.95, metalness: 1,
     anisotropy: 0.45, anisotropyMap: brushDir,
-    envMapIntensity: 1.6,
-  });
+  }), 1.0, 1.50);
 
-  const darkMetal = metal.clone();
+  const darkMetal = envResponse(metal.clone(), 1.0, 1.15);
   darkMetal.color = new THREE.Color(0x3d4046);
   darkMetal.roughness = 1.05;
-  darkMetal.envMapIntensity = 1.2;
 
-  const titanium = new THREE.MeshPhysicalMaterial({
+  const titanium = envResponse(new THREE.MeshPhysicalMaterial({
     ...mapsToMaterial(tita),
     color: 0x9a9188,
     roughness: 0.9, metalness: 1,
     anisotropy: 0.8, anisotropyMap: brushDir,
-    envMapIntensity: 1.7,
-  });
+  }), 1.0, 1.55);
 
   // Inconel tailpipe. The blue/straw heat tint is a real thin film, so let the
   // iridescence layer produce it — it then shifts correctly with view angle.
-  const exhaust = new THREE.MeshPhysicalMaterial({
+  const exhaust = envResponse(new THREE.MeshPhysicalMaterial({
     color: 0x4a443f,
     roughness: 0.36, metalness: 1,
     iridescence: 0.85, iridescenceIOR: 1.9,
     iridescenceThicknessRange: [180, 720],
-    envMapIntensity: 1.5,
-  });
+  }), 1.0, 1.35);
 
   // --- rubber, glass, trim -------------------------------------------------
   const rubberMaps = assets.get('mat:tyreMaps', () => {
@@ -451,19 +556,21 @@ export function createCarMaterials(team, liveryMap) {
     return m;
   });
 
-  const tyre = new THREE.MeshPhysicalMaterial({
+  // NOTE: `car/wheels.js` bakes and owns the tyre the game actually renders
+  // (its own profile maps, per-corner materials, squash/heat uniforms). This one
+  // is kept for the bundle's contract and for anything that wants plain rubber.
+  const tyre = envResponse(new THREE.MeshPhysicalMaterial({
     ...mapsToMaterial(rubberMaps),
     color: 0x17171a,
     roughness: 1, metalness: 0,
     sheen: 0.35,
     sheenRoughness: 0.9,
     sheenColor: new THREE.Color(0x30323a),
-    envMapIntensity: 0.5,
-  });
+  }), 0.60, 0.45);
 
   // Visor / camera lens. Iridescence gives the anti-reflective coating its
   // characteristic magenta-to-green shift.
-  const glass = new THREE.MeshPhysicalMaterial({
+  const glass = envResponse(new THREE.MeshPhysicalMaterial({
     color: 0x141c26,
     roughness: 0.05,
     metalness: 0.0,
@@ -472,29 +579,26 @@ export function createCarMaterials(team, liveryMap) {
     iridescence: 0.55,
     iridescenceIOR: 1.35,
     iridescenceThicknessRange: [120, 460],
-    envMapIntensity: 2.6,
     clearcoat: 1,
     clearcoatRoughness: 0.02,
     depthWrite: false,
     side: THREE.DoubleSide,
-  });
+  }), 1.0, 2.20);
 
   // Nomex / suede cockpit lining — properly matte, no env response.
-  const cockpitTrim = new THREE.MeshPhysicalMaterial({
+  const cockpitTrim = envResponse(new THREE.MeshPhysicalMaterial({
     color: 0x101116, roughness: 0.94, metalness: 0.0,
     sheen: 0.5, sheenRoughness: 0.85, sheenColor: new THREE.Color(0x2a2c34),
-    envMapIntensity: 0.35,
-  });
+  }), 0.55, 0.30);
 
-  const brakeDisc = new THREE.MeshPhysicalMaterial({
+  const brakeDisc = envResponse(new THREE.MeshPhysicalMaterial({
     ...mapsToMaterial(metalMaps('brake', { roughBase: 0.62, anisotropy: 0.4 }, [8, 8])),
     color: 0x2e2a26,
     roughness: 0.85, metalness: 0.25,
     emissive: new THREE.Color(0xff3300), emissiveIntensity: 0.0,
-    envMapIntensity: 0.7,
-  });
+  }), 0.70, 0.70);
 
-  const brakeDuct = new THREE.MeshPhysicalMaterial({
+  const brakeDuct = envResponse(new THREE.MeshPhysicalMaterial({
     map: floorWeave.map,
     normalMap: floorWeave.normalMap,
     normalScale: new THREE.Vector2(0.9, 0.9),
@@ -508,23 +612,34 @@ export function createCarMaterials(team, liveryMap) {
     // Keep a touch of grey so the weave and the AO still read.
     color: 0x2e2f31,
     clearcoat: 0.3, clearcoatRoughness: 0.4,
-    envMapIntensity: 0.9,
-  });
+  }), 0.85, 0.80);
 
-  const caliper = new THREE.MeshPhysicalMaterial({
+  const caliper = envResponse(new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(team.accent),
     roughness: 0.30, metalness: 0.9,
     clearcoat: 0.4, clearcoatRoughness: 0.2,
-    envMapIntensity: 1.4,
-  });
+  }), 1.0, 1.25);
 
-  const rainLight = new THREE.MeshStandardMaterial({
+  const rainLight = envResponse(new THREE.MeshStandardMaterial({
     color: 0x1a0303, emissive: new THREE.Color(0xff1100), emissiveIntensity: 0.0,
-    roughness: 0.22, metalness: 0, envMapIntensity: 1.2,
-  });
+    roughness: 0.22, metalness: 0,
+  }), 1.0, 1.10);
 
-  const haloTip = new THREE.MeshPhysicalMaterial({
-    color: new THREE.Color(team.accent),
+  // The sleeve's albedo is CLAMPED, and that is what stops it reading as a
+  // butter-yellow pool noodle. A livery accent like #ffd400 is linear
+  // (1.00, 0.66, 0.00): the red channel is at unity, i.e. a perfect reflector,
+  // which no paint is. Head-on in the `front` capture the whole sleeve therefore
+  // sat on the clip point with no terminator anywhere across it — a flat slab of
+  // colour is what "no shading gradient at all" looks like. Real automotive
+  // yellow tops out around 0.78 reflectance and carries a few per cent of
+  // broadband binder, so the darker channels never sit at absolute zero either.
+  // With both, the sun can actually draw a gradient down the tube.
+  const tipCoat = new THREE.Color(team.accent);
+  const tipMax = Math.max(tipCoat.r, tipCoat.g, tipCoat.b, 1e-4);
+  tipCoat.multiplyScalar(0.78 / tipMax).addScalar(0.030);
+
+  const haloTip = envResponse(new THREE.MeshPhysicalMaterial({
+    color: tipCoat,
     // The halo sleeve is PAINTED CARBON under a clearcoat, and from the cockpit
     // camera it fills the bottom third of the frame. At roughness 0.24 plus a
     // full clearcoat the base lobe was as sharp as the coat, so the hoop picked
@@ -535,15 +650,13 @@ export function createCarMaterials(team, liveryMap) {
     clearcoat: 1, clearcoatRoughness: 0.06,
     clearcoatNormalMap: flakeMetric,
     clearcoatNormalScale: new THREE.Vector2(0.12, 0.12),
-    envMapIntensity: 1.3,
-  });
+  }), 0.88, 0.85);
 
-  const decal = new THREE.MeshStandardMaterial({
+  const decal = envResponse(new THREE.MeshStandardMaterial({
     color: 0xffffff, transparent: true, roughness: 0.28, metalness: 0.0,
     depthWrite: false, alphaTest: 0.02,
     polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
-    envMapIntensity: 1.1,
-  });
+  }), 1.0, 1.05);
 
   const baseRough = { paint: 1, carbonCC: 0.055, tyre: 1 };
 
@@ -578,19 +691,26 @@ export function createCarMaterials(team, liveryMap) {
     /**
      * Wet-track look. Water fills the micro-roughness, so everything flattens
      * toward a mirror and the environment reflection strengthens.
+     *
+     * The reflection ramps go through `userData.envGain.y`, NOT through
+     * `envMapIntensity` — see `envResponse`. Written to `envMapIntensity` (as
+     * they were) they were discarded by the renderer every frame and a wet car
+     * looked exactly like a dry one.
      */
     setWetness(w) {
       const x = clamp(w, 0, 1);
       paint.clearcoatRoughness = lerp(1, 0.30, x);
       paint.roughness = lerp(baseRough.paint, 0.42, x);
-      paint.envMapIntensity = lerp(PAINT_ENV, 1.90, x);
+      paint.userData.envGain.set(PAINT_ENV[0], lerp(PAINT_ENV[1], 1.05, x));
+      paintSecondary.userData.envGain.copy(paint.userData.envGain);
       carbon.clearcoatRoughness = lerp(baseRough.carbonCC, 0.02, x);
-      carbon.envMapIntensity = lerp(1.5, 2.1, x);
+      carbon.userData.envGain.set(1.0, lerp(1.15, 1.85, x));
       carbonMatte.clearcoat = lerp(0.35, 0.95, x);
       carbonMatte.clearcoatRoughness = lerp(0.32, 0.06, x);
+      carbonMatte.userData.envGain.set(0.92, lerp(0.80, 1.50, x));
       tyre.roughness = lerp(baseRough.tyre, 0.42, x);
-      tyre.envMapIntensity = lerp(0.5, 2.0, x);
-      metal.envMapIntensity = lerp(1.6, 2.0, x);
+      tyre.userData.envGain.set(0.60, lerp(0.45, 1.60, x));
+      metal.userData.envGain.set(1.0, lerp(1.50, 1.90, x));
     },
 
     /** Grazing-angle rain-light halo used by weather.js. */

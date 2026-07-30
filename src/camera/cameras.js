@@ -72,15 +72,32 @@ export const CAMERA_MODES = ['chase', 'cockpit', 'halo', 'tcam', 'bumper', 'tv',
 
 /** Car-local mount points. Ground plane under the CoG is the origin, -Z fwd. */
 export const MOUNTS = {
-  // REAL COCKPIT. The driver's own eye point, raised the ~7 cm every racing game
-  // raises it by so the lens clears the wheel rim and the halo apex instead of
-  // being buried behind them. The helmet shell (centre 0.690/-0.196, semi-axes
-  // 0.142 x 0.149 x 0.159) is then entirely INSIDE the 0.25 m near plane, which
-  // is what lets the player sit inside their own head without a shard of skull
-  // in frame — do not move this back past z = -0.15 or the far side of the
-  // shell pokes through the near plane. `CockpitInterior` below is authored
-  // against this eye: wheel, LED strip, dash screen, gloves, mirrors, visor.
-  cockpitEye: new THREE.Vector3(0.00, 0.800, -0.232),   // see CockpitInterior
+  // REAL COCKPIT. The driver's own eye point, raised the way every racing game
+  // raises it so the lens clears the tub rim, the halo hoop and the nose instead
+  // of being buried behind them. The helmet shell (centre 0.690/-0.196,
+  // semi-axes 0.142 x 0.149 x 0.159) stays entirely INSIDE the 0.25 m near
+  // plane, which is what lets the player sit inside their own head without a
+  // shard of skull in frame — do not move this back past z = -0.15 or the far
+  // side of the shell pokes through it.
+  //
+  // THE HEIGHT IS MEASURED, NOT CHOSEN. It decides how much ROAD the driver can
+  // see, which is the whole point of the view. Projected frame fractions from
+  // the top of a 1600x900 frame, measured on the `cockpit` shot at 181 km/h
+  // (shots/d2-eye0*.png), horizon fixed at 0.42:
+  //     eye y   halo apex   nose top   road band (horizon..nose)
+  //     0.80      0.44        0.61       almost none — the hoop fills it
+  //     0.84      0.51        0.64       0.13 of frame height, hoop through it
+  //     0.92      0.65        0.67       0.25, hoop and nose stacked BELOW it
+  //     1.00      0.78        0.70       0.28, but the hoop has left the frame
+  // At 0.80 the driver cannot see the track at all: the halo band, the chassis
+  // top and the nose stack up across the whole middle of the frame and the only
+  // tarmac in shot is a sliver at the left edge. 0.91 keeps the hoop and its
+  // centre pillar as a strong foreground band in the lower third — which is what
+  // an F1 onboard looks like — with a quarter of the frame of open road above
+  // it. `CockpitInterior` is authored against this point and RIDES it (see
+  // `setEye`), so a seat-height change re-frames the world without moving the
+  // wheel, the mirrors or the hands.
+  cockpitEye: new THREE.Vector3(0.00, 0.910, -0.215),   // see CockpitInterior
   // The BROADCAST onboard, the one F1 calls the "halo cam". Height is not
   // cosmetic. The halo apex is at y 0.786, z -0.748 and its rear mounts at
   // y 0.512, z +0.216 — BEHIND the lens. Put the eye at 0.895 and the apex is
@@ -465,7 +482,12 @@ export class CameraRig {
     // is the only thing that gets the empty sky band out of the top of frame.
     this.orbitHeight = 0.84;
     this.orbitFov = 31;
-    this.orbitAim = 0.68;        // metres above the ground the lens is aimed at
+    // Metres above the ground the lens is aimed at. RAISING THIS LOWERS THE CAR:
+    // tipping the lens up pushes the subject down the frame. Tried at 0.86 to
+    // buy back the empty foreground tarmac and it did the exact opposite — the
+    // car went from 0.42..0.78 of frame height to 0.46..0.85 and picked up a band
+    // of roof and sky (shots/c3-beauty.png vs c4-beauty.png). 0.68 it is.
+    this.orbitAim = 0.68;
     this.orbitDolly = 1;         // 0 disables the dolly-in/parallax move
     this.orbitLead = 0.06;       // 0..1 — how far the nose is off frame centre
 
@@ -796,6 +818,7 @@ export class CameraRig {
     }
     const it = this.interior;
     it.group.visible = true;
+    it.setEye(this.mounts.cockpitEye);
     // Steering first, THEN the pose: `pose()` ends with a forced
     // `updateMatrixWorld`, so the wheel's new angle and the arm aim it drives are
     // already in their local matrices when the world transforms are rebuilt.
@@ -1189,12 +1212,15 @@ export class CameraRig {
     }
 
     // --- zoom ---------------------------------------------------------------
-    // Constant subject size: hold ~7.5 m of horizontal frame on the car when it
-    // is close and ~16 m at 150 m, so a 2 m car is 27 % of frame width up close
-    // and 13 % on the long shot — broadcast numbers. It has to open out with
-    // distance or the shot loses all context and reads as a tripod tracking a
-    // toy. Let the target breathe so the operator is not a robot.
-    const spanH = 9.0 + clamp((dist - 60) * 0.075, -3.0, 12);
+    // Constant subject size. THE SUBJECT IS 5.5 m LONG, NOT 2 m WIDE: a corner
+    // tower sees the car broadside or three-quarter, so the extent that has to
+    // fit is the wheelbase-plus-wings, and sizing the span off the car's WIDTH
+    // is what cropped the front wing off the edge of every `tv` frame. Hold
+    // ~10 m of horizontal frame up close (car ~55 % of width) opening to ~21 m
+    // at 150 m (~26 %) — broadcast numbers, and enough tarmac left in shot for
+    // the car's own shadow to land on. Let the target breathe so the operator is
+    // not a robot.
+    const spanH = 14.0 + clamp((dist - 60) * 0.075, -4.0, 14);
     const spanV = spanH / 1.778;
     const sd = cam.seed;
     let want = THREE.MathUtils.radToDeg(2 * Math.atan(spanV * 0.5 / dist));
@@ -1441,11 +1467,26 @@ export class CameraRig {
 const MIRROR_X = 0.345, MIRROR_Y = 0.658, MIRROR_Z = -0.815;
 const MIRROR_YAW = 0.55;
 
+/**
+ * The eye every number in this class is authored against. The furniture hangs
+ * off `seat`, which `setEye()` translates by (eye - AUTHOR_EYE), so the driver's
+ * eye height is free to move for reasons that have nothing to do with the
+ * cockpit — how much road clears the nose, how the halo bands the frame — while
+ * the wheel, the hands and the mirrors keep the framing they were tuned for.
+ * Author to THIS point, never to the live mount.
+ */
+const AUTHOR_EYE = new THREE.Vector3(0, 0.800, -0.232);
+
 export class CockpitInterior {
   constructor() {
     this.group = new THREE.Group();
     this.group.name = 'CockpitInterior';
     this.group.matrixAutoUpdate = false;
+
+    // Everything car-local hangs off here — see AUTHOR_EYE.
+    this.seat = new THREE.Group();
+    this.seat.matrixAutoUpdate = false;
+    this.group.add(this.seat);
 
     // --- materials ----------------------------------------------------------
     // The weave tiles at 0.25 m; every part here is 2–18 cm, so the repeat is
@@ -1463,12 +1504,38 @@ export class CockpitInterior {
     this.mats.suede = new THREE.MeshStandardMaterial({ color: 0x191b20, roughness: 0.94, metalness: 0.0 });
     // The gloves have to READ against the tub, which is black carbon: a black
     // glove on a black wheel in a black cockpit is a hole in the frame.
-    this.mats.glove = new THREE.MeshStandardMaterial({ color: 0x3d434d, roughness: 0.78, metalness: 0.0 });
-    this.mats.suit = new THREE.MeshStandardMaterial({ color: 0x2b3038, roughness: 0.86, metalness: 0.0 });
-    // Mirror glass: metal + low roughness reflects `scene.environment`, which is
-    // the PMREM of the live sky. One sampler, no pass, correct exposure.
+    this.mats.glove = new THREE.MeshStandardMaterial({ color: 0x363c47, roughness: 0.80, metalness: 0.0 });
+    this.mats.suit = new THREE.MeshStandardMaterial({ color: 0x22262e, roughness: 0.88, metalness: 0.0 });
+    // The one lighter value in the lower third: a glove, a forearm and a black
+    // wheel rim at the same tone merge into one grey mass, and the cuff is what
+    // says "this is a hand holding something". Mid grey, NOT white — at 0xa8b0bd
+    // the two cuffs were the brightest objects below the horizon and read as
+    // bandages (shots/_cx-hands.png).
+    this.mats.cuff = new THREE.MeshStandardMaterial({ color: 0x596273, roughness: 0.66, metalness: 0.0 });
+    // Mirror glass. A pure metal reflecting `scene.environment` is the obvious
+    // implementation and it is WRONG: measured on shots/c1-cockpit.png, both
+    // mirrors came back (7,11,22) and (16,18,24) — flat black rectangles. The
+    // reflected ray off a rear-view mirror leaves the eye, bounces off a plane
+    // yawed 32 deg from straight-back and exits just BELOW the horizon, so a
+    // sky-only IBL returns its darkest band, and the one thing a mirror must
+    // never be is a hole.
+    //
+    // So the glass carries what a mirror actually shows — sky over a receding
+    // road with a car in it — as a baked image 8 cm wide at 0.6 m range: a
+    // value, not a picture.
+    //
+    // IT IS EMISSIVE, NOT ALBEDO. A reflection is not a diffuse surface. Run the
+    // same image through `map` and the sun lands on the glass and multiplies it,
+    // which washed both mirrors to flat white cards in direct light; as emissive
+    // it holds its value whatever the sun is doing, and the dielectric specular
+    // lobe still slides a real sky glint across it.
+    this.mirrorTex = _canvasTexture(_mirrorCanvas(96, 72));
     this.mats.mirror = new THREE.MeshStandardMaterial({
-      color: 0xb9c2c9, roughness: 0.075, metalness: 1.0, envMapIntensity: 1.0,
+      color: 0x05070b, roughness: 0.14, metalness: 0.0, envMapIntensity: 0.7,
+      // 0.62 metered the mirror's sky band at sRGB 134 against a real sky of
+      // 205; 0.82 puts it at ~160, which is the ratio a wing mirror actually
+      // returns, and is still an order of magnitude under the bloom threshold.
+      emissive: 0xffffff, emissiveMap: this.mirrorTex, emissiveIntensity: 0.82,
     });
 
     // Emissive canvases. `emissiveIntensity` is deliberately just under the
@@ -1499,16 +1566,28 @@ export class CockpitInterior {
     });
 
     // --- steering wheel -----------------------------------------------------
-    // The hub sits ABOVE the dash bulkhead (`chassis.js` puts its top at y 0.565)
-    // so the display is not occluded by it, and 0.63 m ahead of the CoG, which is
-    // 0.40 m from the eye — the rim then subtends 32 deg of a 62 deg frame.
-    const HUB = new THREE.Vector3(0, 0.618, -0.628);
+    // The hub sits ABOVE the dash bulkhead (`chassis.js` puts its top at y 0.565
+    // and `setEye` lifts this whole rig with the seat) so the display is not
+    // occluded by it, and 0.40 m from the eye — the rim then subtends 38 deg of
+    // an 82 deg horizontal frame, which is the F1 24 proportion.
+    //
+    // THE HEIGHT IS A FRAMING NUMBER, and it is a NARROW window. Measured on the
+    // `cockpit` shot (rim top / hub / knuckles, as fractions of frame height):
+    //     hub y 0.618 (v1)   0.64 / 0.83 / 0.80   wheel across the middle of the
+    //                                             frame, held at chin height
+    //     hub y 0.551        0.80 / 0.99 / 1.12   hands off the bottom edge — a
+    //                                             steering wheel with no driver
+    //     hub y 0.593        0.70 / 0.90 / 0.96   rim in the bottom third, both
+    //                                             gloves in frame, road above
+    // 25 mm of wheel is 0.06 of frame height at this range, so this is not a
+    // number to nudge by eye.
+    const HUB = new THREE.Vector3(0, 0.593, -0.628);
     const TILT = 0.42;              // rad; the top of the rim leans away
     this.RX = 0.140; this.RY = 0.118;
     this.wheel = new THREE.Group();
     this.wheel.position.copy(HUB);
     this.wheel.rotation.x = TILT;
-    this.group.add(this.wheel);
+    this.seat.add(this.wheel);
 
     this.wheel.add(new THREE.Mesh(this._rimGeometry(), this.mats.rim));
     this.wheel.add(new THREE.Mesh(this._hubGeometry(), this.mats.carbon));
@@ -1533,23 +1612,29 @@ export class CockpitInterior {
     this.grips = [];
     for (const side of [-1, 1]) {
       const g = new THREE.Group();
-      g.position.set(side * 0.196, 0.512, -0.262);
+      g.position.set(side * 0.196, 0.487, -0.262);
       const len = 0.36;
       const cap = new THREE.CapsuleGeometry(0.049, len - 0.098, 4, 10);
       cap.rotateX(-Math.PI / 2);
       cap.translate(0, 0, -len * 0.5);
       const m = new THREE.Mesh(cap, this.mats.suit);
       g.add(m);
+      // A cuff at the wrist end. Without it the forearm and the glove are one
+      // continuous grey sausage, which is exactly how the review read it.
+      const cuff = new THREE.CylinderGeometry(0.052, 0.048, 0.028, 12, 1, true);
+      cuff.rotateX(Math.PI / 2);
+      cuff.translate(0, 0, -len + 0.048);
+      g.add(new THREE.Mesh(cuff, this.mats.cuff));
       g.userData.len = len;
-      this.group.add(g);
+      this.seat.add(g);
       this.arms.push(g);
       this.grips.push(new THREE.Vector3(side * this.RX, -0.004, 0.020));
     }
 
     // --- mirrors ------------------------------------------------------------
-    this.group.add(new THREE.Mesh(this._mirrorShellGeometry(), this.mats.carbon));
+    this.seat.add(new THREE.Mesh(this._mirrorShellGeometry(), this.mats.carbon));
     this.mirrorGlass = new THREE.Mesh(this._mirrorGlassGeometry(), this.mats.mirror);
-    this.group.add(this.mirrorGlass);
+    this.seat.add(this.mirrorGlass);
 
     // --- visor / helmet aperture -------------------------------------------
     // Eye-fixed, not car-fixed: it is part of the driver's helmet, so it must
@@ -1646,46 +1731,83 @@ export class CockpitInterior {
     return mergeGeometries(parts);
   }
 
-  /** Gloved hands wrapped round the handles — children of the wheel, so they turn with it. */
+  /**
+   * Gloved hands wrapped round the handles — children of the wheel, so they turn
+   * with it.
+   *
+   * A HAND IS READ FROM ITS GAPS. v1 was a 9 x 12 cm scaled sphere with four
+   * capsules buried in it: at cockpit range that silhouettes as one smooth lump
+   * and the review called it exactly that. The palm is now smaller than the
+   * finger span, the four fingers stand PROUD of it on the far side of the rim
+   * with a 6 mm gap between each, and the knuckle line is a separate ridge — so
+   * the shape has five hard edges in it instead of none.
+   */
   _gloveGeometry() {
     const parts = [];
     for (const side of [-1, 1]) {
-      const palm = new THREE.SphereGeometry(0.045, 10, 8);
-      palm.scale(1.0, 1.30, 1.05);
-      palm.translate(side * (this.RX + 0.004), -0.004, 0.026);
+      const palm = new THREE.SphereGeometry(0.0355, 12, 9);
+      palm.scale(1.05, 1.42, 0.92);
+      palm.translate(side * (this.RX + 0.007), -0.002, 0.019);
       parts.push(palm);
-      // Fingers curling over the front of the rim.
+      // Knuckle ridge, just proud of the palm.
+      const knuck = new THREE.CapsuleGeometry(0.0125, 0.052, 4, 8);
+      knuck.rotateX(Math.PI / 2);
+      knuck.rotateZ(0.10 * side);
+      knuck.translate(side * (this.RX + 0.006), 0.006, 0.034);
+      parts.push(knuck);
+      // Fingers, curling over the FRONT face of the rim and clear of the palm.
       for (let i = 0; i < 4; i++) {
-        const f = new THREE.CapsuleGeometry(0.0105, 0.030, 3, 6);
+        const len = 0.034 - Math.abs(i - 1.2) * 0.004;
+        const f = new THREE.CapsuleGeometry(0.0098, len, 4, 8);
         f.rotateZ(Math.PI / 2);
-        f.translate(side * (this.RX - 0.012), 0.026 - i * 0.019, 0.030);
+        f.rotateY(-side * 0.18);
+        f.translate(side * (this.RX - 0.004), 0.028 - i * 0.0205, 0.0455);
         parts.push(f);
+        // Fingertip, tucked back toward the driver behind the rim.
+        const tip = new THREE.SphereGeometry(0.0092, 7, 6);
+        tip.translate(side * (this.RX - 0.022), 0.028 - i * 0.0205, 0.0425);
+        parts.push(tip);
       }
-      const thumb = new THREE.CapsuleGeometry(0.0125, 0.030, 3, 6);
-      thumb.rotateX(Math.PI / 2 - 0.5);
-      thumb.translate(side * (this.RX - 0.016), 0.036, 0.012);
+      const thumb = new THREE.CapsuleGeometry(0.0115, 0.032, 4, 8);
+      thumb.rotateX(Math.PI / 2 - 0.62);
+      thumb.rotateZ(-side * 0.20);
+      thumb.translate(side * (this.RX - 0.014), 0.041, 0.014);
       parts.push(thumb);
     }
     return mergeGeometries(parts);
   }
 
-  /** Mirror stalks + housings, pulled inboard and forward — see the class note. */
+  /**
+   * Mirror stalks + housings, pulled inboard and forward — see the class note.
+   *
+   * THE STALK RUNS UNDER THE GLASS, NEVER ACROSS IT. v1 ran a 20 x 52 mm arm
+   * from the tub rim to the CENTRE of the housing; the arm is 20 cm nearer the
+   * eye than the glass is, so it projected bigger than the mirror it carried and
+   * cut the reflection in half (shots/_cx-mirrorR.png). It is now 14 x 22 mm and
+   * lands on the bottom-inboard corner.
+   */
   _mirrorShellGeometry() {
     const parts = [];
     for (const side of [-1, 1]) {
-      const a = new THREE.Vector3(side * 0.255, 0.578, -0.545);
-      const b = new THREE.Vector3(side * MIRROR_X, MIRROR_Y, MIRROR_Z);
+      const a = new THREE.Vector3(side * 0.262, 0.512, -0.500);
+      const b = new THREE.Vector3(side * (MIRROR_X - 0.024), MIRROR_Y - 0.030, MIRROR_Z + 0.008);
       const len = a.distanceTo(b);
-      const stalk = new THREE.BoxGeometry(0.020, 0.052, len);
+      const stalk = new THREE.BoxGeometry(0.014, 0.022, len);
       const q = new THREE.Quaternion().setFromUnitVectors(
         new THREE.Vector3(0, 0, 1), _cv.copy(b).sub(a).normalize(),
       );
       stalk.applyQuaternion(q);
       stalk.translate((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5);
       parts.push(stalk);
-      const shell = new THREE.BoxGeometry(0.084, 0.066, 0.026);
+      // A bezel, not a block: the housing may not be thicker than the glass is
+      // wide or it silhouettes as a brick with a picture on it.
+      const shell = new THREE.BoxGeometry(0.086, 0.068, 0.018);
       shell.rotateY(-side * MIRROR_YAW);
-      shell.translate(b.x, b.y, b.z);
+      shell.translate(
+        side * MIRROR_X + side * Math.sin(MIRROR_YAW) * 0.006,
+        MIRROR_Y,
+        MIRROR_Z - Math.cos(MIRROR_YAW) * 0.006,
+      );
       parts.push(shell);
     }
     return mergeGeometries(parts);
@@ -1702,13 +1824,14 @@ export class CockpitInterior {
   _mirrorGlassGeometry() {
     const parts = [];
     for (const side of [-1, 1]) {
-      const g = new THREE.PlaneGeometry(0.072, 0.056);
+      const g = new THREE.PlaneGeometry(0.074, 0.058);
       g.rotateY(-side * MIRROR_YAW);
-      // Sit 15 mm proud of the housing, along the glass normal.
+      // 8 mm proud along the glass normal — 5 mm clear of the bezel face, which
+      // is enough to beat the depth test and not enough to read as a slab.
       g.translate(
-        MIRROR_X * side - side * Math.sin(MIRROR_YAW) * 0.015,
+        MIRROR_X * side - side * Math.sin(MIRROR_YAW) * 0.008,
         MIRROR_Y,
-        MIRROR_Z + Math.cos(MIRROR_YAW) * 0.015,
+        MIRROR_Z + Math.cos(MIRROR_YAW) * 0.008,
       );
       parts.push(g);
     }
@@ -1716,6 +1839,18 @@ export class CockpitInterior {
   }
 
   /* ----------------------------------------------------------------- runtime */
+
+  /**
+   * Ride the live eye mount. Everything in here was authored against
+   * `AUTHOR_EYE`; this keeps the wheel, the hands and the mirrors at the frame
+   * fractions they were tuned for whatever seat height the rig is using.
+   */
+  setEye(eye) {
+    const p = this.seat.position;
+    if (p.x === eye.x - AUTHOR_EYE.x && p.y === eye.y - AUTHOR_EYE.y && p.z === eye.z - AUTHOR_EYE.z) return;
+    p.set(eye.x - AUTHOR_EYE.x, eye.y - AUTHOR_EYE.y, eye.z - AUTHOR_EYE.z);
+    this.seat.updateMatrix();
+  }
 
   /** Pose the whole prop from the car's rigid transform. */
   pose(position, quaternion) {
@@ -1789,6 +1924,7 @@ export class CockpitInterior {
     this.visor.geometry.dispose();
     for (const k in this.mats) this.mats[k].dispose();
     this.ledTex.dispose(); this.screenTex.dispose(); this.visorTex.dispose();
+    this.mirrorTex.dispose();
   }
 }
 
@@ -1880,6 +2016,75 @@ function _paintDash(canvas, tm, rpm) {
     g.font = '700 19px ui-monospace, Menlo, monospace';
     g.fillText('DRS', W * 0.42 + 31, H * 0.62 + 14);
   }
+}
+
+/**
+ * What the mirror shows: sky over a road that recedes to a vanishing point, a
+ * barrier line, and one car back there. Painted rather than rendered — an 8 cm
+ * mirror at 0.6 m is 40 px on a 900p frame, and a second render pass for 40 px
+ * would be the most expensive pixels in the game.
+ *
+ * KEEP IT DIM. It is a value against black carbon, not a light source: the sky
+ * band tops out at sRGB 170 (the real sky in frame is ~205) because a mirror
+ * loses light, and nothing in here may approach the bloom threshold.
+ */
+function _mirrorCanvas(w, h) {
+  const c = _canvas(w, h);
+  const g = c.getContext('2d');
+  const hz = h * 0.42;                       // horizon
+  const sky = g.createLinearGradient(0, 0, 0, hz);
+  sky.addColorStop(0, '#5b7ba6');
+  sky.addColorStop(0.72, '#8fa8c6');
+  sky.addColorStop(1, '#aab9cb');
+  g.fillStyle = sky;
+  g.fillRect(0, 0, w, hz);
+  // Road: a trapezoid narrowing to the vanishing point, with the verge either
+  // side. The taper is what makes it read as distance rather than as a stripe.
+  const road = g.createLinearGradient(0, hz, 0, h);
+  road.addColorStop(0, '#5a5d64');
+  road.addColorStop(1, '#3a3c42');
+  g.fillStyle = '#4a5340';                   // verge
+  g.fillRect(0, hz, w, h - hz);
+  g.fillStyle = road;
+  g.beginPath();
+  g.moveTo(w * 0.40, hz); g.lineTo(w * 0.62, hz);
+  g.lineTo(w * 1.18, h); g.lineTo(w * -0.18, h);
+  g.closePath(); g.fill();
+  // Edge lines. Two converging whites are what makes 90 px of grey read as a
+  // road going away from you rather than as a grey wedge.
+  g.strokeStyle = '#c8ccd2';
+  g.lineWidth = Math.max(1, w * 0.012);
+  g.beginPath();
+  g.moveTo(w * 0.415, hz + 1); g.lineTo(w * -0.10, h);
+  g.moveTo(w * 0.605, hz + 1); g.lineTo(w * 1.10, h);
+  g.stroke();
+  // Barrier / hoarding band on the horizon.
+  g.fillStyle = '#7c8391';
+  g.fillRect(0, hz - h * 0.055, w, h * 0.055);
+  g.fillStyle = '#2f3238';
+  g.fillRect(0, hz - h * 0.012, w, h * 0.012);
+  // A car, mid-distance, slightly off the centreline. Read from the top down:
+  // two black tyres with ROAD between them, a body, a lit engine cover line and
+  // the rain light. A single dark rectangle is a smudge, not a car.
+  const cx = w * 0.60, cy = hz + h * 0.30, cw = w * 0.30, ch = h * 0.20;
+  g.fillStyle = '#101114';
+  g.fillRect(cx - cw * 0.62, cy - ch * 0.30, cw * 0.30, ch * 0.92);
+  g.fillRect(cx + cw * 0.32, cy - ch * 0.30, cw * 0.30, ch * 0.92);
+  g.fillStyle = '#2b2f36';
+  g.fillRect(cx - cw * 0.34, cy - ch * 0.10, cw * 0.68, ch * 0.72);
+  g.fillStyle = '#454b55';                   // engine cover, catching the sky
+  g.fillRect(cx - cw * 0.16, cy - ch * 0.62, cw * 0.32, ch * 0.54);
+  g.fillStyle = '#6d747f';                   // rear wing plane
+  g.fillRect(cx - cw * 0.44, cy - ch * 0.66, cw * 0.88, ch * 0.13);
+  g.fillStyle = '#b4261c';                   // rain light
+  g.fillRect(cx - cw * 0.05, cy + ch * 0.16, cw * 0.10, ch * 0.16);
+  // Soften everything: a mirror this size in a vibrating car is never sharp.
+  g.globalAlpha = 0.5;
+  g.filter = 'blur(1.6px)';
+  g.drawImage(c, 0, 0);
+  g.filter = 'none';
+  g.globalAlpha = 1;
+  return c;
 }
 
 /**

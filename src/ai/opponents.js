@@ -478,10 +478,16 @@ export class AIDriver {
     // --- aerodynamic interaction --------------------------------------------
     // A tow is worth real top speed; dirty air costs front-end grip, which is
     // why the following car struggles in the corner before the straight.
+    // THESE TWO ARE FOR DECISIONS, NOT FOR PHYSICS. `engine.step` now calls
+    // `applyWakes` for the whole field, and `vehicle._aero` applies
+    // `cfg.slipstreamDrag * wake.tow` (0.30 — the same coefficient this used to
+    // write by hand) and `cfg.dirtyAirDownforce * wake.dirty`. Writing
+    // `cfg.cdA` / `cfg.clA` here as well multiplied the effect a second time for
+    // the nineteen AI cars and left the player, who has no AIDriver, with none
+    // of it. The smoothed values stay because `_overtakeOffset` and the DRS
+    // decision read them; the config is no longer touched.
     this.towStrength = lerp(this.towStrength, ctx.tow, 1 - Math.exp(-dt * 4));
     this.dirtyAir = lerp(this.dirtyAir, ctx.dirty, 1 - Math.exp(-dt * 5));
-    veh.cfg.cdA = this.baseCdA * (1 - 0.30 * this.towStrength);
-    veh.cfg.clA = this.baseClA * (1 - 0.13 * this.dirtyAir);
 
     // --- mistakes ------------------------------------------------------------
     this._updateMistakes(dt, ctx);

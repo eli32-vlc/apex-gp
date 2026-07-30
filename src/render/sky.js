@@ -1085,7 +1085,16 @@ export class Sky {
       fragmentShader: SKY_FRAG,
       side: THREE.BackSide,
       depthWrite: false,
-      depthTest: false,
+      // DEPTH-TESTED, AND DRAWN LAST. The vertex shader already emits
+      // `gl_Position = p.xyww`, i.e. depth exactly 1, so a LEQUAL test against a
+      // depth buffer the opaque pass has already filled is exactly equivalent to
+      // drawing the sky first with the test off — except that every pixel the
+      // world covers is now rejected before the fragment runs. That matters
+      // here and nowhere else in the tree: this shader is a 128-step cloud
+      // raymarch with a 6-step light march inside it, and with the test off it
+      // was being evaluated for all 2.07 M pixels of a 1080p frame including the
+      // ~60 % of them that a chase or cockpit view fills with car and tarmac.
+      depthTest: true,
       fog: false,
       toneMapped: true,
     });
@@ -1112,8 +1121,15 @@ export class Sky {
     const geo = new THREE.BoxGeometry(2, 2, 2);
     this.mesh = new THREE.Mesh(geo, this.material);
     this.mesh.frustumCulled = false;
-    this.mesh.renderOrder = -1000;
+    // Opaque list, LAST — the whole point of the depth test above. It stays in
+    // the opaque list (the material is not transparent), so it is still drawn
+    // before rain and particles, which is where they belong.
+    this.mesh.renderOrder = 1000;
     this.mesh.name = 'Sky';
+    // The prepass writes view normals and screen velocity; the sky has neither,
+    // and it used to be excluded by its negative renderOrder. Say so explicitly
+    // now that the order has moved. See postfx `_renderGBuffer`.
+    this.mesh.userData.excludeFromGBuffer = true;
 
     this.envMesh = new THREE.Mesh(geo, this.envMaterial);
     this.envMesh.frustumCulled = false;

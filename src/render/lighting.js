@@ -166,6 +166,7 @@ const _right = new THREE.Vector3();
 const _up = new THREE.Vector3();
 const _fwd = new THREE.Vector3();
 const _camPos = new THREE.Vector3();
+const _tmpFocus = new THREE.Vector3();
 const _camDir = new THREE.Vector3();
 const _colour = new THREE.Color();
 
@@ -688,7 +689,18 @@ export class Lighting {
       light.shadow.bias = -worldBias / (far - c.near);
 
       if (this._camera) {
-        const slack = _centre.distanceTo(this._focus) - radius;
+        // Test the focus against the cascade's actual ORTHO BOX, not against the
+        // slice sphere. The box is `radius` half-extents across light-space
+        // right/up but spans `back +- radius` along the light axis, so a sphere
+        // test reports a miss for a subject that is comfortably inside the
+        // frustum — which is why a plain chase lap spammed the console with
+        // "0.1 m outside every cascade box" while the shadow was rendering fine.
+        _tmpFocus.subVectors(this._focus, _centre);
+        const slack = Math.max(
+          Math.abs(_tmpFocus.dot(_right)) - radius,
+          Math.abs(_tmpFocus.dot(_up)) - radius,
+          Math.abs(_tmpFocus.dot(_fwd)) - radius
+        );
         if (slack < bestFocusSlack) bestFocusSlack = slack;
       }
     }

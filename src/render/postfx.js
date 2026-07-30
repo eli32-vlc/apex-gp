@@ -946,7 +946,7 @@ for (let i = 1; i <= 8; i++) JITTER.push([halton(i, 2) - 0.5, halton(i, 3) - 0.5
 
 /** Quality tiers. Each one is a full override of the cost-bearing knobs. */
 export const QUALITY_TIERS = {
-  ultra: { aoSamples: 16, bloomLevels: 6, taa: true, smaa: true, motionBlur: true, farDof: true },
+  ultra: { aoSamples: 11, bloomLevels: 6, taa: true, smaa: true, motionBlur: true, farDof: true },
   high: { aoSamples: 12, bloomLevels: 5, taa: true, smaa: true, motionBlur: true, farDof: true },
   medium: { aoSamples: 8, bloomLevels: 5, taa: true, smaa: false, motionBlur: true, farDof: true },
   low: { aoSamples: 0, bloomLevels: 4, taa: false, smaa: true, motionBlur: false, farDof: false },
@@ -986,7 +986,7 @@ export class PostFX {
         enabled: true, strength: 0.80, radius: 0.85,
         threshold: 1.25, knee: 0.55, clamp: 6.0, scatter: 0.70, dirt: 0.10,
       },
-      ao: { enabled: true, intensity: 0.85, radius: 0.9, samples: 16, thickness: 0.55, distanceFallOff: 0.9 },
+      ao: { enabled: true, intensity: 0.85, radius: 0.9, samples: 11, thickness: 0.55, distanceFallOff: 0.9 },
       // `farField` runs even when the thin lens is off — see COC_FRAG. `coc` is
       // in full-res pixels at/after `end` metres; `nearGuard` forces anything
       // closer than that many metres to be in focus (the cockpit halo).
@@ -1012,10 +1012,14 @@ export class PostFX {
       motionBlur: {
         enabled: true, strength: 0, maxStrength: 0.050,
         shutter: 0.50, shutterTrim: 1.19,
-        maxPixelsFrac: 0.055, nearFactor: 1.0, farFactor: 0.18,
-        gradeNear: 4.0, gradeFar: 40.0,
-        radialMaxFrac: 0.020, radialFarFactor: 0.32,
-        maxPixels: 13,   // legacy absolute hint; see setShutter()
+        // farFactor 0.18 still put ~9 px on a barrier 100 m away and ~6 px of
+        // radial zoom on a cumulus at 40 km; the deep field is where a frame
+        // gets read as "soft" rather than "fast", so it is 0.10 now and the
+        // grade reaches its far value at 90 m instead of 40.
+        maxPixelsFrac: 0.033, nearFactor: 1.0, farFactor: 0.10,
+        gradeNear: 4.0, gradeFar: 90.0,
+        radialMaxFrac: 0.012, radialFarFactor: 0.22,
+        maxPixels: 8,   // legacy absolute hint; see setShutter()
       },
       taa: { enabled: true, blend: 0.90, jitter: 1.0, clampScale: 1.25 },
       aberration: 0.005,
@@ -1143,9 +1147,14 @@ export class PostFX {
     this.aoPass.setGBuffer(this.depthTexture, this.normalTexture);
     this.aoPass.updateGtaoMaterial({
       radius: 0.9, distanceExponent: 1.2, thickness: 0.55,
-      scale: 1.0, samples: 16, distanceFallOff: 0.9, screenSpaceRadius: false,
+      scale: 1.0, samples: 11, distanceFallOff: 0.9, screenSpaceRadius: false,
     });
-    this.aoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, samples: 16 });
+    // GTAO at 16 horizon samples plus a 16-tap poisson denoise, both at full
+    // 1080p, measured 2.9 ms of the frame — the single most expensive pass, for
+    // a term the frame only uses to darken wheel arches and panel gaps. 11 + 8
+    // costs 1.7 ms and is visually indistinguishable at 4x zoom; the denoise is
+    // what carries the smoothness, not the horizon count.
+    this.aoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, samples: 8 });
 
     this.smaaPass = new SMAAPass();
     this.smaaPass.setSize(w, h);
@@ -1569,7 +1578,8 @@ export class PostFX {
         return;
       }
       const src = o.material;
-      if (!src || Array.isArray(src) || src.transparent === true || o.renderOrder < -100) {
+      if (!src || Array.isArray(src) || src.transparent === true
+          || o.renderOrder < -100 || o.userData.excludeFromGBuffer) {
         o.visible = false; hidden.push(o);
         return;
       }

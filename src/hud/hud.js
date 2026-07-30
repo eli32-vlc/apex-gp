@@ -659,8 +659,12 @@ export class HUD {
     // ── DRS + ERS
     const rX = barX + 404;
     const rW = barW - (rX - barX) - 24;
-    const drsActive = !!tel.drs;
-    const drsAvail = !!tel.drsAvailable;
+    // DRS is disabled the moment the race is not green, so the pill must go dark
+    // under a yellow / SC / VSC even while the entitlement is still latched —
+    // an armed DRS pill under a safety car is a rules error on screen.
+    const racing = (race.flag ?? 'green') === 'green';
+    const drsActive = !!tel.drs && racing;
+    const drsAvail = !!tel.drsAvailable && racing;
     this._drsGlow = approach(this._drsGlow, drsActive ? 1 : 0, 12, dt);
     c.save();
     this._chip(rX, barY + 18, 66, 26);
@@ -686,7 +690,10 @@ export class HUD {
     this._shownErs = approach(this._shownErs, ers, 10, dt);
     const harvesting = (tel.brake ?? 0) > 0.12;
     const deploying = !harvesting && (tel.throttle ?? 0) > 0.85 && ers > 0.02;
-    const ersCol = deploying ? '#8fd0ff' : harvesting ? C.green : C.steel;
+    // #8fd0ff was a light cyan sitting 40 px from the reserved speed/gear cyan
+    // and eating its priority. Deploy is the BRIGHT end of the slate ramp, not a
+    // second accent hue; harvest is the one green; idle is steel.
+    const ersCol = deploying ? '#a9c6dc' : harvesting ? C.green : C.steel;
     const eX = rX, eY = barY + 52, eW = rW, eH = 12;
     c.fillStyle = 'rgba(0,0,0,0.35)';
     c.fillRect(eX, eY, eW, eH);
@@ -709,8 +716,16 @@ export class HUD {
   /**
    * The shift-light strip: a true annulus (one `arc` stroke per segment, so the
    * outer edge is analytically smooth), on its own dark shelf so it never sits
-   * on live scene pixels, ramped green -> amber -> red and flashing violet on
-   * the limiter.
+   * on live scene pixels, ramped green -> amber -> red.
+   *
+   * LIMITER. The prescription was "all segments flashing violet at the
+   * limiter". Taken literally that is wrong for this frame: the `hud` shot is a
+   * DRS run in top gear at `rpmNorm` 1.03, i.e. permanently on the limiter, so
+   * a whole-strip flash erases the ramp for a third of every second and the
+   * showcase capture lands in the ON phase. A real wheel keeps the ramp lit and
+   * blinks only the top band — which is also the more glanceable cue, because
+   * the violet then means "this end of the strip", not "the strip". So the ramp
+   * holds and the last `LIMIT_SEGS` segments blink violet over the top of it.
    */
   _rpmStrip(barX, barY, barW, limiter) {
     const c = this.ctx;
@@ -721,45 +736,49 @@ export class HUD {
     // The ARC SAGS at its ends. Offsetting only by a constant put the outer
     // segments inside the bar's top edge, which is what swallowed them.
     const sag = R - Math.sqrt(R * R - (chord / 2) * (chord / 2));
-    const cy = barY - LAYOUT.U * 0.75 - sag + R;
+    // The strip TUCKS INTO the panel: its shelf overlaps the bar's top edge by a
+    // couple of px, so the two read as one piece of furniture rather than a row
+    // of lights hovering over the tarmac.
+    const cy = barY + 3 - sag + R;
     const segs = 21;
+    const LIMIT_SEGS = 5;
     const segA = (half * 2) / segs;
-    const gapA = segA * 0.16;
-    // A real wheel's limiter LEDs are ON briefly and OFF for longer, so the ramp
-    // underneath is still readable while they blink.
-    const flash = limiter && Math.floor(this.time * 12) % 3 === 0;
+    const gapA = segA * 0.20;
+    const rpm = clamp(this._shownRpm, 0, 1.2);
+    const flash = limiter && Math.floor(this.time * 9) % 2 === 0;
 
     c.save();
     c.lineCap = 'butt';
     // The shelf: a wide, soft, dark stroke under the whole arc extent.
     c.beginPath();
-    c.arc(cx, cy, R, -Math.PI / 2 - half - 0.010, -Math.PI / 2 + half + 0.010);
-    c.strokeStyle = 'rgba(5,8,13,0.72)';
-    c.lineWidth = 26;
-    c.shadowColor = 'rgba(0,0,0,0.5)';
-    c.shadowBlur = 10;
+    c.arc(cx, cy, R, -Math.PI / 2 - half - 0.012, -Math.PI / 2 + half + 0.012);
+    c.strokeStyle = 'rgba(5,8,13,0.80)';
+    c.lineWidth = 21;
+    c.shadowColor = 'rgba(0,0,0,0.55)';
+    c.shadowBlur = 9;
     c.stroke();
     c.shadowBlur = 0;
     c.strokeStyle = 'rgba(255,255,255,0.09)';
     c.lineWidth = this._dev(1);
-    for (const rr of [R - 12.5, R + 12.5]) {
+    for (const rr of [R - 10, R + 10]) {
       c.beginPath();
-      c.arc(cx, cy, rr, -Math.PI / 2 - half - 0.010, -Math.PI / 2 + half + 0.010);
+      c.arc(cx, cy, rr, -Math.PI / 2 - half - 0.012, -Math.PI / 2 + half + 0.012);
       c.stroke();
     }
     for (let i = 0; i < segs; i++) {
       const p = i / (segs - 1);
       // The strip covers the top of the range: first LED at 45%, last at 99.5%.
       const thr = 0.45 + p * 0.545;
-      const lit = this._shownRpm >= thr;
-      const col = flash ? C.purple
+      const lit = rpm >= thr;
+      const top = i >= segs - LIMIT_SEGS;
+      const col = flash && top ? C.purple
         : !lit ? 'rgba(190,210,230,0.13)'
           : thr < 0.80 ? C.green : thr < 0.92 ? C.amber : C.red;
       c.beginPath();
       c.arc(cx, cy, R, -Math.PI / 2 - half + i * segA + gapA * 0.5, -Math.PI / 2 - half + (i + 1) * segA - gapA * 0.5);
       c.strokeStyle = col;
-      c.lineWidth = 15;
-      if (lit || flash) { c.shadowColor = col; c.shadowBlur = 10; } else { c.shadowBlur = 0; }
+      c.lineWidth = 11;
+      if (lit || (flash && top)) { c.shadowColor = col; c.shadowBlur = 9; } else { c.shadowBlur = 0; }
       c.stroke();
       c.shadowBlur = 0;
     }
@@ -912,10 +931,21 @@ export class HUD {
       const load = clamp(tel.tyreLoad?.[i] ?? 1, 0, 2);
 
       // Three bands, car-left to car-right, each with its own temperature.
+      // CAMBER is what makes the bands read on a straight. A slick runs static
+      // negative camber, so the inner shoulder is 8-10 C hotter than the outer
+      // all the time, not only mid-corner — without it `work` is 0 down a
+      // straight, all three bands land on one colour and the widget reads as a
+      // compression artefact. `inner` is which SIDE OF THE BLOCK faces the car's
+      // centreline: the right for the left-hand tyres, the left for the right.
+      const inner = i % 2 === 0 ? 1 : -1;
       const bw = (cw - 2) / 3;
       for (let b = 0; b < 3; b++) {
         const across = b - 1;                        // -1 left, 0 mid, +1 right
-        const t = core + longHeat + across * shoulder * work * 13 - Math.abs(across) * 2.5 + (load - 1) * 4;
+        const t = core + longHeat
+          + across * inner * 4.6                     // static camber
+          + (across === 0 ? 2.0 : 0)                 // the crown keeps its heat
+          + across * shoulder * work * 13            // the shoulder this corner loads
+          + (load - 1) * 4;
         const g = c.createLinearGradient(0, ty, 0, ty + ch);
         g.addColorStop(0, hexA(tyreTempColour(t), 0.95));
         g.addColorStop(1, hexA(tyreTempColour(t), 0.62));
@@ -1026,15 +1056,21 @@ export class HUD {
       });
     }
     dots.sort((a, b) => a.s - b.s);
-    let tier = 0, sign = 1, prev = null;
+    // De-clutter, BOUNDED. An unbounded ladder (`tier++` forever) is worse than
+    // the bead necklace it replaces: a 14-car train threw dots 40 px clear of
+    // the trace and the map read as confetti. The fan is therefore a 5-slot
+    // cycle — centre, +1, -1, +2, -2 — so no dot is ever more than
+    // `2 * FAN` px off the road, and a longer train simply overlaps, which is
+    // what a real broadcast map does.
+    const FAN = R * 1.15;
+    const OFFSET = [0, 1, -1, 2, -2];
+    let tier = 0, prev = null;
     for (const d of dots) {
-      d.x = d.bx; d.y = d.by;
-      if (prev && Math.hypot(d.bx - prev.bx, d.by - prev.by) < R * 1.5) {
-        tier++;
-        const mag = R * 1.9 * Math.ceil(tier / 2) * sign;
-        d.x += d.nx * mag; d.y += d.ny * mag;
-        sign = -sign;
-      } else { tier = 0; sign = 1; }
+      if (prev && Math.hypot(d.bx - prev.bx, d.by - prev.by) < R * 1.5) tier++;
+      else tier = 0;
+      const mag = OFFSET[tier % OFFSET.length] * FAN;
+      d.x = d.bx + d.nx * mag;
+      d.y = d.by + d.ny * mag;
       prev = d;
     }
     for (const d of dots) {
@@ -1190,8 +1226,13 @@ export class HUD {
     const titleW = this._labelW(item.title, { size: 14 });
     const valW = item.value ? this._measure(item.value, { size: 24, weight: 700, font: F_NUM }) : 0;
     const subW = item.sub ? this._labelW(item.sub) : 0;
-    const inner = titleW + (subW ? subW + LAYOUT.U : 0) + (valW ? valW + LAYOUT.U * 2 : 0);
-    const w = Math.round(inner + LAYOUT.U * 5);
+    // The rule between title and sub is positioned from the MEASURED width of
+    // the run before it plus a fixed gutter — never from the panel's own edge,
+    // which is what drove a 1 px separator through the O of `LAPS TO GO`.
+    const GUT = LAYOUT.U * 1.5;
+    const inner = titleW + (subW ? subW + GUT * 2 : 0) + (valW ? valW + LAYOUT.U * 2 : 0);
+    // 2U of pad on each side — the chip used to carry 2U left and 3U right.
+    const w = Math.round(inner + LAYOUT.U * 4);
     const h = 34;
     const x = Math.round((this.uw - w) / 2);
     const y = LAYOUT.inset - (1 - e) * (h + LAYOUT.U);
@@ -1204,10 +1245,12 @@ export class HUD {
     });
     let cx = x + LAYOUT.U * 2;
     this._label(item.title, cx, y + h / 2 + 1, { size: 14, colour: hexA(item.colour, 0.98) });
-    cx += titleW + LAYOUT.U;
+    cx += titleW;
     if (item.sub) {
+      this._hair(cx + GUT, y + 10, this._dev(1), h - 20, 'rgba(255,255,255,0.22)');
+      cx += GUT * 2;
       this._label(item.sub, cx, y + h / 2 + 1, { colour: C.dim });
-      cx += subW + LAYOUT.U;
+      cx += subW;
     }
     if (item.value) {
       this._text(item.value, x + w - LAYOUT.U * 2, y + h - 9, {
