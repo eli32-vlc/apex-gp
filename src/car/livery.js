@@ -65,7 +65,8 @@ export const LIVERY_H = 1024;
 const V_CARBON_LO = 0.620;
 const V_CARBON_HI = 0.880;
 
-const PX_PER_M_U = LIVERY_W / BODY_LENGTH;
+/** 2x supersample for the livery bake — see `buildLiveryTexture`. */
+const LIVERY_SS = 2;
 
 /**
  * Perimeter of the visible body section at a given u, in metres. Sampled off
@@ -255,6 +256,12 @@ function gridSample(grid, gw, gh, u, v) {
 function makePainter(ctx, W, H) {
   const X = (u) => u * W;
   const Y = (v) => v * H;
+  // Derived from the PASSED width, not from LIVERY_W: the bake runs the painter
+  // at 2x into an offscreen canvas and downsamples, so every metres-to-pixels
+  // conversion has to follow the canvas it is actually drawing on. A module-level
+  // constant here silently halves `squash` under supersampling and stretches
+  // every wordmark on the car.
+  const pxPerMU = W / BODY_LENGTH;
 
   const wrapped = (fn) => { for (const dy of [0, -H, H]) { ctx.save(); ctx.translate(0, dy); fn(); ctx.restore(); } };
 
@@ -299,20 +306,40 @@ function makePainter(ctx, W, H) {
      *   there), 'left' as drawn, 'top' rotated -90 deg.
      * `metres` is the CAP HEIGHT in real metres, so text stays the same
      * physical size wherever it lands on a wildly anisotropic unwrap.
+     *
+     * `maxMetres` is the width budget ALONG THE SURFACE. Pass it for anything
+     * whose length depends on data (a driver surname, a constructor name, a
+     * sponsor wordmark inside a patch) and the cap height shrinks to fit instead
+     * of running off the end of its block. A wordmark that overflows its white
+     * patch is exactly what reads as garbled or clipped lettering — 'ORBIT
+     * DYNAMICS' at 14 characters needed 0.64 m inside a 0.62 m patch.
      */
     text(u, v, str, o = {}) {
       const { face = 'left', metres = 0.10, colour = '#ffffff', weight = 800,
-        spacing = 0, align = 'center', italic = false, alpha = 1 } = o;
+        spacing = 0, align = 'center', italic = false, alpha = 1, maxMetres = 0 } = o;
       const pxV = H / circumferenceAt(u);
-      const size = face === 'top' ? metres * PX_PER_M_U : metres * pxV;
-      const squash = face === 'top' ? pxV / PX_PER_M_U : PX_PER_M_U / pxV;
+      let size = face === 'top' ? metres * pxPerMU : metres * pxV;
+      const squash = face === 'top' ? pxV / pxPerMU : pxPerMU / pxV;
+      const font = (s) => `${italic ? 'italic ' : ''}${weight} ${s.toFixed(1)}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
       ctx.save();
+      ctx.letterSpacing = `${(spacing * size).toFixed(1)}px`;
+      ctx.font = font(size);
+      if (maxMetres > 0) {
+        // Drawn extent runs along u for the flanks and along v on the top deck;
+        // after `scale(squash, 1)` a measured px width lands on the surface as
+        // measure * squash / (px per metre in the drawn direction).
+        const perM = face === 'top' ? pxV : pxPerMU;
+        const drawnM = (ctx.measureText(str).width * squash) / perM;
+        if (drawnM > maxMetres) {
+          size *= maxMetres / drawnM;
+          ctx.letterSpacing = `${(spacing * size).toFixed(1)}px`;
+          ctx.font = font(size);
+        }
+      }
       ctx.globalAlpha = alpha;
       ctx.textAlign = align;
       ctx.textBaseline = 'middle';
       ctx.fillStyle = colour;
-      ctx.letterSpacing = `${(spacing * size).toFixed(1)}px`;
-      ctx.font = `${italic ? 'italic ' : ''}${weight} ${size.toFixed(1)}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
       wrapped(() => {
         ctx.translate(X(u), Y(v));
         // 'right' needs BOTH flips (u reversed by the viewpoint, v reversed by
@@ -334,7 +361,7 @@ function makePainter(ctx, W, H) {
       const { bg = '#f2f4f7', fg = '#101216', face = 'left', weight = 800 } = o;
       const pxV = H / circumferenceAt(u);
       const dv = (hM * pxV) / H / 2;
-      const du = (wM * PX_PER_M_U) / W / 2;
+      const du = (wM * pxPerMU) / W / 2;
       const r = Math.min(du, dv) * 0.28;
       ctx.save();
       ctx.fillStyle = bg;
@@ -344,7 +371,10 @@ function makePainter(ctx, W, H) {
         ctx.fill();
       });
       ctx.restore();
-      this.text(u, v, label, { face, metres: hM * 0.46, colour: fg, weight, spacing: 0.04 });
+      this.text(u, v, label, {
+        face, metres: hM * 0.46, colour: fg, weight, spacing: 0.04,
+        maxMetres: wM * 0.86,
+      });
     },
     /** Same patch on both flanks. */
     flankPatch(u, dv, wM, hM, label, o = {}) {
@@ -471,15 +501,35 @@ function paintMarkings(p, team, driver, seat) {
     [[0, 'rgba(12,13,17,0)'], [1, 'rgba(12,13,17,0.92)']]);
 
   // Car number — sidepod flank (the big trackside read) and engine-cover top.
-  p.flankText(0.505, 0.235, number, { metres: 0.26, colour: light, weight: 900 });
-  p.text(0.775, BODY_V.top, number, { face: 'top', metres: 0.26, colour: light, weight: 900 });
+  //
+  // LAYOUT IS LOAD BEARING HERE, and it was wrong twice. A 260 mm numeral is
+  // 0.057 of u wide and 0.137 of v tall, so it collides with anything nearby:
+  //   - the flank number sat at u = 0.505 and the title-sponsor patch at 0.573
+  //     spanned 0.516..0.630, so the patch was painted straight over the second
+  //     digit. That is the "clipped decal" in the review — not a UV bug, just two
+  //     graphics on top of each other, with the patch drawn last.
+  //   - the top-deck number at u = 0.775 spanned 0.751..0.799 and the constructor
+  //     wordmark at 0.800 spanned 0.755..0.845, so they crossed as well.
+  // The number moves forward on both faces and the sponsors move aft. Every
+  // wordmark below now also carries a `maxMetres` budget, so a longer team or
+  // driver name shrinks instead of growing back into these gaps.
+  p.flankText(0.480, 0.235, number, { metres: 0.26, colour: light, weight: 900 });
+  p.text(0.715, BODY_V.top, number, { face: 'top', metres: 0.26, colour: light, weight: 900 });
 
   // Driver identity. Surname above the sidepod inlet, code by the cockpit.
+  // `maxMetres` everywhere the string is data: PEREZ-LIN and VERSTRAETE are
+  // nearly twice the width of ZHAO at the same cap height.
   p.flankText(0.470, 0.108, driver?.name ?? team.short, {
-    metres: 0.056, colour: light, weight: 700, spacing: 0.10,
+    metres: 0.056, colour: light, weight: 700, spacing: 0.10, maxMetres: 0.62,
   });
-  p.flankText(0.628, 0.126, driver?.code ?? team.short, {
-    metres: 0.072, colour: A, weight: 900, spacing: 0.06, italic: true,
+  // The three-letter code sat at dv 0.126, which puts it at v = 0.376 — exactly
+  // where the `flash` accent pinstripe runs (v 0.377..0.397 at this u) and where
+  // the `wave` cape edge crosses. It was accent-coloured text drawn on top of an
+  // accent-coloured stripe, i.e. invisible, and the fragments that did show
+  // through the antialiasing is what read as garbled lettering. dv 0.098 sits it
+  // just above the shoulder line on every style, next to the surname.
+  p.flankText(0.628, 0.098, driver?.code ?? team.short, {
+    metres: 0.072, colour: A, weight: 900, spacing: 0.06, italic: true, maxMetres: 0.30,
   });
 
   // Seat marker: F1 distinguishes team-mates by the onboard-camera colour, so
@@ -487,28 +537,38 @@ function paintMarkings(p, team, driver, seat) {
   p.mirrorPoly([[0.60, 0.212], [0.68, 0.206], [0.68, 0.226], [0.60, 0.232]],
     seat === 0 ? '#111318' : '#f2c200');
 
-  // Constructor wordmark along the engine cover.
+  // Constructor wordmark along the engine cover. Budget is short here — u = 0.80
+  // is already inside the coke-bottle taper, so anything wider wraps around onto
+  // a surface the camera cannot see and reads as truncated.
   p.flankText(0.800, 0.075, team.name.toUpperCase(), {
-    metres: 0.048, colour: light, weight: 700, spacing: 0.10,
+    metres: 0.048, colour: light, weight: 700, spacing: 0.10, maxMetres: 0.66,
   });
 
   // Sponsors. Title partner on the sidepod, fillers scattered on real estate a
   // photographer would actually see.
   const ti = TEAMS.indexOf(team);
   const title = TITLE_SPONSORS[(ti * 3 + 1) % TITLE_SPONSORS.length];
-  p.flankPatch(0.573, 0.196, 0.62, 0.155, title, { bg: light, fg: '#101216' });
-  p.text(0.150, BODY_V.top, title, { face: 'top', metres: 0.075, colour: light, weight: 800, spacing: 0.06 });
+  p.flankPatch(0.605, 0.196, 0.60, 0.155, title, { bg: light, fg: '#101216' });
+  // Nose top. `maxMetres` on a 'top' face is measured around the CIRCUMFERENCE,
+  // and at u = 0.15 the whole section perimeter is only 0.55 m — 'ORBIT DYNAMICS'
+  // at 75 mm cap wanted 0.69 m and wrapped right over both flanks and back onto
+  // itself, which is the scrambled-letters failure the review saw.
+  p.text(0.150, BODY_V.top, title, { face: 'top', metres: 0.075, colour: light, weight: 800, spacing: 0.06, maxMetres: 0.34 });
 
   const fills = [0, 1, 2, 3, 4].map((i) => FILL_SPONSORS[Math.floor(rng() * FILL_SPONSORS.length + i * 2.7) % FILL_SPONSORS.length]);
-  p.flankPatch(0.680, 0.196, 0.34, 0.090, fills[0], { bg: '#101216', fg: light });
-  p.flankPatch(0.435, 0.176, 0.30, 0.085, fills[1], { bg: A, fg: '#101216' });
-  p.text(0.885, BODY_V.top, fills[2], { face: 'top', metres: 0.055, colour: light, weight: 800, spacing: 0.05 });
-  p.flankText(0.290, 0.128, fills[3], { metres: 0.052, colour: light, weight: 800, spacing: 0.06 });
-  p.flankText(0.760, 0.170, fills[4], { metres: 0.045, colour: light, weight: 800, spacing: 0.06 });
+  p.flankPatch(0.712, 0.196, 0.34, 0.090, fills[0], { bg: '#101216', fg: light });
+  p.flankPatch(0.398, 0.176, 0.30, 0.085, fills[1], { bg: A, fg: '#101216' });
+  p.text(0.885, BODY_V.top, fills[2], { face: 'top', metres: 0.055, colour: light, weight: 800, spacing: 0.05, maxMetres: 0.30 });
+  p.flankText(0.290, 0.128, fills[3], { metres: 0.052, colour: light, weight: 800, spacing: 0.06, maxMetres: 0.36 });
+  p.flankText(0.800, 0.150, fills[4], { metres: 0.045, colour: light, weight: 800, spacing: 0.06, maxMetres: 0.32 });
 
-  // Statutory-looking small print, the kind of thing that fills a real car.
-  p.flankText(0.230, 0.060, 'APEX GP WORLD CHAMPIONSHIP', {
-    metres: 0.026, colour: 'rgba(255,255,255,0.55)', weight: 600, spacing: 0.08,
+  // Statutory-looking small print, the kind of thing that fills a real car. 26 mm
+  // of cap height is 14 texels at 2048 — below what a rasteriser can keep clean
+  // even supersampled — so it goes to 32 mm and loses the letter spacing that was
+  // pushing it 1.1 m along a nose section only 0.9 m of perimeter wide.
+  p.flankText(0.245, 0.060, 'APEX GP WORLD CHAMPIONSHIP', {
+    metres: 0.032, colour: 'rgba(255,255,255,0.55)', weight: 600, spacing: 0.05,
+    maxMetres: 0.86,
   });
 
   // Painted panel breaks. Thin, low contrast — the normal map carries the
@@ -557,9 +617,24 @@ export function buildLiveryTexture(team, driver, seat) {
   const key = `livery/${team.id}/${driver?.number ?? 0}`;
   const s = seat ?? Math.max(0, team.drivers.indexOf(driver));
   return assets.texture(key, () => {
+    // SUPERSAMPLE. Canvas2D antialiases a glyph against its own destination
+    // pixels only, so 26 mm statutory small print — 14 px of cap height at 2048
+    // wide, squashed 0.70 in x on the flanks — came out of the rasteriser already
+    // fringed, and then went through mip generation and anisotropic filtering on
+    // top. Painting at 2x and box-downsampling gives every edge on the car
+    // (glyphs, patch corners, chevron diagonals) 4 samples per output texel for
+    // the cost of one transient canvas per bake and ZERO extra VRAM — which is
+    // why this is the fix rather than doubling LIVERY_W/H, at 20 cars x 32 MB.
+    const SW = LIVERY_W * LIVERY_SS, SH = LIVERY_H * LIVERY_SS;
+    const big = makeCanvas(SW, SH);
+    (team.paint ?? paintDefault)(big.getContext('2d'), SW, SH, team, driver, s);
+
     const canvas = makeCanvas(LIVERY_W, LIVERY_H);
     const ctx = canvas.getContext('2d');
-    (team.paint ?? paintDefault)(ctx, LIVERY_W, LIVERY_H, team, driver, s);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(big, 0, 0, SW, SH, 0, 0, LIVERY_W, LIVERY_H);
+
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.flipY = false;   // canvas Y maps straight to v; see BODY-UV SPACE above
@@ -718,18 +793,37 @@ function paintRelief(W, H) {
 
   const px = ctx.getImageData(0, 0, W, H).data;
   const height = new Float32Array(W * H);
-  // Large-scale panel waviness — a flawless surface is a plastic surface.
-  const GW = 192, GH = 96;
+
+  // PANEL WAVINESS — THE ONE NUMBER THAT DECIDES WHETHER THIS IS PAINT.
+  //
+  // This term used to be fbm(freq 7, octaves 3) at amplitude 0.09. Body u spans
+  // BODY_LENGTH = 5.45 m, so freq 7 is a 0.78 m fundamental and the third octave
+  // lands at ~0.20 m; v spans a ~1.9 m circumference so its finest octave was
+  // ~0.09 m. Pushed through heightToNormal(..., 3.4) and only attenuated to 0.65
+  // by normalScale, that is an effective slope near 0.2 — and the whole car wore
+  // a golf-ball dimple at 20-35 cm pitch, which is what makes clearcoat read as
+  // textured plastic or hammered metal.
+  //
+  // A real autoclaved carbon panel is flat to about 0.2 mm over 300 mm: a slope
+  // of 0.0007, roughly 300x less. So waviness here is ONE long octave only —
+  // freq 2.5 is a 2.2 m fundamental, the scale at which a real bonded panel
+  // actually bows between its bond lines — at 0.006 amplitude, which lands the
+  // final slope at ~3e-4. Anything you can SEE at this scale is wrong.
+  //
+  // The sub-millimetre surface story (orange peel, flake) does not belong in a
+  // base normal at all: it lives on `flakeNormalMap()` in materials.js, wired to
+  // paint.clearcoatNormalMap, so it only ever shows inside the specular lobe.
+  const GW = 64, GH = 32;
   const wob = new Float32Array(GW * GH);
   for (let y = 0; y < GH; y++) {
     for (let x = 0; x < GW; x++) {
-      wob[y * GW + x] = fbm(x / GW, y / GH, { freq: 7, octaves: 3, seed: 613 }) - 0.5;
+      wob[y * GW + x] = fbm(x / GW, y / GH, { freq: 2.5, octaves: 1, seed: 613 }) - 0.5;
     }
   }
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
-      height[i] = px[i * 4] / 255 + gridSample(wob, GW, GH, x / W, y / H) * 0.09;
+      height[i] = px[i * 4] / 255 + gridSample(wob, GW, GH, x / W, y / H) * 0.006;
     }
   }
   return height;
@@ -783,21 +877,33 @@ export function bodySurfaceMaps() {
         const dust = low * smoothstep(0.18, 0.85, u) * 0.55 + upper * 0.14 * smoothstep(0.3, 1.0, u);
         let rough = under ? 0.48 : 0.36;
         rough += dust * 0.34 + g * 0.20;
-        rough += 0.05 * (fbm(u * 3, v * 3, { freq: 9, octaves: 3, seed: 91 }) - 0.5);
+        // Roughness breakup, at PAINT scale not PANEL scale. This was
+        // fbm(u*3, v*3, {freq: 9, octaves: 3}) — 27 cycles over 5.45 m, a 0.20 m
+        // blotch that beat in step with the old normal-map waviness and doubled
+        // the golf-ball read. freq 90 puts it at ~60 mm, which is dirt and
+        // polish-cloth scale: it breaks the specular up without ever silhouetting
+        // as a shape.
+        rough += 0.04 * (fbm(u, v, { freq: 90, octaves: 2, seed: 91 }) - 0.5);
 
         // Clearcoat: full strength on paint, thinner on exposed weave, worn
         // away entirely where grit has blasted it.
         //
-        // ccRough was 0.045 — a laboratory mirror. On a large convex panel that
-        // turns the whole sky into one broad specular sheet and the nose and
-        // engine cover read as polished chrome rather than paint. A real race
-        // car's clearcoat is a few weeks old and has been wiped a hundred times;
-        // 0.085 keeps the highlight but gives it a falloff.
-        // The top deck gets the extra push: the engine cover and nose are large
-        // convex panels pointed straight at the sky, so they are where a mirror
-        // clearcoat turns red paint into polished aluminium.
+        // ccRough was pushed UP from 0.045 to 0.085 to kill what read as a
+        // "laboratory mirror". That was the wrong diagnosis. F1 paint IS a
+        // laboratory mirror — it is wet-sanded and machine-polished between every
+        // session. What actually looked wrong was that the IBL had no sharp
+        // content to reflect (the PMREM is built from `sky.envMesh` alone, so a
+        // sharp coat had nothing but a sky gradient to show), and blurring the
+        // coat to hide an empty reflection just costs you the reflection.
+        //
+        // So the floor goes to 0.030 and the DIRT owns the falloff: `g` (swirl
+        // marks and hand smears), `dust` (the low flanks and the horizontal top
+        // deck) and `upper` all still open the lobe up locally, which is what
+        // gives a real car its patchy, wiped-a-hundred-times highlight instead of
+        // one uniform satin sheet. Ceiling 0.55, not 0.7 — above ~0.55 clearcoat
+        // stops being a coat and starts being a second diffuse layer.
         const ccAmt = clamp((under ? 0.55 : 0.94) - g * 0.35 - dust * 0.30 - upper * 0.14, 0.12, 1);
-        const ccRough = clamp((under ? 0.15 : 0.085) + g * 0.34 + dust * 0.26 + upper * 0.115, 0.05, 0.7);
+        const ccRough = clamp((under ? 0.15 : 0.030) + g * 0.34 + dust * 0.26 + upper * 0.115, 0.030, 0.55);
 
         orm[i] = clamp(ao, 0, 1) * 255;
         orm[i + 1] = clamp(rough, 0.05, 1) * 255;
@@ -1008,20 +1114,35 @@ const HALO_SPINE = [
 ];
 
 /**
- * Halo cross-section, in (across, vertical) metres. A real halo is a teardrop:
- * ~34 mm across, ~60 mm deep, thinning to a trailing edge at the top. The tip
- * sleeve is 3 mm proud of the hoop all round so it never z-fights.
- * @param {number} grow  extra half-thickness, metres
+ * Halo cross-section, in (across, vertical) metres.
+ *
+ * A real halo is a DEEP teardrop: ~30 mm across but 90-100 mm front-to-back. The
+ * section used to be 34 x 60 mm, which is a blade, not a teardrop — head-on the
+ * hoop nearly vanished, and along its length there was no width for a terminator
+ * to sit in, so a 700 px span of it carried no shading gradient at all and read
+ * as a foam pool noodle.
+ *
+ * 94 mm total now, and split 50 up / 44 down rather than the review's 58/36. The
+ * constraint the review could not see from a screenshot is `chassis.buildHalo`'s
+ * comment: the hoop crown is y = 0.752 and the helmet crown is 0.839, so every
+ * millimetre added to the UPPER half eats the driver's head. 50/44 keeps the full
+ * 94 mm depth and still leaves 37 mm of helmet standing clear of the hoop.
+ *
+ * The taper thins the upper trailing edge only, in the ACROSS axis — that is what
+ * puts a hard bright edge along the top of the hoop and a long dark flank under
+ * it. Up from 0.44 to 0.58 so the teardrop is unmistakable in silhouette.
+ *
+ * @param {number} grow  extra half-thickness, metres (the tip sleeve's clearance)
  */
 export function haloProfile(n, grow = 0) {
   const pts = [];
   for (let i = 0; i < n; i++) {
     const a = (i / n) * Math.PI * 2;
     const ca = Math.cos(a), sa = Math.sin(a);
-    const taper = 1 - 0.44 * Math.max(0, sa);       // thin the upper trailing edge
+    const taper = 1 - 0.58 * Math.max(0, sa);       // thin the upper trailing edge
     pts.push(new THREE.Vector2(
       ca * (0.017 * taper + grow),
-      sa * (sa > 0 ? 0.036 + grow : 0.024 + grow),
+      sa * (sa > 0 ? 0.050 + grow : 0.044 + grow),
     ));
   }
   return pts;
@@ -1090,19 +1211,46 @@ export function buildTeamDecals(entry, materials) {
     group.add(m);
   }
 
-  // Halo tip in the team accent — the quickest way to tell cars apart on TV.
-  // A sleeve over the middle 44% of the hoop, on the hoop's own spline and in
-  // the hoop's own teardrop section, so it reads as painted carbon rather than
-  // as a second tube.
+  // HALO TIP SLEEVE — the quickest way to tell cars apart on TV, and the fastest
+  // way to ruin the cockpit frame if it is too big.
+  //
+  // Two things were wrong. (1) It spanned the middle 28% of the spline — which is
+  // exactly the forward arc, i.e. the ENTIRE hoop a head-on or onboard camera
+  // sees. CONTRACT §5 says "coloured TIP sleeve"; in practice the whole halo read
+  // as one butter-yellow tube with no carbon anywhere. 16% still gives the car a
+  // clear team flash at the nose while leaving the shoulders — the parts that
+  // frame a cockpit shot — as bare structural carbon.
+  // (2) It was a constant-section banana, 3 mm proud all the way to two hard butt
+  // ends where the colour simply stopped mid-tube. `grow` now ramps from 0.6 mm
+  // at each end (just enough to beat z-fighting against the hoop) to 3 mm in the
+  // middle, so the sleeve fairs into the black section the way a masked-off paint
+  // edge on a real hoop does.
   const haloGeo = assets.geometry('livery/haloTip', () => {
     const full = haloCurve();
-    const N = 40;
-    const pts = [];
-    // Middle 28% only. Any more and the onboard camera sees a solid coloured
-    // arc instead of a carbon halo with a painted centre section.
-    for (let i = 0; i <= N; i++) pts.push(full.getPointAt(0.360 + (i / N) * 0.280));
-    const sub = new THREE.CatmullRomCurve3(pts, false, 'catmullrom', 0.5);
-    return sweepUpLocked(sub, haloProfile(16, 0.0028), N).geometry;
+    const T0 = 0.420, T1 = 0.580;
+    const N = 44;
+    const up = new THREE.Vector3(0, 1, 0);
+    const T = new THREE.Vector3(), Nv = new THREE.Vector3(), B = new THREE.Vector3();
+    const sections = [];
+    for (let i = 0; i <= N; i++) {
+      const f = i / N;
+      const t = T0 + f * (T1 - T0);
+      // sin^0.4 rises fast then plateaus: full thickness over the middle 70% of
+      // the sleeve, a short fair-in at each end rather than a lens shape.
+      const grow = 0.0006 + 0.0024 * Math.pow(Math.sin(Math.PI * f), 0.4);
+      const p = full.getPointAt(t);
+      full.getTangentAt(t, T);
+      Nv.crossVectors(up, T).normalize();
+      B.crossVectors(T, Nv).normalize();
+      sections.push(haloProfile(16, grow).map((q) => new THREE.Vector3(
+        p.x + Nv.x * q.x + B.x * q.y,
+        p.y + Nv.y * q.x + B.y * q.y,
+        p.z + Nv.z * q.x + B.z * q.y,
+      )));
+    }
+    const g = loft(sections, { closed: true, caps: true });
+    g.computeVertexNormals();
+    return g;
   });
   const halo = new THREE.Mesh(haloGeo, materials.haloTip);
   halo.castShadow = true;

@@ -55,6 +55,198 @@ const _tmp = new THREE.Vector3();
  */
 const ONBOARD_MODES = new Set(['chase', 'cockpit', 'halo', 'bumper']);
 
+// ---------------------------------------------------------------------------
+// CAR LEVEL OF DETAIL  (the renderer's single biggest cost, measured)
+// ---------------------------------------------------------------------------
+//
+// PROFILE, 1600x900, `grid`, before this existed:
+//   2792 draw calls / 11.18 M triangles per frame, split
+//     971 calls  G-buffer prepass  (postfx: depth + normal + velocity)
+//     986 calls  colour pass
+//     809 calls  four shadow cascades
+//      26 calls  post-process quads
+//   Of the ~980 meshes in a scene pass, **856 were cars** — 82 calls for one
+//   opponent and 154 for the player, because a car is 41 (low) / 81 (high)
+//   separate meshes and every one of them is submitted three times a frame
+//   (prepass, colour, ~2.5 cascades). The environment is only ~120 calls; the
+//   review's diagnosis that "~2800 calls are environment" is simply wrong, and
+//   merging trackside chunks would have reclaimed almost nothing.
+//
+// Per corner a wheel is tyre + sidewall band + rim + brake disc + upright +
+// caliper + duct = 7 meshes, and at 100 m a caliper is six pixels across. This
+// is a level-of-detail problem, not a batching problem: the fix is to stop
+// submitting geometry that lands on less than a pixel.
+//
+// The ladder is expressed in RENDERED PIXELS subtended by the car, never in
+// metres, so it is correct at any resolution and — critically — at any focal
+// length: a car 60 m away fills half the frame through the `tv` long lens and
+// must stay at full detail, while the same car at the same distance in a 62 deg
+// chase view is 110 px and does not.
+//
+// The boundaries are set from the size the DROPPED part reaches, not from the
+// size of the car — at 280 px the car is 54 px per metre, so a brake caliper is
+// 12 px and a rear-wing sponsor is still legible; at 160 px they are 7 px and
+// mush. Verified by A/B capture (`?lod=0`): in `grid`, where the field spans
+// 71..226 px, the two frames are indistinguishable at 4x zoom.
+//
+//   tier 0  >= 280 px   everything
+//   tier 1  160..280    - marbles, sponsor decals, brake disc, upright,
+//                         caliper, brake duct
+//   tier 2   60..160    - sidewall band, glass, rain light, exhaust,
+//                         dark metal, suspension links
+//   tier 3  <  60 px    - cockpit trim, helmet
+//
+// The tyre and the rim face are never dropped: the tyre is a LatheGeometry that
+// runs bead to bead, so it is open at the hub, and hiding the rim would leave a
+// hole you can see the world through.
+const CAR_LOD_PX = [280, 160, 60];
+/** Deadband on the tier boundaries — a car sitting on one must not flicker. */
+const CAR_LOD_HYST = 1.15;
+/** Half the car's diagonal; the sphere the pixel size is measured from. */
+const CAR_LOD_RADIUS = 2.6;
+/**
+ * Slack on the off-frustum cull. A hidden car casts no shadow, so the margin
+ * has to be larger than the furthest a shadow can travel from its caster:
+ * body height / tan(sun elevation), i.e. 5.7 m at 10 deg. 14 m is safe at every
+ * time of day the game uses and still culls the ~16 cars behind a chase camera.
+ */
+const CAR_LOD_MARGIN = 14;
+
+/** Coarsest tier at which each `body:*` bucket still draws. */
+const BODY_LOD = {
+  paint: 3, carbonMatte: 3, carbon: 3,
+  cockpitTrim: 2, helmet: 2,
+  glass: 1, darkMetal: 1, exhaust: 1, rainLight: 1,
+};
+
+/**
+ * Screen-size level of detail and off-frustum culling for the twenty cars.
+ *
+ * Owns nothing but `Object3D.visible`, and only on parts it has resolved by
+ * IDENTITY (`w.tyreMat`, `w.discMat`, `w.marbles`, `w.blurPlane`) or by the
+ * documented `body:<bucket>` names — never by guessing at child order. It does
+ * not touch `castShadow`: an invisible mesh is already skipped by the shadow
+ * pass, and leaving the flags alone means nothing can be left permanently off.
+ *
+ * `wheels.js` owns the marble gate (`pickup > 0.02`) and the wheel blur plane,
+ * so this reproduces the former and never writes the latter.
+ */
+class CarLOD {
+  constructor() {
+    this._tables = new WeakMap();
+    this._frustum = new THREE.Frustum();
+    this._mat = new THREE.Matrix4();
+    this._sphere = new THREE.Sphere(new THREE.Vector3(), CAR_LOD_RADIUS + CAR_LOD_MARGIN);
+    /** Debug read-back, published through `stats()`. */
+    this.tiers = [0, 0, 0, 0];
+    this.offscreen = 0;
+  }
+
+  /** Flat `[mesh, maxTier, ...]` table for one car model. Built once, cached. */
+  _table(model) {
+    let t = this._tables.get(model);
+    if (t) return t;
+    const parts = [];
+    const marbles = [];
+    const add = (o, tier) => { if (o) parts.push(o, tier); };
+
+    for (const child of model.group.children) {
+      const n = child.name || '';
+      if (n.startsWith('body:')) add(child, BODY_LOD[n.slice(5)] ?? 3);
+      else if (n === 'teamDecals') add(child, 0);
+    }
+
+    const set = model.wheels;
+    if (set && set.wheels) {
+      for (const w of set.wheels) {
+        let seenBand = false;
+        for (const o of w.spinGroup.children) {
+          if (!o.isMesh && !o.isInstancedMesh) continue;
+          if (o === w.marbles) { marbles.push(o); continue; }
+          if (o.material === w.tyreMat) continue;            // the tyre always draws
+          if (o.material === w.discMat) { add(o, 0); continue; }
+          if (!seenBand) { seenBand = true; add(o, 1); continue; }   // sidewall band
+          // rim barrel / cover / nut — the wheel face. Never dropped.
+        }
+        for (const o of w.steerPivot.children) {
+          if (!o.isMesh || o === w.blurPlane) continue;
+          add(o, 0);                                          // upright, caliper, duct
+        }
+      }
+      // Suspension linkage: per-link aerofoils (high) or one merged mesh (low).
+      for (const o of set.group.children) if (o.isMesh) add(o, 1);
+    }
+
+    t = { parts, marbles, set };
+    this._tables.set(model, t);
+    return t;
+  }
+
+  /**
+   * @param {Array} cars      `field.cars`
+   * @param {THREE.PerspectiveCamera} camera  matrices must already be current
+   * @param {number} heightPx viewport height in CSS pixels
+   * @param {boolean} enabled `?lod=0` turns the whole thing off for A/B work
+   */
+  update(cars, camera, heightPx, enabled = true) {
+    this.tiers[0] = this.tiers[1] = this.tiers[2] = this.tiers[3] = 0;
+    this.offscreen = 0;
+    // Pixels a 1 m object subtends at 1 m distance.
+    const pxPerM = heightPx / (2 * Math.tan(camera.fov * Math.PI / 360));
+    this._frustum.setFromProjectionMatrix(
+      this._mat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    );
+
+    for (const car of cars) {
+      const model = car.model;
+      const group = model.group;
+      this._sphere.center.copy(group.position);
+      if (enabled && !this._frustum.intersectsSphere(this._sphere)) {
+        group.visible = false;
+        this.offscreen++;
+        continue;
+      }
+      group.visible = true;
+
+      const table = this._table(model);
+      let tier = 0;
+      if (enabled) {
+        const dist = Math.max(1e-3, group.position.distanceTo(camera.position));
+        const px = 2 * CAR_LOD_RADIUS * pxPerM / dist;
+        const cur = model.__lodTier ?? 0;
+        tier = px >= CAR_LOD_PX[0] ? 0 : px >= CAR_LOD_PX[1] ? 1 : px >= CAR_LOD_PX[2] ? 2 : 3;
+        if (tier > cur && px > CAR_LOD_PX[cur] / CAR_LOD_HYST) tier = cur;
+        else if (tier < cur && px < CAR_LOD_PX[tier] * CAR_LOD_HYST) tier = cur;
+      }
+      model.__lodTier = tier;
+      this.tiers[tier]++;
+
+      const parts = table.parts;
+      for (let i = 0; i < parts.length; i += 2) parts[i].visible = tier <= parts[i + 1];
+      const pickup = table.set ? table.set.pickup > 0.02 : false;
+      for (const m of table.marbles) m.visible = tier === 0 && pickup;
+    }
+  }
+
+  /**
+   * Put every car back to full detail. `renderer.compile()` walks the scene with
+   * `traverseVisible`, so a shader whose mesh happens to be LOD'd out at settle
+   * time never gets compiled and hitches later, when the car closes on the
+   * camera. `settle()` calls this first.
+   */
+  forceFull(cars) {
+    for (const car of cars) {
+      const table = this._table(car.model);
+      car.model.group.visible = true;
+      car.model.__lodTier = 0;
+      const parts = table.parts;
+      for (let i = 0; i < parts.length; i += 2) parts[i].visible = true;
+      const pickup = table.set ? table.set.pickup > 0.02 : false;
+      for (const m of table.marbles) m.visible = pickup;
+    }
+  }
+}
+
 export class Engine {
   constructor(container, opts = {}) {
     this.container = container;
@@ -67,7 +259,14 @@ export class Engine {
     this.lastTime = 0;
     this.captureShot = null;
 
-    this.stats = { fps: 0, drawCalls: 0, triangles: 0, simMs: 0, renderMs: 0 };
+    this.stats = {
+      fps: 0, drawCalls: 0, triangles: 0, simMs: 0, renderMs: 0,
+      /** Cars in each LOD tier, and cars culled off-frustum. Additive. */
+      carLod: [0, 0, 0, 0], carsOffscreen: 0,
+    };
+    /** Screen-size car LOD. `?lod=0` disables it for A/B measurement. */
+    this.carLod = new CarLOD();
+    this.lodEnabled = true;
     this._fpsSamples = [];
     /** Previous frame's camera position — the motion-blur / TAA cut detector. */
     this._prevCamPos = new THREE.Vector3();
@@ -259,6 +458,9 @@ export class Engine {
     if (q.has('env')) this.lighting.setEnvironmentIntensity(num('env', 1));
     if (q.has('exposure')) this.renderer.toneMappingExposure = num('exposure', 0.95);
     if (q.has('fog') && q.get('fog') === '0') this.scene.fog = null;
+    // `?lod=0` — every car at full detail, no off-frustum culling. This is the
+    // A/B switch the draw-call numbers in the CarLOD header were measured with.
+    if (q.get('lod') === '0') this.lodEnabled = false;
     // `?weather=heavyRain` — pins the weather state for the live game AND for
     // every capture shot (see `capture()`), so the wet look can be reviewed.
     if (q.has('weather')) {
@@ -413,6 +615,17 @@ export class Engine {
     // the cascades are a frame behind the camera they belong to.
     this.camera.updateMatrixWorld(true);
 
+    // CAR LOD — the largest single item in the frame budget (see CarLOD above).
+    // It has to run AFTER the camera is final (the tier is a pixel size, and
+    // `_applyShotCamera` may have just replaced the rig pose) and BEFORE the
+    // shadow cascades are fitted, so a car culled off-frustum is also gone from
+    // the four cascade passes it was costing ~33 draw calls in.
+    this.carLod.update(
+      this.field.cars, this.camera,
+      this.renderer.domElement.height / this.renderer.getPixelRatio(),
+      this.lodEnabled
+    );
+
     this.lighting.update(dt, player.position);
 
     // --- camera motion --------------------------------------------------------
@@ -501,6 +714,10 @@ export class Engine {
     this.stats.drawCalls = this.renderer.info.render.calls;
     this.stats.triangles = this.renderer.info.render.triangles;
     this.stats.renderMs = performance.now() - t0;
+    const t = this.carLod.tiers;
+    this.stats.carLod[0] = t[0]; this.stats.carLod[1] = t[1];
+    this.stats.carLod[2] = t[2]; this.stats.carLod[3] = t[3];
+    this.stats.carsOffscreen = this.carLod.offscreen;
   }
 
   // -- main loop -----------------------------------------------------------
@@ -577,6 +794,8 @@ export class Engine {
   /** Await pending PMREM work and force shader compilation. */
   async settle() {
     this.lighting.refreshEnvironment();
+    // Full detail while compiling: `compile()` uses `traverseVisible`.
+    this.carLod.forceFull(this.field.cars);
     try {
       await this.renderer.compileAsync(this.scene, this.camera);
     } catch {

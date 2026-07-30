@@ -10,7 +10,7 @@
  *   2  SCENE         HDR linear colour (jittered projection when TAA is on)
  *   3  GTAO          horizon-search AO, fed from the prepass (no second geo pass)
  *   4  RESOLVE       AO modulation + temporal AA (reprojection + variance clip)
- *   5  DOF           thin-lens CoC, half-res golden-angle bokeh
+ *   5  DOF           thin-lens CoC + always-on far-field defocus, half-res bokeh
  *   6  MOTION BLUR   tile-max / neighbour-max + McGuire reconstruction filter
  *   7  BLOOM         karis-averaged threshold, 6-mip down/up (Jimenez) chain
  *   8  COMPOSITE     barrel + CA, lens flare/dirt, exposure, ACES, LUT -> sRGB
@@ -250,14 +250,37 @@ const COC_FRAG = /* glsl */ `
   uniform float uFocal;       // metres
   uniform float uFStop;
   uniform float uMaxCoC;      // pixels, full-res
+  uniform float uThinLens;    // 0 = the aperture is closed (far-field pass only)
+  uniform float uFarCoC;      // pixels of defocus the deep distance always gets
+  uniform float uFarStart;    // metres
+  uniform float uFarEnd;      // metres
+  uniform float uNearGuard;   // metres; nothing closer than this ever defocuses
   varying vec2 vUv;
   ${DEPTH_GLSL}
 
+  /**
+   * FAR-FIELD DEFOCUS IS ALWAYS ON; the thin lens is not.
+   *
+   * With the aperture shut (the onboard modes) a grandstand roof 400 m out and a
+   * city skyline behind it resolved as crisply as a wing endplate 6 m away, so
+   * aerial haze was carrying the whole depth cue on its own. uFarCoC gives the
+   * deep field a couple of pixels of defocus, ramped over uFarStart..uFarEnd,
+   * which is what a long-ish lens focused on the car actually does — and it costs
+   * nothing in the near field, where the CoC stays zero.
+   *
+   * uNearGuard is the cockpit fix: the halo hoop sits ~0.3 m from the lens, so
+   * with the focal plane at the rig's subject distance it was the softest thing
+   * in frame. Anything nearer than the guard is defined to be in focus.
+   */
   float coc( float z ) {
+    if ( z < uNearGuard ) return 0.0;
     // Signed circle of confusion in pixels; negative = in front of focus.
     float s = uFocus;
     float c = ( uFocal * uFocal * ( z - s ) ) / ( z * uFStop * max( s - uFocal, 1e-4 ) );
-    return clamp( c / 0.024 * ( 1.0 / uTexel.y ) * 0.5, -uMaxCoC, uMaxCoC );
+    float px = uThinLens * clamp( c / 0.024 * ( 1.0 / uTexel.y ) * 0.5, -uMaxCoC, uMaxCoC );
+    float far = uFarCoC * smoothstep( uFarStart, uFarEnd, z );
+    // Only ever deepens the FAR side; a near-field (negative) CoC is untouched.
+    return ( px >= 0.0 ) ? min( max( px, far ), uMaxCoC ) : px;
   }
 
   void main() {
@@ -293,11 +316,17 @@ const BOKEH_FRAG = /* glsl */ `
     float radius = abs( coc ) * uMaxCoC;
     if ( radius < 0.6 ) { gl_FragColor = centre; return; }
 
+    // Tap count follows the radius. The far-field-only pass (always on, every
+    // camera mode) asks for ~1.3 px of half-res blur, and spending 28 golden
+    // angle taps on that is pure waste; a hero bokeh at 8 px still gets all 28.
+    int taps = int( clamp( radius * 3.5, 6.0, float( TAPS ) ) );
+
     vec3 sum = centre.rgb;
     float wsum = 1.0;
     const float GA = 2.39996323;
     for ( int i = 0; i < TAPS; i++ ) {
-      float t = ( float( i ) + 0.5 ) / float( TAPS );
+      if ( i >= taps ) break;
+      float t = ( float( i ) + 0.5 ) / float( taps );
       float r = sqrt( t );
       float a = float( i ) * GA;
       vec2 o = vec2( cos( a ), sin( a ) ) * r * radius;
@@ -378,15 +407,21 @@ const MOTION_BLUR_FRAG = /* glsl */ `
   uniform sampler2D tNeighbour;
   uniform vec2  uResolution;
   uniform vec2  uTexel;
-  uniform float uScale;       // shutter
-  uniform float uMaxPixels;
-  uniform float uRadial;      // extra speed smear at the frame edge
+  uniform float uScale;         // shutter (fraction of the frame the shutter is open)
+  uniform float uMaxPixelsFrac; // geometry smear ceiling as a FRACTION of frame height
+  uniform float uNearFactor;    // ceiling multiplier inside uGradeNear metres
+  uniform float uFarFactor;     // ceiling multiplier beyond uGradeFar metres
+  uniform float uGradeNear;
+  uniform float uGradeFar;
+  uniform float uRadialMaxFrac; // vanishing-point smear ceiling, fraction of height
+  uniform float uRadialFarFactor; // that ceiling's multiplier in the deep field
+  uniform float uRadial;        // extra speed smear at the frame edge
   uniform vec2  uRadialCentre;
   uniform float uJitter;
   varying vec2 vUv;
   ${DEPTH_GLSL}
 
-  #define TAPS 15
+  #define TAPS 24
   const float SOFT_Z = 0.6;   // metres of depth "thickness" for the comparison
 
   float coneWeight( float dist, float len ) { return clamp( 1.0 - dist / max( len, 1e-4 ), 0.0, 1.0 ); }
@@ -395,37 +430,64 @@ const MOTION_BLUR_FRAG = /* glsl */ `
   }
   float softDepth( float za, float zb ) { return clamp( 1.0 - ( za - zb ) / SOFT_Z, 0.0, 1.0 ); }
 
-  vec2 clampVel( vec2 v ) {
+  /**
+   * THE SMEAR CEILING IS DEPTH-GRADED, AND RELATIVE TO THE FRAME.
+   *
+   * A global ceiling in absolute pixels cannot be right: it has to be large
+   * enough that the tarmac two metres under the front wing dissolves (that
+   * dissolve IS the sensation of 340 km/h) and small enough that the horizon
+   * stays readable. Those are the same number only if you grade by distance.
+   * Near field gets the full fraction of frame height, the far field 18% of it,
+   * so the ceiling is also resolution independent.
+   */
+  float maxPxAt( float z ) {
+    float k = mix( uNearFactor, uFarFactor, smoothstep( uGradeNear, uGradeFar, z ) );
+    return uMaxPixelsFrac * uResolution.y * k;
+  }
+
+  /** Clamp a uv-space velocity to maxPx screen pixels, returning uv. */
+  vec2 clampVel( vec2 v, float maxPx ) {
     vec2 px = v * uResolution;
     float l = length( px );
-    if ( l > uMaxPixels ) px *= uMaxPixels / l;
+    if ( l > maxPx ) px *= maxPx / l;
     return px / uResolution;
+  }
+
+  /**
+   * Vanishing-point zoom, clamped against its OWN ceiling.
+   *
+   * This used to be summed into the geometry velocity and then re-clamped
+   * against the geometry ceiling, which made it mathematically zero everywhere
+   * the geometry was already at the cap — i.e. across the entire ground plane at
+   * racing speed, which is the only place it was wanted. It is a pure screen
+   * space zoom whose magnitude grows with |uv - centre|, so it cannot streak the
+   * frame centre and does not need the geometry ceiling.
+   */
+  vec2 radialAt( vec2 uv, float z ) {
+    vec2 toC = uv - uRadialCentre;
+    vec2 r = toC * uRadial * smoothstep( 0.05, 0.9, length( toC ) );
+    // Optical flow from pure forward translation falls off as 1/z, so the zoom
+    // is graded by depth as well. Ungraded it put 20 px of smear on a cumulus
+    // 40 km away, which no onboard camera has ever done.
+    float k = mix( 1.0, uRadialFarFactor, smoothstep( uGradeNear, uGradeFar, z ) );
+    return clampVel( r, uRadialMaxFrac * uResolution.y * k );
   }
 
   void main() {
     vec3 centre = texture( tDiffuse, vUv ).rgb;
-    vec2 vn = clampVel( texture( tNeighbour, vUv ).xy * uScale );
+    float zC = linearDepth( vUv );
+    float maxC = maxPxAt( zC );
+
+    vec2 rad = radialAt( vUv, zC );
+    vec2 vn = clampVel( texture( tNeighbour, vUv ).xy * uScale, maxC ) + rad;
     float lenN = length( vn * uResolution );
 
-    if ( lenN < 1.2 && uRadial < 0.0005 ) { gl_FragColor = vec4( centre, 1.0 ); return; }
-
-    vec2 vc = clampVel( texture( tVelocity, vUv ).xy * uScale );
-    // Radial component: a small amount of vanishing-point smear reads as speed
-    // even when the geometry velocity is small (cockpit, low-detail distance).
-    vec2 toC = vUv - uRadialCentre;
-    vec2 radial = toC * uRadial * smoothstep( 0.05, 0.9, length( toC ) );
-    // Re-clamp AFTER the radial term: without this the vanishing-point smear
-    // stacks on top of an already-maxed geometry velocity and the tarmac at the
-    // bottom of a chase frame turns into unreadable streaks.
-    vc = clampVel( vc + radial );
-    vn = clampVel( vn + radial );
-
-    float lenC = length( vc * uResolution );
-    lenN = length( vn * uResolution );
     if ( lenN < 1.2 ) { gl_FragColor = vec4( centre, 1.0 ); return; }
+
+    vec2 vc = clampVel( texture( tVelocity, vUv ).xy * uScale, maxC ) + rad;
+    float lenC = length( vc * uResolution );
     if ( lenC < 0.5 ) { vc = vn * ( 0.5 / max( lenN, 1e-4 ) ); lenC = 0.5; }
 
-    float zC = linearDepth( vUv );
     float jitter = ( fract( sin( dot( vUv, vec2( 12.9898, 78.233 ) ) + uJitter ) * 43758.5453 ) - 0.5 );
 
     vec3 sum = centre * ( 1.0 / max( lenC, 1.0 ) );
@@ -437,14 +499,22 @@ const MOTION_BLUR_FRAG = /* glsl */ `
       vec2 v = ( i % 2 == 0 ) ? vn : vc;
       vec2 suv = vUv + v * t * 0.5;
       float zS = linearDepth( suv );
-      vec2 vS = clampVel( texture( tVelocity, suv ).xy * uScale );
+      vec2 vS = clampVel( texture( tVelocity, suv ).xy * uScale, maxPxAt( zS ) ) + radialAt( suv, zS );
       float lenS = length( vS * uResolution );
       float dist = abs( t ) * 0.5 * length( v * uResolution );
 
-      float fg = softDepth( zC, zS );          // sample is in front of us
-      float bg = softDepth( zS, zC );          // we are in front of the sample
-      float w = fg * coneWeight( dist, lenS )
-              + bg * coneWeight( dist, lenC )
+      // McGuire 2012 classification. softDepth(a, b) is ~1 when a is CLOSER
+      // than b, so the sample-in-front term must be weighted by the SAMPLE's
+      // velocity and the sample-behind term by OURS. These two were swapped,
+      // which is why a chase-locked car and a 30 cm halo hoop came out soft:
+      // a fast, far background was being smeared forward over near static
+      // geometry at full cone weight. With the pairing right, a static
+      // foreground pixel scores zero on every tap and stays pin sharp while
+      // the ground it sits against dissolves.
+      float front = softDepth( zS, zC );        // the sample is in front of us
+      float behind = softDepth( zC, zS );       // we are in front of the sample
+      float w = front * coneWeight( dist, lenS )
+              + behind * coneWeight( dist, lenC )
               + cylinderWeight( dist, lenS ) * cylinderWeight( dist, lenC ) * 2.0;
 
       sum += texture( tDiffuse, suv ).rgb * w;
@@ -750,14 +820,24 @@ const FINISH_FRAG = /* glsl */ `
  */
 export function makeLookLUT(size = 32, o = {}) {
   const {
-    contrast = 1.14,
-    pivot = 0.42,
-    shadowTint = [-0.016, -0.002, 0.030],
-    highlightTint = [0.030, 0.010, -0.024],
-    saturation = 1.10,
-    lift = 0.006,
-    toe = 0.10,
-    shoulder = 0.12,
+    contrast = 1.22,
+    pivot = 0.40,
+    shadowTint = [-0.020, -0.004, 0.034],
+    highlightTint = [0.034, 0.011, -0.028],
+    saturation = 1.24,
+    // LIFT IS ZERO ON PURPOSE. A positive lift plus the aerial-perspective fog
+    // put the 1st-percentile luminance at 0.065 with 0.18% of pixels genuinely
+    // black, i.e. nothing in the frame was darker than 10% grey and the image had
+    // no dark anchor at all. ACES already owns the toe; the grade must not raise
+    // it a second time.
+    lift = 0.0,
+    toe = 0.20,
+    shoulder = 0.10,
+    // How hard saturation rolls off in the highlights. It exists so the sun disc
+    // stays white; at 0.45/^4 it was also draining twenty liveries in full
+    // sunlight, which is most of a 0.21 mean-saturation frame.
+    highlightDesat = 0.30,
+    highlightDesatPower = 6.0,
   } = o;
   const data = new Uint8Array(size * size * size * 4);
   let i = 0;
@@ -782,7 +862,8 @@ export function makeLookLUT(size = 32, o = {}) {
         bl += shadowTint[2] * sw + highlightTint[2] * hw + lift * sw;
         const l2 = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
         // Saturation rolls off in the far highlights so the sun stays white.
-        const sat = saturation * (1 - 0.45 * Math.pow(THREE.MathUtils.clamp(l2, 0, 1), 4));
+        const sat = saturation
+          * (1 - highlightDesat * Math.pow(THREE.MathUtils.clamp(l2, 0, 1), highlightDesatPower));
         r = l2 + (r - l2) * sat;
         g = l2 + (g - l2) * sat;
         bl = l2 + (bl - l2) * sat;
@@ -865,10 +946,10 @@ for (let i = 1; i <= 8; i++) JITTER.push([halton(i, 2) - 0.5, halton(i, 3) - 0.5
 
 /** Quality tiers. Each one is a full override of the cost-bearing knobs. */
 export const QUALITY_TIERS = {
-  ultra: { aoSamples: 16, bloomLevels: 6, taa: true, smaa: true, motionBlur: true },
-  high: { aoSamples: 12, bloomLevels: 5, taa: true, smaa: true, motionBlur: true },
-  medium: { aoSamples: 8, bloomLevels: 5, taa: true, smaa: false, motionBlur: true },
-  low: { aoSamples: 0, bloomLevels: 4, taa: false, smaa: true, motionBlur: false },
+  ultra: { aoSamples: 16, bloomLevels: 6, taa: true, smaa: true, motionBlur: true, farDof: true },
+  high: { aoSamples: 12, bloomLevels: 5, taa: true, smaa: true, motionBlur: true, farDof: true },
+  medium: { aoSamples: 8, bloomLevels: 5, taa: true, smaa: false, motionBlur: true, farDof: true },
+  low: { aoSamples: 0, bloomLevels: 4, taa: false, smaa: true, motionBlur: false, farDof: false },
 };
 
 const _m4a = new THREE.Matrix4();
@@ -906,11 +987,36 @@ export class PostFX {
         threshold: 1.25, knee: 0.55, clamp: 6.0, scatter: 0.70, dirt: 0.10,
       },
       ao: { enabled: true, intensity: 0.85, radius: 0.9, samples: 16, thickness: 0.55, distanceFallOff: 0.9 },
-      dof: { enabled: false, focus: 12, aperture: 0.0006, maxblur: 0.006, bokehScale: 1 },
-      // A 1/60 s frame at 70 m/s puts hundreds of pixels of ground velocity on
-      // screen. `maxPixels` is what keeps the tarmac legible: ~14 px of sweep
-      // reads as speed, 40 px reads as a smeared mess.
-      motionBlur: { enabled: true, strength: 0, maxStrength: 0.0075, shutter: 0.42, maxPixels: 14 },
+      // `farField` runs even when the thin lens is off — see COC_FRAG. `coc` is
+      // in full-res pixels at/after `end` metres; `nearGuard` forces anything
+      // closer than that many metres to be in focus (the cockpit halo).
+      dof: {
+        enabled: false, focus: 12, aperture: 0.0006, maxblur: 0.006, bokehScale: 1,
+        nearGuard: 0.65,
+        farField: { enabled: true, coc: 2.6, start: 55, end: 420 },
+      },
+      // THE SMEAR CEILING IS A FRACTION OF FRAME HEIGHT, GRADED BY DEPTH.
+      //
+      // A 1/60 s frame at 95 m/s puts several hundred pixels of ground velocity
+      // on screen. The old global 14 px ceiling threw away ~95% of it, so a
+      // 343 km/h frame was pin sharp from the front wing to the skyline; it was
+      // also in absolute pixels, so the relative smear shrank with resolution.
+      //   maxPixelsFrac  near-field ceiling, x frame height (0.055 -> 50 px @900)
+      //   nearFactor/farFactor + gradeNear/gradeFar  the depth grade: full
+      //     ceiling inside 4 m, 18% of it past 40 m, so the horizon stays under
+      //     10 px and readable while the tarmac under the wing dissolves.
+      //   radialMaxFrac  the vanishing-point zoom's OWN ceiling (it is clamped
+      //     separately from the geometry term; see radialAt()).
+      //   shutterTrim    postfx-side calibration on the shutter angle `engine.js`
+      //     authors per camera mode (0.42 onboard -> 0.50 exposed).
+      motionBlur: {
+        enabled: true, strength: 0, maxStrength: 0.050,
+        shutter: 0.50, shutterTrim: 1.19,
+        maxPixelsFrac: 0.055, nearFactor: 1.0, farFactor: 0.18,
+        gradeNear: 4.0, gradeFar: 40.0,
+        radialMaxFrac: 0.020, radialFarFactor: 0.32,
+        maxPixels: 13,   // legacy absolute hint; see setShutter()
+      },
       taa: { enabled: true, blend: 0.90, jitter: 1.0, clampScale: 1.25 },
       aberration: 0.005,
       distortion: 0.022,
@@ -919,10 +1025,15 @@ export class PostFX {
       sharpen: 0.55,
       flare: 0.32,
       lutMix: 1.0,
-      saturation: 1.0,
+      saturation: 1.10,
       exposureTrim: 1.0,
       smaa: true,
-      cdl: { slope: [1.0, 1.0, 1.005], offset: [-0.004, -0.002, 0.004], power: [1.02, 1.0, 0.99] },
+      // ASC CDL on scene-referred linear, pre tone map. The negative offset is
+      // THE black anchor: it is the only lever in this file that can put the
+      // bottom of the histogram back on zero once the fog has lifted the toe.
+      // Slope stays within a couple of percent of unity — this is a contrast
+      // move, not an exposure move, and exposure has exactly one owner.
+      cdl: { slope: [1.02, 1.015, 1.025], offset: [-0.0085, -0.0075, -0.0035], power: [1.04, 1.02, 0.99] },
       highlightRolloff: 0.35,
     };
     this.quality = 'ultra';
@@ -992,7 +1103,11 @@ export class PostFX {
     this.cocRT = this._hdrTarget(hw, hh);
     this.bokehRT = this._hdrTarget(hw, hh);
 
-    this.tile = 24;
+    // Tile size must cover the longest smear the reconstruction filter can walk.
+    // The near-field ceiling is 0.055 * height (59 px at 1080p) plus up to
+    // 0.022 * height of radial zoom, and the filter samples +/- half of that, so
+    // it reaches ~41 px. Neighbour-max extends a tile by +/-1, i.e. 1.5 * tile.
+    this.tile = 32;
     const tw = Math.max(1, Math.ceil(w / this.tile)), th = Math.max(1, Math.ceil(h / this.tile));
     this.tileRTx = this._hdrTarget(tw, h, THREE.NearestFilter);
     this.tileRT = this._hdrTarget(tw, th, THREE.NearestFilter);
@@ -1055,7 +1170,9 @@ export class PostFX {
       uNear: { value: 0.25 }, uFar: { value: 6000 },
       uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
       uFocus: { value: 12 }, uFocal: { value: 0.045 }, uFStop: { value: 2.8 },
-      uMaxCoC: { value: 16 },
+      uMaxCoC: { value: 16 }, uThinLens: { value: 0 },
+      uFarCoC: { value: 2.6 }, uFarStart: { value: 55 }, uFarEnd: { value: 420 },
+      uNearGuard: { value: 0.65 },
     });
     this.bokehMat = mat(BOKEH_FRAG, {
       tDiffuse: { value: this.cocRT.texture },
@@ -1083,7 +1200,10 @@ export class PostFX {
       uNear: { value: 0.25 }, uFar: { value: 6000 },
       uResolution: { value: new THREE.Vector2(w, h) },
       uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
-      uScale: { value: 0.62 }, uMaxPixels: { value: 42 },
+      uScale: { value: 0.60 }, uMaxPixelsFrac: { value: 0.055 },
+      uNearFactor: { value: 1.0 }, uFarFactor: { value: 0.18 },
+      uGradeNear: { value: 4.0 }, uGradeFar: { value: 40.0 },
+      uRadialMaxFrac: { value: 0.020 }, uRadialFarFactor: { value: 0.32 },
       uRadial: { value: 0 }, uRadialCentre: { value: new THREE.Vector2(0.5, 0.5) },
       uJitter: { value: 0 },
     });
@@ -1163,6 +1283,7 @@ export class PostFX {
     this.settings.taa.enabled = t.taa;
     this.settings.smaa = t.smaa;
     this.settings.motionBlur.enabled = t.motionBlur;
+    if (this.settings.dof.farField) this.settings.dof.farField.enabled = t.farDof !== false;
     this.bloomLevels = Math.min(this.bloomRT.length, t.bloomLevels);
     this._enabled.taa = t.taa;
     this._enabled.smaa = t.smaa;
@@ -1231,10 +1352,17 @@ export class PostFX {
     this._updateDof();
 
     // Motion blur.
-    this.motionMat.uniforms.uScale.value = s.motionBlur.shutter;
-    this.motionMat.uniforms.uMaxPixels.value = s.motionBlur.maxPixels;
-    this.motionMat.uniforms.uRadial.value =
-      s.motionBlur.enabled ? s.motionBlur.strength : 0;
+    const mb = s.motionBlur;
+    const m = this.motionMat.uniforms;
+    m.uScale.value = mb.shutter * (mb.shutterTrim ?? 1);
+    m.uMaxPixelsFrac.value = mb.maxPixelsFrac ?? 0.055;
+    m.uNearFactor.value = mb.nearFactor ?? 1.0;
+    m.uFarFactor.value = mb.farFactor ?? 0.18;
+    m.uGradeNear.value = mb.gradeNear ?? 4.0;
+    m.uGradeFar.value = mb.gradeFar ?? 40.0;
+    m.uRadialMaxFrac.value = mb.radialMaxFrac ?? 0.020;
+    m.uRadialFarFactor.value = mb.radialFarFactor ?? 0.32;
+    m.uRadial.value = mb.enabled ? mb.strength : 0;
 
     // TAA.
     this.resolveMat.uniforms.uBlend.value =
@@ -1271,15 +1399,32 @@ export class PostFX {
    */
   _updateDof() {
     const s = this.settings.dof;
+    const u = this.cocMat.uniforms;
     const fov = THREE.MathUtils.degToRad(this.camera.fov ?? 50);
-    this.cocMat.uniforms.uFocus.value = Math.max(0.2, s.focus);
-    this.cocMat.uniforms.uFocal.value = 0.012 / Math.tan(fov * 0.5);
-    this.cocMat.uniforms.uFStop.value = THREE.MathUtils.clamp(0.0038 / Math.max(s.aperture, 1e-5), 1.0, 22);
-    const maxCoC = THREE.MathUtils.clamp(
+    const ff = s.farField ?? {};
+    const thin = !!(s.enabled && this._enabled.dof);
+    const farOn = ff.enabled !== false && this._enabled.dof;
+    const farCoC = farOn ? Math.max(0, ff.coc ?? 2.6) : 0;
+
+    u.uFocus.value = Math.max(0.2, s.focus);
+    u.uFocal.value = 0.012 / Math.tan(fov * 0.5);
+    u.uFStop.value = THREE.MathUtils.clamp(0.0038 / Math.max(s.aperture, 1e-5), 1.0, 22);
+    u.uThinLens.value = thin ? 1 : 0;
+    u.uFarCoC.value = farCoC;
+    u.uFarStart.value = ff.start ?? 55;
+    u.uFarEnd.value = Math.max((ff.start ?? 55) + 1, ff.end ?? 420);
+    u.uNearGuard.value = Math.max(0, s.nearGuard ?? 0.65);
+
+    // With the aperture shut the only thing in the buffer is the far-field term,
+    // so the CoC range must shrink to it or the whole pass quantises to nothing.
+    let maxCoC = THREE.MathUtils.clamp(
       (s.maxblur ?? 0.008) * this.height * 2.4 * (s.bokehScale ?? 1), 4, this.height * 0.06);
-    this.cocMat.uniforms.uMaxCoC.value = maxCoC;
+    if (!thin) maxCoC = Math.max(4, farCoC * 1.35);
+    u.uMaxCoC.value = maxCoC;
     this.bokehMat.uniforms.uMaxCoC.value = maxCoC * 0.5;
     this.dofCompMat.uniforms.uMaxCoC.value = maxCoC;
+    // The stage runs if EITHER lens is contributing.
+    this._dofActive = thin || (farOn && farCoC > 0.05);
   }
 
   /** Speed-driven radial blur on top of the velocity buffer. `t` is 0..1. */
@@ -1303,16 +1448,28 @@ export class PostFX {
    * crisp; an onboard camera reads far better with a long one. Calling this per
    * frame is cheap — two uniform writes.
    *
+   * THE CEILING IS NO LONGER IN ABSOLUTE PIXELS. `maxPixels` is accepted as a
+   * legacy hint and divided by `LEGACY_PX_REF` into a fraction of frame height,
+   * which is the quantity the shader actually clamps against. A value below 1 is
+   * taken as that fraction directly. The reference is set so the two hints
+   * `engine.js` sends — 13 px onboard, 5 px broadcast — land on 0.054 and 0.021
+   * of frame height, i.e. ~49 px and ~19 px of NEAR-field ceiling at 900p, with
+   * the depth grade in `maxPxAt()` taking the far field down to 18% of that.
+   *
    * @param {number} shutter fraction of the frame the shutter is open
-   * @param {number} [maxPixels] smear ceiling in pixels
+   * @param {number} [maxPixels] smear ceiling: <1 = fraction of frame height,
+   *                             >=1 = legacy absolute pixels
    */
   setShutter(shutter, maxPixels) {
     const s = this.settings.motionBlur;
     s.shutter = shutter;
-    this.motionMat.uniforms.uScale.value = shutter;
+    this.motionMat.uniforms.uScale.value = shutter * (s.shutterTrim ?? 1);
     if (maxPixels !== undefined) {
+      const LEGACY_PX_REF = 240;
       s.maxPixels = maxPixels;
-      this.motionMat.uniforms.uMaxPixels.value = maxPixels;
+      s.maxPixelsFrac = THREE.MathUtils.clamp(
+        maxPixels < 1 ? maxPixels : maxPixels / LEGACY_PX_REF, 0.004, 0.10);
+      this.motionMat.uniforms.uMaxPixelsFrac.value = s.maxPixelsFrac;
     }
   }
 
@@ -1514,7 +1671,7 @@ export class PostFX {
     let src = histWrite;
 
     // --- 5. depth of field --------------------------------------------------
-    if (s.dof.enabled && this._enabled.dof) {
+    if (this._dofActive) {
       this.cocMat.uniforms.tDiffuse.value = src.texture;
       this._blit(this.cocMat, this.cocRT);
       this._blit(this.bokehMat, this.bokehRT);

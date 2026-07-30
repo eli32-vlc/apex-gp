@@ -978,6 +978,15 @@ export class RaceSession {
       st.lapsDone = Math.max(st.lapsDone, 2);
       st.tyreFittedLap = st.lapsDone - 2;
     }
+    // The tower is only ON SCREEN for the `hud` shot, and that is the one shot
+    // whose staging has to survive being read as a timing screen. Every other
+    // shot is composed around the car, so leave its framing alone.
+    if (shot === 'hud') {
+      this._respaceForCapture(shot);
+      // Lap 3 is the lap DRS is enabled — a real race-control call, and what
+      // fills the HUD's one contextual slot in the showcase frame.
+      this._say('DRS ENABLED', 'ALL CARS');
+    }
     // The harness drops the field mid-circuit with no history: rebuild one.
     // Order matters — `seedReferenceTimes` seeds each driver's pace from where
     // they are on the road, so the monotonic distance has to be true first.
@@ -993,6 +1002,105 @@ export class RaceSession {
     }
     this.seedReferenceTimes();
     this._rank();
+  }
+
+  /**
+   * Spread the field the way lap 3 of a grand prix actually looks.
+   *
+   * The capture harness stages the whole field around the player at a fixed 19 m
+   * — about 0.22 s — which produced a timing tower with all nineteen intervals
+   * between +0.16 and +1.82: twenty cars nose to tail eight seconds apart in
+   * total, which is impossible two laps after a standing start and is instantly
+   * recognisable as generated. Nothing about the *timing* code was wrong; the
+   * intervals were a truthful reading of a false grid.
+   *
+   * So respace by TIME, not metres: an interval ladder that grows from ~0.45 s
+   * at the front to ~1.4 s at the back, plus a couple of 2-5 s breaks where the
+   * field has split into groups, is inverted through the reference lap
+   * (`_reference().cum` is time-to-any-point, so a gap in seconds becomes the
+   * right number of metres in a corner and on a straight alike). The player is
+   * never moved — the camera is already framed on them — and the road order the
+   * harness chose is preserved, so the shot keeps its cars-ahead depth.
+   *
+   * Deterministic from the master seed. Capture staging only: in a live race the
+   * spread is whatever the physics and the AI have produced.
+   */
+  _respaceForCapture(shot) {
+    const ref = this._reference();
+    const c = this.circuit;
+    if (!ref || !this.field) return this;
+    const L = c.length;
+    const lapT = ref.lap;
+    const cum = ref.cum;
+    const step = c.step;
+
+    /** Invert `timeAt`: which `s` is a car at, `tt` seconds into its lap? */
+    const sAtTime = (tt) => {
+      let t = tt % lapT;
+      if (t < 0) t += lapT;
+      let lo = 0, hi = cum.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (cum[mid] <= t) lo = mid; else hi = mid;
+      }
+      const span = cum[hi] - cum[lo];
+      return c.wrapS((lo + (span > 1e-9 ? (t - cum[lo]) / span : 0)) * step);
+    };
+
+    // KEEP THE FIELD ON THE ROAD — the same rule the harness uses: offset toward
+    // the centre wherever the racing line already runs near the edge.
+    const lane = (at, side) => {
+      const line = c.racingLineOffset(at);
+      const room = Math.max(0, c.halfWidth - 1.5);
+      const off = side * 1.7 * (Math.abs(line) > room * 0.55 ? -Math.sign(line) * side : 1);
+      return clamp(line + off, -room, room);
+    };
+    const paceAt = (at) => (this.field.profile?.[c.sampleIndex(at)] ?? 60) * 0.97;
+
+    const player = this.state[this.playerIndex];
+    const pS = this.cars[this.playerIndex].vehicle.trackS;
+    const relative = (st) => {
+      let d = this.cars[st.index].vehicle.trackS - pS;
+      if (d > L / 2) d -= L;
+      if (d < -L / 2) d += L;
+      return d;
+    };
+    const list = this.state.filter((st) => !st.out).sort((a, b) => relative(b) - relative(a));
+    const pi = Math.max(0, list.indexOf(player));
+    const n = Math.max(1, list.length - 1);
+
+    const rng = makeRng(hashSeed(`spacing:${shot}:${list.length}`));
+    const iv = [0];
+    for (let i = 1; i < list.length; i++) {
+      let g = 0.45 + 0.95 * (i / n) + (rng() - 0.5) * 0.34;
+      if (rng() < 0.17) g += 2.0 + rng() * 2.8;     // the field breaks into groups
+      iv.push(Math.max(0.30, g));
+    }
+    // The player is in a fight, because that is the only reason the camera is
+    // there: the car ahead sits inside the 1 s DRS window (which is what makes
+    // the player's own DRS pill legitimate) and the car behind is on the tail.
+    if (pi > 0) iv[pi] = 0.42;
+    if (pi + 1 < iv.length) iv[pi + 1] = 0.58;
+    const cumGap = [0];
+    for (let i = 1; i < list.length; i++) cumGap.push(cumGap[i - 1] + iv[i]);
+
+    const tPlayer = ref.timeAt(pS);
+    for (let i = 0; i < list.length; i++) {
+      const st = list[i];
+      if (st === player) continue;
+      const tt = tPlayer + (cumGap[pi] - cumGap[i]);
+      const at = sAtTime(tt);
+      // A car whose lap time ran past the line is on the NEXT lap; one that ran
+      // back past it is on the previous. `progress` is rebuilt from `lapsDone`
+      // straight after this, so the running order only stays right if both agree.
+      st.lapsDone = Math.max(0, (st.lapsDone ?? 2) + Math.floor(tt / lapT));
+      const car = this.cars[st.index];
+      car.vehicle.reset({ s: at, lateral: lane(at, i % 2 ? 1 : -1), speed: paceAt(at) });
+      st.lastS = at;
+      if (this.field) { car.lastS = at; car.lap = st.lapsDone + 1; car.inPit = false; }
+    }
+    this.field?.syncModels?.();
+    return this;
   }
 
   /**
@@ -2203,6 +2311,23 @@ export class RaceSession {
     const t = this._traceTimeAt(ahead, behind.progress);
     if (isFinite(t)) return Math.max(0, this.time - t);
     const d = ahead.progress - behind.progress;
+    // REFERENCE-LAP FALLBACK. Dividing metres by a speed is wrong by a factor of
+    // two between a hairpin and a straight, and — worse — it is not monotonic in
+    // progress, so a freshly staged field reported the SAME gap for three cars in
+    // a row (each one clamped to the car ahead by the `max` in `_rank`) and their
+    // intervals came out as a literal +0.000. Integrating 1/v along the circuit
+    // is the honest conversion and telescopes correctly.
+    const ref = this._reference();
+    const L = this.circuit.length;
+    if (ref && d >= 0) {
+      const sA = this.cars[ahead.index].vehicle.trackS;
+      const sB = this.cars[behind.index].vehicle.trackS;
+      const within = (((sA - sB) % L) + L) % L;
+      const laps = Math.max(0, Math.round((d - within) / L));
+      let dt = ref.timeAt(sA) - ref.timeAt(sB);
+      if (dt < 0) dt += ref.lap;
+      return Math.max(0, dt + laps * ref.lap);
+    }
     const va = this.cars[ahead.index].vehicle.speed;
     const vb = this.cars[behind.index].vehicle.speed;
     return Math.max(0, d / Math.max(22, (va + vb) * 0.5));
@@ -2295,10 +2420,14 @@ export class RaceSession {
    */
   _composeSectors(st) {
     const shown = st.shownSectors, status = st.shownStatus;
+    const held = st.heldSectors ?? (st.heldSectors = [0, 0, 0]);
     for (let i = 0; i < 3; i++) {
       const done = st.currentSectors[i] > 0;
       shown[i] = done ? st.currentSectors[i] : 0;
       status[i] = done ? st.sectorStatus[i] : '';
+      // The PREVIOUS lap's split, published alongside so the timing block can
+      // hold it greyed instead of printing '--.---' for two thirds of every lap.
+      held[i] = st.lastSectors?.[i] > 0 ? st.lastSectors[i] : 0;
     }
   }
 
@@ -2339,9 +2468,14 @@ export class RaceSession {
       lastLapText: formatLapTime(st.lastLap),
       bestLapText: formatLapTime(st.bestLap),
       sectorStatus: st.shownStatus,
-      // Sectors banked on this lap; the ones still to come fall back to last
-      // lap's, exactly as a timing screen holds the previous split.
+      // Sectors banked on this lap; the ones still to come are held from the
+      // previous lap in `prevSectorTimes`, exactly as a timing screen does.
       sectorTimes: st.shownSectors,
+      prevSectorTimes: st.heldSectors,
+      // Laps still to be completed INCLUDING the one in progress. One
+      // definition, published once, so nothing can disagree with `lap/totalLaps`.
+      lapsRemaining: Math.max(0, this.totalLaps - clamp(st.lapsDone + 1, 1, this.totalLaps) + 1),
+      weatherLabel: this.weather?.conditions?.label ?? this.weather?.label ?? null,
       delta,
       deltaText: deltaLive ? formatDelta(delta) : '',
       flag: this.flag,

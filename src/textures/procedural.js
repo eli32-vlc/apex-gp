@@ -41,7 +41,7 @@
  */
 
 import * as THREE from 'three';
-import { fbm, ridged, worley, makeRng, hashSeed, clamp, lerp, smoothstep } from '../core/rng.js';
+import { fbm, worley, makeRng, hashSeed, clamp, lerp, smoothstep } from '../core/rng.js';
 
 // ---------------------------------------------------------------------------
 // Infrastructure
@@ -200,30 +200,53 @@ export function cloneMaps(m) {
 
 /**
  * Race-surface asphalt. 4 m of world per tile.
+ *
+ * THREE THINGS ARE CALIBRATED HERE, NOT ART-DIRECTED — leave them alone unless
+ * you have measured a real surface course.
+ *
+ * 1. AGGREGATE SIZE. `cells` counts chippings across the 4 m tile, so the chip
+ *    pitch is `4 / (143 * coarse)`. The race surface asks for `coarse: 2.1`,
+ *    which lands on 300 cells = 13 mm — an SMA 0/11 surface course. At the old
+ *    48 cells a chip was 4 cm across: gravel, not asphalt, and countable from
+ *    three metres away.
+ * 2. AGGREGATE CONTRAST. A chip is a few percent lighter than the bitumen it
+ *    is bedded in, not twice as light. Most of the read belongs to the normal
+ *    map, so `agg` carries 0.055 of albedo and 0.62 of height.
+ * 3. NORMAL STRENGTH (the `bakeSurface` argument). `normalFromHeight`'s Sobel
+ *    returns `8 * dh/dtexel` in height units, so a PHYSICAL slope needs
+ *    `strength = H * size / (8 * worldSize)` where H is the metres of relief the
+ *    0..1 height field spans. Surface texture depth here is ~4 mm, giving 0.128
+ *    at 1024 px; 0.34 is a deliberate 2.6x exaggeration so the chips still read
+ *    under a flat sky. The old 1.6 was 12x physical, which is why every chip
+ *    shaded like a boulder and the mid-distance boiled.
+ *
+ * No tar seams: isotropic ridged noise makes wandering closed loops, and a
+ * crack seal is a nearly straight line. `track/circuit.js` lays real ones.
  * @param {{size?:number, wear?:number, coarse?:number, key?:string}} o
  */
 export function asphalt(o = {}) {
   const { size = 1024, wear = 0.45, coarse = 1 } = o;
   return cached(o.key ?? `asphalt:${size}:${wear}:${coarse}`, () =>
-    bakeSurface(size, 1.6, 4, (u, v, t) => {
-      // Aggregate: two scales of cellular chipping over a bitumen matrix.
-      const stone = 1 - worley(u, v, Math.round(48 * coarse), 11);
-      const fine = 1 - worley(u * 2 % 1, v * 2 % 1, Math.round(96 * coarse), 23);
+    bakeSurface(size, 0.34 * (size / 1024), 4, (u, v, t) => {
+      const cells = Math.max(8, Math.round(143 * coarse));
+      const stone = 1 - worley(u, v, cells, 11);
+      const fine = 1 - worley((u * 2) % 1, (v * 2) % 1, cells, 23);
       const grit = fbm(u, v, { freq: 160, octaves: 3, seed: 41 });
-      const patch = fbm(u, v, { freq: 3, octaves: 4, seed: 5 });
-      // Tight band: ridged noise peaks along thin ridges, which is what a
-      // repaired tar seam actually looks like. Widen it and it reads as blotches.
-      const seam = smoothstep(0.986, 0.999, ridged(u, v, { freq: 4, octaves: 3, seed: 77 }));
+      // Gentle large-scale value drift. At freq 3 this was a 1.3 m blob that
+      // tiled into a damp-looking mosaic; at freq 1 it is a 4 m tone gradient.
+      const patch = fbm(u, v, { freq: 1, octaves: 3, seed: 5 });
+      // The screed leaves faint streaks ALONG the laying direction, which on the
+      // race surface is the direction of travel (v in the circuit's road UV).
+      const lay = fbm(u, v * 0.09, { freq: 30, octaves: 2, seed: 67 });
 
-      const agg = clamp(stone * 0.75 + fine * 0.35, 0, 1);
-      let l = 0.085 + agg * 0.085 + grit * 0.05 + patch * 0.05;
-      l = lerp(l, l * 1.35, wear * smoothstep(0.4, 0.9, patch)); // sun-bleached patches
-      l = lerp(l, 0.062, seam);                                  // fresh tar seams
+      const agg = clamp(stone * 0.72 + fine * 0.38, 0, 1);
+      let l = 0.092 + agg * 0.055 + grit * 0.032 + patch * 0.030 + (lay - 0.5) * 0.014;
+      l = lerp(l, l * 1.12, wear * smoothstep(0.42, 0.90, patch)); // sun-bleached drift
       t.r = l * 1.02; t.g = l; t.b = l * 1.06;
 
-      t.h = agg * 0.6 + grit * 0.25 + patch * 0.15 - seam * 0.35;
-      t.ao = 1 - (1 - stone) * 0.35 - seam * 0.15;
-      t.rough = clamp(0.94 - agg * 0.18 - wear * 0.06 * patch + seam * -0.25, 0.3, 1);
+      t.h = agg * 0.62 + grit * 0.22 + patch * 0.10 + (lay - 0.5) * 0.06;
+      t.ao = 1 - (1 - stone) * 0.35;
+      t.rough = clamp(0.94 - agg * 0.16 - wear * 0.05 * patch, 0.55, 1);
       t.metal = 0;
     })
   );
@@ -350,48 +373,80 @@ export function gravel(o = {}) {
   );
 }
 
-/** Painted track line — worn white paint over asphalt. 2 m tile, U across. */
+/**
+ * Painted track line — worn white paint over asphalt. 2 m tile, U ACROSS the
+ * stripe (so u = 0 and u = 1 are the two paint edges).
+ *
+ * Track paint is sprayed onto open-textured asphalt, so it never has a clean
+ * edge: the last 1–2 cm is a broken fringe where the bead only caught the tops
+ * of the chippings, and dirt collects in that fringe. `edgeDirt` renders that,
+ * and it is what stops an edge line reading as vinyl tape.
+ */
 export function paintedLine(o = {}) {
-  const { size = 256, colour = [0.92, 0.92, 0.90], wear = 0.35 } = o;
-  return cached(o.key ?? `line:${size}:${colour.join()}:${wear}`, () =>
+  const { size = 256, colour = [0.92, 0.92, 0.90], wear = 0.35, edgeDirt = 1 } = o;
+  return cached(o.key ?? `line:${size}:${colour.join()}:${wear}:${edgeDirt}`, () =>
     bakeSurface(size, 0.8, 2, (u, v, t) => {
       const chip = fbm(u, v, { freq: 40, octaves: 4, seed: 137 });
       const grit = fbm(u, v, { freq: 200, octaves: 2, seed: 151 });
+      const fray = fbm(u, v, { freq: 90, octaves: 3, seed: 163 });
       const worn = smoothstep(0.45, 0.8, chip) * wear;
-      const l = 1 - worn * 0.65;
-      t.r = colour[0] * l * (0.94 + grit * 0.1);
-      t.g = colour[1] * l * (0.94 + grit * 0.1);
-      t.b = colour[2] * l * (0.94 + grit * 0.1);
-      t.h = 0.6 - worn * 0.4 + grit * 0.1;
-      t.ao = 1 - worn * 0.2;
-      t.rough = clamp(0.55 + worn * 0.35 + grit * 0.08, 0.3, 1);
+      // 0 in the middle of the stripe, 1 at either paint edge.
+      const rim = smoothstep(0.40, 0.50, Math.abs(u - 0.5));
+      const dirt = clamp(edgeDirt * rim * (0.45 + fray * 0.85), 0, 1);
+      const l = (1 - worn * 0.65) * (0.94 + grit * 0.1);
+      const asph = 0.115;
+      t.r = lerp(colour[0] * l, asph * 1.02, dirt);
+      t.g = lerp(colour[1] * l, asph, dirt);
+      t.b = lerp(colour[2] * l, asph * 1.06, dirt);
+      t.h = (0.6 - worn * 0.4 + grit * 0.1) * (1 - dirt * 0.8);
+      t.ao = 1 - worn * 0.2 - dirt * 0.25;
+      t.rough = clamp(0.55 + worn * 0.35 + grit * 0.08 + dirt * 0.30, 0.3, 1);
       t.metal = 0;
     })
   );
 }
 
 /**
- * Kerb ("sausage"/serrated) stripe. U runs ALONG the kerb: stripes alternate
- * with u. 4 m per tile = 8 half-metre blocks. Height encodes the ribs.
+ * Kerb surface. U runs ALONG the kerb, v across it. 4 m per tile.
+ *
+ * `bands: true` alternates the two colours every `4 / blocks` metres in the
+ * albedo (used for sausage kerbs). `bands: false` bakes a NEUTRAL cast-concrete
+ * surface and leaves the red/white to vertex colour, which is the only way to
+ * get a hard paint edge — a texture band is mip-filtered into a 5 px gradient
+ * the moment the kerb is more than ten metres away.
+ *
+ * SERRATIONS. `ribCycles` transverse ribs per tile: 44 over 4 m = a 91 mm pitch
+ * with ~12 mm of relief, which is a real FIA kerb casting. The old form was
+ * `|sin(u·π·18)|^0.6` — a 22 cm pitch (twice too coarse) whose cusped
+ * derivative aliased into a diagonal lattice, and it was baked with a 6.9x
+ * over-strong normal, which is what made a foreground kerb read as a quilted
+ * rubber mat. The rib is now a raised cosine (C1 everywhere) and the bake
+ * strength is the physical `H * size / (8 * worldSize)` for H = 20 mm of relief.
  */
 export function kerbStripe(o = {}) {
-  const { size = 512, a = [0.72, 0.10, 0.12], c = [0.90, 0.90, 0.88], blocks = 8, ribs = 1 } = o;
-  return cached(o.key ?? `kerb:${size}:${a.join()}:${c.join()}:${blocks}:${ribs}`, () =>
-    bakeSurface(size, 2.2, 4, (u, v, t) => {
+  const {
+    size = 512, a = [0.72, 0.10, 0.12], c = [0.90, 0.90, 0.88],
+    blocks = 8, ribs = 1, bands = true, ribCycles = 44,
+  } = o;
+  const key = o.key ?? `kerb:${size}:${a.join()}:${c.join()}:${blocks}:${ribs}:${bands}:${ribCycles}`;
+  return cached(key, () =>
+    bakeSurface(size, 0.02 * size / (8 * 4), 4, (u, v, t) => {
       const band = Math.floor(u * blocks);
       const red = (band & 1) === 0;
-      const col = red ? a : c;
+      const col = bands ? (red ? a : c) : [1, 1, 1];
       const grime = fbm(u, v, { freq: 12, octaves: 4, seed: 173 });
-      const grit = fbm(u, v, { freq: 180, octaves: 2, seed: 191 });
+      // 180 was a 2.8 px feature at 512: pure Nyquist mush in the normal map.
+      const grit = fbm(u, v, { freq: 46, octaves: 3, seed: 191 });
       const rubberMark = smoothstep(0.55, 0.95, fbm(u * 0.7, v, { freq: 7, octaves: 3, seed: 199 }));
-      // Transverse ribs so the kerb reads as a real casting under grazing light.
-      const rib = ribs ? Math.pow(Math.abs(Math.sin(u * Math.PI * blocks * 3)), 0.6) : 0.5;
+      const rib = ribs ? 0.5 - 0.5 * Math.cos(u * Math.PI * 2 * ribCycles) : 0.5;
+      // The casting's own arris: the outer 4 cm of the top face rolls off.
       const edge = smoothstep(0.0, 0.06, v) * smoothstep(0.0, 0.10, 1 - v);
-      let l = 0.85 + grit * 0.12 - grime * 0.18;
-      l *= lerp(1, 0.55, rubberMark * 0.8);
+      const base = bands ? 0.85 : 0.90;
+      let l = base + grit * 0.09 - grime * 0.16;
+      l *= lerp(1, 0.62, rubberMark * 0.8);
       t.r = col[0] * l; t.g = col[1] * l; t.b = col[2] * l;
-      t.h = rib * 0.55 + edge * 0.3 + grit * 0.15;
-      t.ao = 0.6 + rib * 0.4 * edge;
+      t.h = rib * 0.62 * edge + edge * 0.26 + grit * 0.12;
+      t.ao = 0.72 + 0.28 * edge - rib * 0.10;
       t.rough = clamp(0.62 + grime * 0.25 + rubberMark * 0.1, 0.35, 1);
       t.metal = 0;
     })
@@ -772,13 +827,26 @@ export function tyreProfileMap(o = {}) {
       }
     }
 
-    // Lettering, repeated around the circumference, mirrored per sidewall.
+    // LETTERING — THE SAME TWO-FLIP TRAP AS THE BODY'S RIGHT FLANK.
+    //
+    // Two independent flips stack on a sidewall and fixing only one is what
+    // makes moulded text read backwards:
+    //   * v flip. The glyph's top must point AWAY from the crown, so the patch
+    //     on the far bead is drawn upside down (`vScale`).
+    //   * u flip. u wraps the circumference. An observer standing off the inner
+    //     bead sees that circumference running the opposite way across their
+    //     screen from an observer off the outer bead, so ONE of the two patches
+    //     must be mirrored in u (`uScale`).
+    // Get both right here and a single un-mirrored lathe reads correctly on both
+    // flanks of the car — do NOT also mirror the geometry's u, or the flip
+    // happens twice on one side and once on the other.
     for (let i = 0; i < repeats; i++) {
       const cx = (i + 0.5) * (W / repeats);
-      for (const [v, flip] of [[0.09, 1], [0.91, -1]]) {
+      for (const [v, vScale, uScale] of [[0.09, 1, -1], [0.91, -1, 1]]) {
+        const flip = vScale;
         x.save();
         x.translate(cx, Y(v));
-        x.scale(1, flip);
+        x.scale(uScale, flip);
         x.textAlign = 'center'; x.textBaseline = 'middle';
         x.fillStyle = '#e6e6e6';
         x.letterSpacing = `${Math.round(W * 0.004)}px`;

@@ -1,8 +1,33 @@
 /**
  * APEX GP — broadcast HUD and timing graphics.
  *
- * A world-feed style overlay: timing tower, driver bar with a curved shift-light
- * strip, sector/fastest-lap cards, minimap, tyre and fuel widgets.
+ * THE EDIT (read this before adding a panel)
+ *   A world feed is not a telemetry dashboard. This overlay is deliberately five
+ *   pieces of furniture and one transient slot, and nothing is allowed to say the
+ *   same thing twice:
+ *
+ *     tower      top-left      position, code, compound, interval + THE lap counter
+ *     timing     top-right     current lap, this lap's sectors, LAST, BEST, delta
+ *     cluster    bottom-centre position/driver, pedals, speed, gear, DRS, ERS, revs
+ *     minimap    bottom-left   where the field is
+ *     tyres      bottom-right  four corners, three bands each, wear, compound
+ *     slot       top-centre    ONE contextual chip: flag, race-control call, or a
+ *                              personal-best / sector toast. Empty when idle.
+ *
+ *   Total ink is ~12.5% of a 1600x900 frame (F1 24 sits at 12-14%). Every panel
+ *   is anchored to `LAYOUT.inset` and sized from `LAYOUT`, so the right-hand
+ *   margins agree to the pixel and every gap is a multiple of `LAYOUT.U`.
+ *
+ * DESIGN LANGUAGE
+ *   ONE corner treatment: a single 45 degree chamfer, `LAYOUT.cut` px, on the
+ *   corner that faces the middle of the screen (`_shape`, `_chip`). ONE pill:
+ *   `_chip`. Colour is rationed:
+ *     C.cyan          ONLY the live speed/gear group. Nothing else, ever.
+ *     C.green         the single green: personal best, DRS, throttle.
+ *     C.purple        session best. An F1 graphic without purple is not one.
+ *     C.slate/steel   every other data colour (minimap, ERS, tyre wear).
+ *   Type: labels never below `LABEL_SIZE` px and never tracked past 1.0 px, and
+ *   every baseline is snapped to a device pixel (`_snap`) so stems stay crisp.
  *
  * HOW IT IS COMPOSITED
  *   Two DOM layers sit above the WebGL canvas inside the engine's container:
@@ -36,8 +61,9 @@
  *
  *   Optional, consumed when present, synthesised when not:
  *     race.standings[i].{ gap, interval, compound, tyreAge, pit, drs, name, number }
- *     race.sectorTimes[3], race.fastestLap { code, time, colour }
- *     telemetry.{ tyreWear[4], fuelKg, compound, tyreAge }
+ *     race.sectorTimes[3], race.prevSectorTimes[3], race.fastestLap { code, time }
+ *     race.weatherLabel
+ *     telemetry.{ tyreWear[4], tyreCore[4], fuelKg, compound, tyreAge }
  *
  *   formatLapTime(seconds) / formatGap(seconds)
  */
@@ -48,20 +74,44 @@
 const F_NUM = '"DIN Condensed", "Oswald", "Avenir Next Condensed", "Arial Narrow", "Helvetica Neue", sans-serif';
 const F_UI = '"DIN Alternate", "Roboto Condensed", "Helvetica Neue", Helvetica, Arial, sans-serif';
 
+/** The label tier floor. Below this an all-caps grotesque goes soft at 1080p. */
+const LABEL_SIZE = 14;
+/** Tracking ceiling for labels. Past ~1 px the word gaps collapse. */
+const LABEL_TRACK = 1.0;
+
 // ── palette ─────────────────────────────────────────────────────────────────
 const C = {
   text: '#f2f6fa',
-  dim: 'rgba(223,233,243,0.55)',
-  faint: 'rgba(223,233,243,0.28)',
-  edge: 'rgba(255,255,255,0.16)',
-  edgeSoft: 'rgba(255,255,255,0.07)',
-  purple: '#c264ff',
-  green: '#22e07c',
+  dim: 'rgba(222,232,242,0.66)',
+  faint: 'rgba(222,232,242,0.38)',
+  edge: 'rgba(255,255,255,0.15)',
+  ink: '#0b1a22',            // dark type on a light data block
+  slate: '#9db4c9',          // the neutral data colour
+  steel: '#5f8ba8',          // slate's darker partner (bars, casings)
+  purple: '#c264ff',         // sessionBest
+  green: '#22e07c',          // personalBest / DRS / throttle — the ONE green
   yellow: '#ffd21e',
   red: '#ff3b30',
-  cyan: '#33ccff',
+  cyan: '#33ccff',           // RESERVED: the live speed/gear group
   amber: '#ff9a17',
-  ink: '#05080d',
+};
+
+/** 8 px base unit, one safe-area inset, one chamfer. Everything derives here. */
+const LAYOUT = {
+  U: 8,
+  inset: 24,
+  cut: 10,
+  towerW: 264,
+  towerHead: 26,
+  towerRow: 21,
+  towerRows: 5,              // window of rows around the player (+ the leader)
+  timingW: 252,
+  timingH: 160,
+  barW: 576,
+  barH: 88,
+  mini: 168,
+  tyreW: 188,
+  tyreH: 124,
 };
 
 const COMPOUNDS = {
@@ -73,7 +123,9 @@ const COMPOUNDS = {
 };
 const COMPOUND_CYCLE = ['soft', 'medium', 'hard', 'medium', 'soft', 'hard'];
 const CORNERS = ['FL', 'FR', 'RL', 'RR'];
-const TRACE_N = 140;   // samples in the rolling pedal trace (~2.3 s at 60 Hz)
+
+/** Slick operating window, deg C. Drawn as a bracket on the tyre ramp legend. */
+const TYRE_WINDOW = [90, 110];
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -109,11 +161,9 @@ export class HUD {
     this._glassUsed = new Set();
     this._rows = new Map();          // driver index -> tower row animation
     this._prevSectors = ['', '', ''];
-    this._sectorMark = 0;            // clock at the last sector boundary
-    this._lapMark = 0;
+    this._sectorMark = 0;
     this._prevLap = 0;
-    this._cards = [];                // transient event cards (sector / PB / fastest)
-    this._bestSeen = Infinity;
+    this._toasts = [];               // the ONE contextual slot's queue
     this._personalBest = Infinity;
     this._wear = [0, 0, 0, 0];
     this._shownSpeed = 0;
@@ -121,6 +171,7 @@ export class HUD {
     this._shownErs = 0;
     this._deltaSmooth = 0;
     this._drsGlow = 0;
+    this._slotOpen = 0;              // 0..1 reveal of the contextual chip
     this._miniPath = null;
 
     this.resize(container.clientWidth || 1600, container.clientHeight || 900, 1);
@@ -158,6 +209,12 @@ export class HUD {
 
   // ── primitives ────────────────────────────────────────────────────────────
 
+  /** Design units for exactly `n` DEVICE pixels — hairlines and UI strokes. */
+  _dev(n) { return n / (this.dpr * this.k); }
+
+  /** Snap a design coordinate to a device-pixel boundary. */
+  _snap(v) { const s = this.dpr * this.k; return Math.round(v * s) / s; }
+
   /** Chamfered rectangle path. `cut` = { tl, tr, br, bl } in design px. */
   _shape(x, y, w, h, cut = {}) {
     const c = this.ctx;
@@ -174,15 +231,20 @@ export class HUD {
     c.closePath();
   }
 
-  /** Parallelogram pill — the workhorse broadcast shape. */
-  _slab(x, y, w, h, slant = 6) {
+  /**
+   * THE pill. One shape for every chip in the HUD (DRS, PIT, compound, toast
+   * accent): a rectangle with a single 45 degree chamfer on the leading corner,
+   * scaled down from `LAYOUT.cut` only when the chip is too short to take it.
+   */
+  _chip(x, y, w, h) {
+    this._shape(x, y, w, h, { tl: Math.min(LAYOUT.cut, h * 0.42) });
+  }
+
+  /** A 1-device-pixel rule. Snapped, so it never lands as a 2 px grey smear. */
+  _hair(x, y, w, h, colour = 'rgba(255,255,255,0.10)') {
     const c = this.ctx;
-    c.beginPath();
-    c.moveTo(x + slant, y);
-    c.lineTo(x + w, y);
-    c.lineTo(x + w - slant, y + h);
-    c.lineTo(x, y + h);
-    c.closePath();
+    c.fillStyle = colour;
+    c.fillRect(this._snap(x), this._snap(y), w > h ? w : this._dev(1), h > w ? h : this._dev(1));
   }
 
   _glass(id, x, y, w, h, cut = {}, blur = 13) {
@@ -218,20 +280,21 @@ export class HUD {
    */
   _panel(id, x, y, w, h, o = {}) {
     const c = this.ctx;
-    const cut = o.cut ?? { br: 12 };
+    const cut = o.cut ?? { br: LAYOUT.cut };
     const alpha = o.alpha ?? 1;
     this._glass(id, x, y, w, h, cut, o.blur ?? 13);
     c.save();
     c.globalAlpha = alpha;
     this._shape(x, y, w, h, cut);
     const g = c.createLinearGradient(0, y, 0, y + h);
-    g.addColorStop(0, o.top ?? 'rgba(17,22,31,0.60)');
-    g.addColorStop(1, o.bottom ?? 'rgba(6,9,14,0.74)');
+    g.addColorStop(0, o.top ?? 'rgba(16,21,30,0.62)');
+    g.addColorStop(1, o.bottom ?? 'rgba(5,8,13,0.78)');
     c.fillStyle = g;
-    // The cast shadow is what stops the overlay looking pasted on.
+    // The cast shadow is what stops the overlay looking pasted on. Kept tight:
+    // a wide blur is invisible ink that still counts as screen coverage.
     c.shadowColor = 'rgba(0,0,0,0.55)';
-    c.shadowBlur = 22;
-    c.shadowOffsetY = 5;
+    c.shadowBlur = 13;
+    c.shadowOffsetY = 4;
     c.fill();
     c.shadowColor = 'transparent';
     c.shadowBlur = 0;
@@ -241,26 +304,24 @@ export class HUD {
     this._shape(x, y, w, h, cut);
     c.clip();
     c.fillStyle = 'rgba(255,255,255,0.10)';
-    c.fillRect(x, y, w, 1);
-    c.restore();
+    c.fillRect(x, y, w, this._dev(1));
     if (o.accent) {
-      c.save();
-      c.clip();
       c.fillStyle = o.accent;
       c.fillRect(x, y, w, o.accentH ?? 2);
-      c.restore();
     }
+    c.restore();
     c.strokeStyle = o.edge ?? C.edge;
-    c.lineWidth = 1;
-    this._shape(x + 0.5, y + 0.5, w - 1, h - 1, cut);
+    c.lineWidth = this._dev(1);
+    this._shape(x + this._dev(0.5), y + this._dev(0.5), w - this._dev(1), h - this._dev(1), cut);
     c.stroke();
     c.restore();
   }
 
   _text(str, x, y, o = {}) {
     const c = this.ctx;
-    const size = o.size ?? 13;
+    const size = o.size ?? LABEL_SIZE;
     c.save();
+    x = this._snap(x); y = this._snap(y);
     if (o.slant) {
       c.translate(x, y);
       c.transform(1, 0, -Math.tan((o.slant * Math.PI) / 180), 1, 0, 0);
@@ -285,18 +346,27 @@ export class HUD {
   _measure(str, o = {}) {
     const c = this.ctx;
     c.save();
-    c.font = `${o.weight ?? 600} ${o.size ?? 13}px ${o.font ?? F_UI}`;
+    c.font = `${o.weight ?? 600} ${o.size ?? LABEL_SIZE}px ${o.font ?? F_UI}`;
     c.letterSpacing = `${o.spacing ?? 0}px`;
     const w = c.measureText(str).width;
     c.restore();
     return w;
   }
 
-  /** Small all-caps label with wide tracking — the HUD's connective tissue. */
+  /** All-caps label. Floored at LABEL_SIZE, tracking capped at LABEL_TRACK. */
   _label(str, x, y, o = {}) {
     this._text(str, x, y, {
-      size: o.size ?? 9.5, weight: 700, colour: o.colour ?? C.faint,
-      spacing: o.spacing ?? 1.7, align: o.align, font: F_UI, baseline: 'middle',
+      size: Math.max(LABEL_SIZE, o.size ?? LABEL_SIZE), weight: 700,
+      colour: o.colour ?? C.faint,
+      spacing: Math.min(LABEL_TRACK, o.spacing ?? LABEL_TRACK),
+      align: o.align, font: F_UI, baseline: 'middle',
+    });
+  }
+
+  _labelW(str, o = {}) {
+    return this._measure(str, {
+      size: Math.max(LABEL_SIZE, o.size ?? LABEL_SIZE), weight: 700,
+      spacing: Math.min(LABEL_TRACK, o.spacing ?? LABEL_TRACK),
     });
   }
 
@@ -304,7 +374,7 @@ export class HUD {
     const c = this.ctx;
     c.fillStyle = o.track ?? 'rgba(255,255,255,0.09)';
     c.fillRect(x, y, w, h);
-    const fill = Math.max(0, Math.min(1, t)) * w;
+    const fill = clamp(t, 0, 1) * w;
     if (fill > 0.5) {
       if (o.glow) { c.save(); c.shadowColor = colour; c.shadowBlur = 10; }
       c.fillStyle = colour;
@@ -315,58 +385,87 @@ export class HUD {
 
   // ── timing tower ──────────────────────────────────────────────────────────
 
+  /**
+   * Five rows around the player, plus the leader — which is the whole of what a
+   * world feed shows between full-tower stings. Returns its height so the
+   * caller can stack under it.
+   */
   _tower(x, y, race, playerIndex, dt) {
     const c = this.ctx;
-    const w = 296;
-    const rowH = 20.5;
+    const w = LAYOUT.towerW;
+    const rowH = LAYOUT.towerRow;
+    const headH = LAYOUT.towerHead;
     const standings = race.standings ?? [];
-    const n = Math.min(standings.length, 20);
-    const headH = 30;
-    const bodyH = n * rowH + 6;
-    const cut = { br: 13 };
+    const n = standings.length;
 
-    this._panel('tower', x, y, w, headH + bodyH, { cut, top: 'rgba(15,20,28,0.58)', bottom: 'rgba(5,8,13,0.76)' });
+    // The window: the player plus two either side, clamped into the field, with
+    // the leader always present (broadcast never drops P1).
+    const win = LAYOUT.towerRows;
+    let rows = standings;
+    let split = -1;
+    if (n > win + 1) {
+      const p = Math.max(0, standings.findIndex((s) => s.index === playerIndex));
+      const a = clamp(p - ((win - 1) >> 1), 0, n - win);
+      rows = standings.slice(a, a + win);
+      if (a > 0) { rows = [standings[0], ...rows]; split = a > 1 ? 0 : -1; }
+    }
+    const bodyH = rows.length * rowH + 5;
+    const cut = { br: LAYOUT.cut };
 
-    // Header — lap counter lives here, exactly as a world feed does.
+    this._panel('tower', x, y, w, headH + bodyH, { cut, top: 'rgba(15,20,28,0.60)', bottom: 'rgba(5,8,13,0.78)' });
+
+    // Header — the lap counter lives HERE and nowhere else on the HUD.
     c.save();
-    this._shape(x, y, w, headH, { br: 0 });
+    this._shape(x, y, w, headH, {});
     c.clip();
     const hg = c.createLinearGradient(x, 0, x + w, 0);
     hg.addColorStop(0, 'rgba(196,32,44,0.92)');
-    hg.addColorStop(0.62, 'rgba(120,16,26,0.55)');
-    hg.addColorStop(1, 'rgba(10,14,20,0.20)');
+    hg.addColorStop(0.62, 'rgba(120,16,26,0.52)');
+    hg.addColorStop(1, 'rgba(10,14,20,0.18)');
     c.fillStyle = hg;
     c.fillRect(x, y, w, headH);
     c.restore();
-    this._text('APEX GP', x + 11, y + headH / 2 + 0.5, { size: 14, weight: 700, spacing: 2.4, colour: '#ffffff' });
+    this._text('APEX GP', x + 11, y + headH / 2, { size: 14, weight: 700, spacing: 1.0, colour: '#ffffff' });
+
     const lapStr = `${race.lap ?? 1}`;
     const totStr = `/${race.totalLaps ?? 1}`;
-    this._text(totStr, x + w - 11, y + headH / 2 + 1, { size: 15, weight: 600, align: 'right', colour: 'rgba(255,255,255,0.60)', font: F_NUM });
-    const totW = this._measure(totStr, { size: 15, font: F_NUM });
-    this._text(lapStr, x + w - 12 - totW, y + headH / 2 + 1, { size: 20, weight: 700, align: 'right', font: F_NUM, spacing: 0.4 });
-    this._label('LAP', x + w - 16 - totW - this._measure(lapStr, { size: 20, weight: 700, font: F_NUM }), y + headH / 2 + 1, { align: 'right', colour: 'rgba(255,255,255,0.55)' });
+    let cursor = x + w - 11;
+    this._text(totStr, cursor, y + headH / 2 + 1, {
+      size: 15, weight: 600, align: 'right', colour: 'rgba(255,255,255,0.62)', font: F_NUM,
+    });
+    cursor -= this._measure(totStr, { size: 15, font: F_NUM }) + 1;
+    this._text(lapStr, cursor, y + headH / 2 + 1, {
+      size: 19, weight: 700, align: 'right', font: F_NUM,
+    });
+    cursor -= this._measure(lapStr, { size: 19, weight: 700, font: F_NUM }) + LAYOUT.U * 0.5;
+    this._label('LAP', cursor, y + headH / 2, { align: 'right', colour: 'rgba(255,255,255,0.62)' });
 
     c.save();
-    this._shape(x, y + headH, w, bodyH, { br: 13 });
+    this._shape(x, y + headH, w, bodyH, { br: LAYOUT.cut });
     c.clip();
 
     const top = y + headH + 3;
-    const gapNums = standings.map((s) => (typeof s.gap === 'number' ? s.gap : parseGap(s.gapText)));
+    const gapNums = rows.map((s) => (typeof s.gap === 'number' ? s.gap : parseGap(s.gapText)));
 
-    // Row animation: rows chase their new slot, and flash on a place change.
+    // Row animation: rows chase their slot, and flash on a place change.
     const order = [];
-    for (let i = 0; i < n; i++) {
-      const e = standings[i];
+    for (let i = 0; i < rows.length; i++) {
+      const e = rows[i];
+      const targetY = top + i * rowH;
       let r = this._rows.get(e.index);
       if (!r) {
-        r = { y: top + i * rowH, pos: i + 1, flash: 0, dir: 0 };
+        r = { y: targetY, pos: e.position ?? i + 1, flash: 0, dir: 0, seen: this.time };
         this._rows.set(e.index, r);
       }
-      const targetY = top + i * rowH;
-      if (r.pos !== i + 1) {
-        r.dir = i + 1 < r.pos ? 1 : -1;
+      // A row that has just scrolled into the window must not fly in from its
+      // old slot — snap it, then animate only genuine position changes.
+      if (this.time - r.seen > 0.5) r.y = targetY;
+      r.seen = this.time;
+      const pos = e.position ?? i + 1;
+      if (r.pos !== pos) {
+        r.dir = pos < r.pos ? 1 : -1;
         r.flash = 1;
-        r.pos = i + 1;
+        r.pos = pos;
       }
       r.y = approach(r.y, targetY, 13, dt);
       if (Math.abs(r.y - targetY) < 0.05) r.y = targetY;
@@ -375,18 +474,26 @@ export class HUD {
     }
     // Moving rows draw last so they pass over their neighbours cleanly.
     order.sort((a, b) => (a.r.flash > 0 ? 1 : 0) - (b.r.flash > 0 ? 1 : 0));
+    for (const item of order) this._towerRow(x, item, w, rowH, playerIndex);
 
-    for (const item of order) this._towerRow(x, item, w, rowH, playerIndex, race);
+    // A non-contiguous window gets an explicit break, so P1 over P6 never reads
+    // as "the leader is one place ahead of me".
+    if (split >= 0) {
+      const by = top + rowH - 1;
+      c.fillStyle = 'rgba(255,255,255,0.16)';
+      for (let dx = 6; dx < w - 6; dx += 6) c.fillRect(x + dx, this._snap(by), 3, this._dev(1));
+    }
     c.restore();
 
     return headH + bodyH;
   }
 
-  _towerRow(x, { e, r, i, gap, prev }, w, rowH, playerIndex, race) {
+  _towerRow(x, { e, r, i, gap, prev }, w, rowH, playerIndex) {
     const c = this.ctx;
-    const ry = r.y;
+    const ry = this._snap(r.y);
     const isPlayer = e.index === playerIndex;
     const colour = e.colour ?? '#888';
+    const mid = ry + rowH / 2;
 
     // Row plate.
     c.fillStyle = isPlayer ? 'rgba(255,255,255,0.13)' : i % 2 ? 'rgba(255,255,255,0.022)' : 'rgba(0,0,0,0.10)';
@@ -399,7 +506,6 @@ export class HUD {
       c.fillRect(x + 1, ry, w - 2, rowH - 1.5);
     }
     if (r.flash > 0) {
-      // A gain/loss reads as a wipe out of the left edge, not a full-row tint.
       const f = Math.pow(r.flash, 0.7);
       const g = c.createLinearGradient(x, 0, x + 90, 0);
       g.addColorStop(0, hexA(r.dir > 0 ? C.green : C.red, 0.55 * f));
@@ -414,9 +520,8 @@ export class HUD {
     c.fillStyle = colour;
     c.fillRect(x + 1, ry + 1, 5, rowH - 3.5);
 
-    const posCol = isPlayer ? '#ffffff' : C.text;
-    this._text(String(e.position ?? i + 1), x + 32, ry + rowH / 2 - 0.5, {
-      size: 15.5, weight: 700, align: 'right', colour: posCol, font: F_NUM,
+    this._text(String(e.position ?? i + 1), x + 30, mid, {
+      size: 15.5, weight: 700, align: 'right', colour: isPlayer ? '#ffffff' : C.text, font: F_NUM,
     });
 
     // Movement arrow.
@@ -425,7 +530,7 @@ export class HUD {
       c.save();
       c.globalAlpha = a;
       c.fillStyle = r.dir > 0 ? C.green : C.red;
-      const ax = x + 40, ay = ry + rowH / 2 - 0.5;
+      const ax = x + 38, ay = mid;
       c.beginPath();
       if (r.dir > 0) { c.moveTo(ax, ay - 3.6); c.lineTo(ax + 4.4, ay + 2.6); c.lineTo(ax - 4.4, ay + 2.6); }
       else { c.moveTo(ax, ay + 3.6); c.lineTo(ax + 4.4, ay - 2.6); c.lineTo(ax - 4.4, ay - 2.6); }
@@ -433,288 +538,232 @@ export class HUD {
       c.restore();
     }
 
-    this._text(e.code ?? '---', x + 52, ry + rowH / 2 - 0.5, {
-      size: 14.5, weight: 700, spacing: 0.9, colour: isPlayer ? '#ffffff' : C.text, font: F_UI,
+    this._text(e.code ?? '---', x + 48, mid, {
+      size: 15, weight: 700, spacing: 0.6, colour: isPlayer ? '#ffffff' : C.text, font: F_UI,
     });
 
-    // Tyre compound button.
+    // Tyre compound — the same filled disc as the tyre panel's badge.
     const comp = COMPOUNDS[e.compound ?? compoundFor(e.index)] ?? COMPOUNDS.medium;
-    const cx = x + 116, cy = ry + rowH / 2 - 0.5;
-    c.beginPath(); c.arc(cx, cy, 6.6, 0, Math.PI * 2);
-    c.fillStyle = 'rgba(8,11,16,0.85)'; c.fill();
-    c.lineWidth = 2; c.strokeStyle = comp.colour; c.stroke();
-    this._text(comp.letter, cx, cy + 0.4, { size: 8.5, weight: 700, align: 'center', colour: comp.colour });
+    this._compound(x + 108, mid, 6.8, comp);
 
-    // DRS / PIT state — only shown when it is actually happening, as on TV.
-    const drsOn = e.drs ?? false;
+    // DRS / PIT state — only when it is actually happening, as on TV.
     const inPit = e.pit ?? false;
-    if (inPit || drsOn) {
+    if (inPit || e.drs) {
       const col = inPit ? C.amber : C.green;
-      c.save();
-      this._slab(x + 128, ry + 4.5, 27, rowH - 10, 3.5);
-      c.fillStyle = hexA(col, 0.9);
-      c.shadowColor = col; c.shadowBlur = 7;
+      this._chip(x + 122, ry + 4.5, 28, rowH - 10);
+      c.fillStyle = hexA(col, 0.92);
       c.fill();
-      c.restore();
-      this._text(inPit ? 'PIT' : 'DRS', x + 141, ry + rowH / 2 - 0.2, {
-        size: 9, weight: 700, align: 'center', colour: C.ink, spacing: 0.4,
+      this._text(inPit ? 'PIT' : 'DRS', x + 136, mid, {
+        size: 10, weight: 700, align: 'center', colour: C.ink, spacing: 0.4,
       });
     }
 
     // Interval to the car ahead (falls back to the leader gap when unknown).
     let gapText;
-    if (i === 0) gapText = 'LEADER';
+    if ((e.position ?? i + 1) === 1) gapText = 'LEADER';
     else if (typeof e.interval === 'number') gapText = `+${e.interval.toFixed(3)}`;
     else if (isFinite(gap) && isFinite(prev)) gapText = `+${Math.max(0, gap - prev).toFixed(3)}`;
     else gapText = e.gapText ?? '--';
-    this._text(gapText, x + w - 10, ry + rowH / 2 - 0.5, {
-      size: 13.5, weight: i === 0 ? 700 : 600, align: 'right', font: F_NUM,
-      colour: i === 0 ? C.text : isPlayer ? C.text : C.dim, spacing: 0.2,
+    this._text(gapText, x + w - 10, mid, {
+      size: 14, weight: (e.position ?? i + 1) === 1 ? 700 : 600, align: 'right', font: F_NUM,
+      colour: (e.position ?? i + 1) === 1 || isPlayer ? C.text : C.dim,
     });
   }
 
-  // ── driver bar ────────────────────────────────────────────────────────────
-
-  _driverBar(tel, race, playerIndex, dt) {
+  /** The one compound badge: filled disc, dark letter. Tower and tyre panel. */
+  _compound(cx, cy, r, comp) {
     const c = this.ctx;
-    const cxm = this.uw / 2;
-    const barW = 700, barH = 104;
-    const barX = cxm - barW / 2;
-    const barY = this.uh - 24 - barH;
+    c.beginPath(); c.arc(cx, cy, r, 0, Math.PI * 2);
+    c.fillStyle = comp.colour; c.fill();
+    this._text(comp.letter, cx, cy + 0.5, {
+      size: r * 1.45, weight: 700, align: 'center', colour: C.ink,
+    });
+  }
+
+  // ── bottom cluster ────────────────────────────────────────────────────────
+
+  _cluster(tel, race, playerIndex, dt) {
+    const c = this.ctx;
+    const barW = LAYOUT.barW, barH = LAYOUT.barH;
+    const barX = Math.round((this.uw - barW) / 2);
+    const barY = this.uh - LAYOUT.inset - barH;
 
     const rpm = tel.rpmNorm ?? 0;
     this._shownRpm = approach(this._shownRpm, rpm, 30, dt);
-    const limiter = rpm > 0.985;
+    const limiter = this._shownRpm > 0.985;
 
-    // ── curved shift-light strip, sitting on the shoulder of the bar
-    const R = 1180;
-    const half = Math.asin((barW - 96) / 2 / R);
-    const arcCx = cxm;
-    const arcCy = barY - 12 + R;
-    const segs = 24;
-    const gapA = 0.0011;
-    const segA = (half * 2) / segs;
-    const flash = limiter && Math.floor(this.time * 13) % 2 === 0;
+    this._rpmStrip(barX, barY, barW, limiter);
 
-    c.save();
-    c.lineCap = 'butt';
-    // Casing, so the strip reads as a physical part of the bar.
-    c.beginPath();
-    c.arc(arcCx, arcCy, R, -Math.PI / 2 - half - 0.006, -Math.PI / 2 + half + 0.006);
-    c.strokeStyle = 'rgba(6,9,14,0.72)';
-    c.lineWidth = 19;
-    c.stroke();
-    c.strokeStyle = 'rgba(255,255,255,0.10)';
-    c.lineWidth = 1;
-    for (const rr of [R - 9.5, R + 9.5]) {
-      c.beginPath();
-      c.arc(arcCx, arcCy, rr, -Math.PI / 2 - half - 0.006, -Math.PI / 2 + half + 0.006);
-      c.stroke();
-    }
-    for (let i = 0; i < segs; i++) {
-      const t = i / (segs - 1);
-      const a0 = -Math.PI / 2 - half + i * segA + gapA;
-      const a1 = a0 + segA - gapA * 2;
-      const lit = this._shownRpm > 0.30 + t * 0.68;
-      let col;
-      if (flash) col = i % 2 === 0 ? '#ffffff' : C.cyan;
-      else if (!lit) col = 'rgba(190,210,230,0.14)';
-      else col = t < 0.46 ? '#25e070' : t < 0.76 ? '#ffd21e' : '#ff2d24';
-      c.beginPath();
-      c.arc(arcCx, arcCy, R, a0, a1);
-      c.strokeStyle = col;
-      c.lineWidth = 13;
-      if (lit || flash) { c.shadowColor = col; c.shadowBlur = 11; } else { c.shadowBlur = 0; }
-      c.stroke();
-      c.shadowBlur = 0;
-      // Bevel highlight along the top of each lit segment.
-      if (lit || flash) {
-        c.beginPath();
-        c.arc(arcCx, arcCy, R + 5, a0, a1);
-        c.strokeStyle = 'rgba(255,255,255,0.35)';
-        c.lineWidth = 1.5;
-        c.stroke();
-      }
-    }
-    c.restore();
-
-    // ── main plate
     this._panel('bar', barX, barY, barW, barH, {
-      cut: { tl: 22, tr: 22, br: 22, bl: 22 },
-      top: 'rgba(14,19,27,0.62)', bottom: 'rgba(5,7,12,0.82)',
+      cut: { tl: LAYOUT.cut, tr: LAYOUT.cut },
+      top: 'rgba(14,19,27,0.64)', bottom: 'rgba(5,8,13,0.84)',
     });
 
-    const rule = (rx) => {
-      c.fillStyle = 'rgba(255,255,255,0.10)';
-      c.fillRect(rx, barY + 18, 1, barH - 36);
-    };
+    const rule = (rx) => this._hair(rx, barY + LAYOUT.U * 2, this._dev(1), barH - LAYOUT.U * 4);
 
-    // Rolling pedal trace + live throttle/brake bars.
-    this._pushTrace(tel.throttle ?? 0, tel.brake ?? 0);
-    this._trace(barX + 24, barY + 24, 128, 56);
-    const pedX = barX + 160;
-    this._pedal(pedX, barY + 24, 11, 56, tel.throttle ?? 0, C.green);
-    this._pedal(pedX + 16, barY + 24, 11, 56, tel.brake ?? 0, C.red);
-    this._label('T', pedX + 5.5, barY + 89, { align: 'center', size: 8.5, colour: hexA(C.green, 0.8) });
-    this._label('B', pedX + 21.5, barY + 89, { align: 'center', size: 8.5, colour: hexA(C.red, 0.8) });
-    rule(barX + 200);
+    // ── position + driver, folded INTO the bar (there is no separate POS pill)
+    const me = race.standings?.find((s) => s.index === playerIndex);
+    const teamCol = me?.colour ?? '#ffffff';
+    this._text(String(me?.position ?? 1), barX + 48, barY + 58, {
+      size: 46, weight: 700, align: 'right', font: F_NUM, slant: 11, baseline: 'alphabetic',
+      shadow: 'rgba(0,0,0,0.55)', shadowBlur: 8,
+    });
+    c.fillStyle = hexA(teamCol, 0.95);
+    c.fillRect(barX + 56, barY + 20, 3, barH - 40);
+    this._text(me?.code ?? '---', barX + 66, barY + 43, {
+      size: 20, weight: 700, spacing: 0.8, baseline: 'alphabetic',
+    });
+    if (me?.number != null) {
+      this._text(`#${me.number}`, barX + 66, barY + 62, {
+        size: 14, weight: 600, font: F_NUM, baseline: 'alphabetic', colour: C.dim,
+      });
+    }
+    rule(barX + 124);
 
-    // Speed, big and slanted.
+    // ── pedals: two 10 px bars flush against the speed cluster
+    const pedX = barX + 138;
+    this._pedal(pedX, barY + 22, 10, barH - 44, tel.throttle ?? 0, C.green);
+    this._pedal(pedX + 14, barY + 22, 10, barH - 44, tel.brake ?? 0, C.red);
+    this._label('T', pedX + 5, barY + barH - 14, { align: 'center', colour: hexA(C.green, 0.85) });
+    this._label('B', pedX + 19, barY + barH - 14, { align: 'center', colour: hexA(C.red, 0.85) });
+
+    // ── speed: the cyan group starts here and ends at the gear box
     this._shownSpeed = approach(this._shownSpeed, tel.speedKph ?? 0, 22, dt);
-    const spdX = barX + 356;
-    this._text(String(Math.round(this._shownSpeed)), spdX, barY + 76, {
-      size: 68, weight: 700, align: 'right', font: F_NUM, slant: 11,
+    const spdX = barX + 292;
+    this._text(String(Math.round(this._shownSpeed)), spdX, barY + 60, {
+      size: 58, weight: 700, align: 'right', font: F_NUM, slant: 11,
       baseline: 'alphabetic', spacing: -0.5, shadow: 'rgba(0,0,0,0.6)', shadowBlur: 10,
     });
-    this._label('KM/H', spdX - 2, barY + 90, { align: 'right', size: 9.5, colour: C.dim });
+    this._label('KM/H', spdX - 1, barY + barH - 16, { align: 'right', colour: hexA(C.cyan, 0.80) });
 
-    // Gear, the hero numeral.
-    const gearX = barX + 424;
+    // ── gear
     const gear = tel.gear ?? 0;
     const gearStr = gear <= 0 ? (gear === 0 ? 'N' : 'R') : String(gear);
+    const gx = barX + 304, gw = 74;
     c.save();
-    this._shape(gearX - 45, barY + 10, 90, barH - 20, { tl: 14, br: 14 });
+    this._shape(gx, barY + 12, gw, barH - 24, { tl: LAYOUT.cut, br: LAYOUT.cut });
     const gg = c.createLinearGradient(0, barY, 0, barY + barH);
-    gg.addColorStop(0, limiter ? hexA(C.cyan, 0.28) : 'rgba(255,255,255,0.11)');
-    gg.addColorStop(1, 'rgba(255,255,255,0.02)');
+    gg.addColorStop(0, hexA(C.cyan, limiter ? 0.30 : 0.14));
+    gg.addColorStop(1, hexA(C.cyan, 0.02));
     c.fillStyle = gg; c.fill();
-    c.strokeStyle = limiter ? hexA(C.cyan, 0.85) : 'rgba(255,255,255,0.14)';
-    c.lineWidth = 1; c.stroke();
+    c.strokeStyle = hexA(C.cyan, limiter ? 0.9 : 0.42);
+    c.lineWidth = this._dev(1); c.stroke();
     c.restore();
-    this._text(gearStr, gearX + 3, barY + 78, {
-      size: 76, weight: 700, align: 'center', font: F_NUM, slant: 11,
+    this._text(gearStr, gx + gw / 2 + 4, barY + 65, {
+      size: 62, weight: 700, align: 'center', font: F_NUM, slant: 11,
       baseline: 'alphabetic', colour: limiter ? '#ffffff' : C.text,
-      glow: limiter ? C.cyan : 'rgba(0,0,0,0.55)', glowBlur: limiter ? 22 : 10,
+      glow: limiter ? C.cyan : 'rgba(0,0,0,0.55)', glowBlur: limiter ? 20 : 10,
     });
-    this._label('GEAR', gearX, barY + 90, { align: 'center', size: 8.5 });
-    rule(barX + 484);
+    rule(barX + 390);
 
-    // DRS + ERS, right column.
-    const rX = barX + 504;
-    const rW = barW - 504 - 24;
+    // ── DRS + ERS
+    const rX = barX + 404;
+    const rW = barW - (rX - barX) - 24;
     const drsActive = !!tel.drs;
     const drsAvail = !!tel.drsAvailable;
     this._drsGlow = approach(this._drsGlow, drsActive ? 1 : 0, 12, dt);
     c.save();
-    this._slab(rX, barY + 20, 76, 30, 8);
+    this._chip(rX, barY + 18, 66, 26);
     if (drsActive) {
       c.fillStyle = hexA(C.green, 0.92);
-      c.shadowColor = C.green; c.shadowBlur = 20 * this._drsGlow;
+      c.shadowColor = C.green; c.shadowBlur = 18 * this._drsGlow;
       c.fill(); c.shadowBlur = 0;
     } else {
       c.fillStyle = drsAvail ? hexA(C.green, 0.16) : 'rgba(255,255,255,0.04)';
       c.fill();
     }
-    c.lineWidth = 1;
+    c.lineWidth = this._dev(1);
     c.strokeStyle = drsActive ? '#ffffff' : drsAvail ? hexA(C.green, 0.75) : 'rgba(255,255,255,0.13)';
     c.stroke();
     c.restore();
-    this._text('DRS', rX + 36, barY + 36, {
-      size: 17, weight: 700, align: 'center', spacing: 1.6,
-      colour: drsActive ? C.ink : drsAvail ? C.green : 'rgba(230,240,250,0.28)',
+    this._text('DRS', rX + 33, barY + 31, {
+      size: 16, weight: 700, align: 'center', spacing: 0.8,
+      colour: drsActive ? C.ink : drsAvail ? C.green : 'rgba(230,240,250,0.30)',
     });
 
-    // Live rev counter beside the DRS pill.
-    const rpmVal = Math.round((tel.rpm ?? this._shownRpm * 12500) / 10) * 10;
-    this._text(rpmVal.toLocaleString('en-US'), barX + barW - 24, barY + 40, {
-      size: 21, weight: 700, align: 'right', font: F_NUM, baseline: 'alphabetic',
-      colour: limiter ? C.cyan : C.text,
-    });
-    this._label('RPM', barX + barW - 24, barY + 20, { align: 'right', size: 8.5 });
-
-    // ERS store + deployment state.
+    // ERS store + deployment state. Steel, not cyan: cyan is the speed group's.
     const ers = clamp(tel.ers ?? 0, 0, 1);
     this._shownErs = approach(this._shownErs, ers, 10, dt);
     const harvesting = (tel.brake ?? 0) > 0.12;
     const deploying = !harvesting && (tel.throttle ?? 0) > 0.85 && ers > 0.02;
-    const eX = rX, eY = barY + 58, eW = rW, eH = 14;
-    const ersCol = deploying ? C.cyan : harvesting ? C.green : '#2f93dd';
+    const ersCol = deploying ? '#8fd0ff' : harvesting ? C.green : C.steel;
+    const eX = rX, eY = barY + 52, eW = rW, eH = 12;
     c.fillStyle = 'rgba(0,0,0,0.35)';
     c.fillRect(eX, eY, eW, eH);
-    this._bar(eX + 1.5, eY + 1.5, eW - 3, eH - 3, this._shownErs, ersCol, { glow: deploying || harvesting, track: 'rgba(255,255,255,0.07)' });
-    c.strokeStyle = 'rgba(255,255,255,0.20)'; c.lineWidth = 1;
+    this._bar(eX + 1.5, eY + 1.5, eW - 3, eH - 3, this._shownErs, ersCol, {
+      glow: deploying || harvesting, track: 'rgba(255,255,255,0.07)',
+    });
+    c.strokeStyle = 'rgba(255,255,255,0.20)'; c.lineWidth = this._dev(1);
     c.strokeRect(eX + 0.5, eY + 0.5, eW - 1, eH - 1);
-    for (let i = 1; i < 4; i++) {
-      c.fillStyle = 'rgba(5,8,13,0.85)';
-      c.fillRect(Math.round(eX + (eW * i) / 4), eY + 1.5, 1, eH - 3);
-    }
-    this._label('ERS', eX, barY + 88, { size: 8.5 });
-    this._text(`${Math.round(this._shownErs * 100)}%`, eX + eW, barY + 88, {
-      size: 14, weight: 700, align: 'right', font: F_NUM, colour: ersCol,
+    for (let i = 1; i < 4; i++) this._hair(eX + (eW * i) / 4, eY + 1.5, this._dev(1), eH - 3, 'rgba(5,8,13,0.85)');
+    // The bar is obviously the ERS store, so its own label carries the state
+    // instead of a third word fighting for the same 40 px.
+    this._label(deploying ? 'DEPLOY' : harvesting ? 'HARVEST' : 'ERS', eX, barY + barH - 16, {
+      colour: deploying || harvesting ? ersCol : C.faint,
     });
-    if (deploying || harvesting) {
-      this._text(deploying ? 'DEPLOY' : 'HARVEST', eX + eW / 2 + 6, barY + 88, {
-        size: 9.5, weight: 700, align: 'center', spacing: 1.6, colour: ersCol,
-        glow: hexA(ersCol, 0.6), glowBlur: 8,
-      });
-    }
-    // Driver plate, hung off the left shoulder of the bar.
-    const me = race.standings?.find((s) => s.index === playerIndex);
-    const pos = me?.position ?? 1;
-    const teamCol = me?.colour ?? '#ffffff';
-    const pw = 152, ph = 76;
-    const px = barX - pw - 12, py = barY + barH - ph;
-    this._panel('pos', px, py, pw, ph, {
-      cut: { tl: 16, br: 16 }, accent: teamCol, accentH: 3,
-      top: 'rgba(16,21,30,0.64)', bottom: 'rgba(5,8,13,0.84)',
-    });
-    this._label('POS', px + 14, py + 18, { size: 8.5 });
-    this._text(String(pos), px + 62, py + ph - 15, {
-      size: 54, weight: 700, align: 'right', font: F_NUM, slant: 11, baseline: 'alphabetic',
-    });
-    c.fillStyle = hexA(teamCol, 0.9);
-    c.fillRect(px + 72, py + 16, 3, ph - 30);
-    this._text(me?.code ?? '---', px + 84, py + 38, {
-      size: 21, weight: 700, spacing: 1.4, baseline: 'alphabetic',
-    });
-    // Car number when the session provides one, otherwise the live interval.
-    const num = me?.number;
-    this._text(num != null ? `#${num}` : (me?.gapText ?? ''), px + 84, py + 57, {
-      size: 15, weight: 600, font: F_NUM, baseline: 'alphabetic', colour: C.dim,
+    this._text(`${Math.round(this._shownErs * 100)}%`, eX + eW, barY + barH - 16, {
+      size: 15, weight: 700, align: 'right', font: F_NUM, colour: ersCol,
     });
   }
 
-  _pushTrace(throttle, brake) {
-    const buf = this._trace_buf ?? (this._trace_buf = { t: new Float32Array(TRACE_N), b: new Float32Array(TRACE_N), i: 0 });
-    buf.t[buf.i] = clamp(throttle, 0, 1);
-    buf.b[buf.i] = clamp(brake, 0, 1);
-    buf.i = (buf.i + 1) % TRACE_N;
-  }
-
-  /** Rolling throttle/brake trace — the world-feed telemetry inset. */
-  _trace(x, y, w, h) {
+  /**
+   * The shift-light strip: a true annulus (one `arc` stroke per segment, so the
+   * outer edge is analytically smooth), on its own dark shelf so it never sits
+   * on live scene pixels, ramped green -> amber -> red and flashing violet on
+   * the limiter.
+   */
+  _rpmStrip(barX, barY, barW, limiter) {
     const c = this.ctx;
-    const buf = this._trace_buf;
-    c.save();
-    c.fillStyle = 'rgba(0,0,0,0.30)';
-    c.fillRect(x, y, w, h);
-    c.strokeStyle = 'rgba(255,255,255,0.13)';
-    c.lineWidth = 1;
-    c.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-    c.fillStyle = 'rgba(255,255,255,0.07)';
-    c.fillRect(x + 1, y + h / 2, w - 2, 1);
+    const cx = barX + barW / 2;
+    const R = 1180;
+    const chord = Math.min(barW - 200, 360);
+    const half = Math.asin(chord / 2 / R);
+    // The ARC SAGS at its ends. Offsetting only by a constant put the outer
+    // segments inside the bar's top edge, which is what swallowed them.
+    const sag = R - Math.sqrt(R * R - (chord / 2) * (chord / 2));
+    const cy = barY - LAYOUT.U * 0.75 - sag + R;
+    const segs = 21;
+    const segA = (half * 2) / segs;
+    const gapA = segA * 0.16;
+    // A real wheel's limiter LEDs are ON briefly and OFF for longer, so the ramp
+    // underneath is still readable while they blink.
+    const flash = limiter && Math.floor(this.time * 12) % 3 === 0;
 
+    c.save();
+    c.lineCap = 'butt';
+    // The shelf: a wide, soft, dark stroke under the whole arc extent.
     c.beginPath();
-    c.rect(x + 1, y + 1, w - 2, h - 2);
-    c.clip();
-    const dx = (w - 2) / (TRACE_N - 1);
-    for (const [arr, colour, fill] of [[buf.b, C.red, 'rgba(255,59,48,0.24)'], [buf.t, C.green, 'rgba(34,224,124,0.22)']]) {
+    c.arc(cx, cy, R, -Math.PI / 2 - half - 0.010, -Math.PI / 2 + half + 0.010);
+    c.strokeStyle = 'rgba(5,8,13,0.72)';
+    c.lineWidth = 26;
+    c.shadowColor = 'rgba(0,0,0,0.5)';
+    c.shadowBlur = 10;
+    c.stroke();
+    c.shadowBlur = 0;
+    c.strokeStyle = 'rgba(255,255,255,0.09)';
+    c.lineWidth = this._dev(1);
+    for (const rr of [R - 12.5, R + 12.5]) {
       c.beginPath();
-      c.moveTo(x + 1, y + h - 1);
-      for (let i = 0; i < TRACE_N; i++) {
-        const v = arr[(buf.i + i) % TRACE_N];
-        c.lineTo(x + 1 + i * dx, y + h - 2 - v * (h - 4));
-      }
-      c.lineTo(x + w - 1, y + h - 1);
-      c.closePath();
-      c.fillStyle = fill;
-      c.fill();
-      c.strokeStyle = colour;
-      c.lineWidth = 1.4;
+      c.arc(cx, cy, rr, -Math.PI / 2 - half - 0.010, -Math.PI / 2 + half + 0.010);
       c.stroke();
     }
+    for (let i = 0; i < segs; i++) {
+      const p = i / (segs - 1);
+      // The strip covers the top of the range: first LED at 45%, last at 99.5%.
+      const thr = 0.45 + p * 0.545;
+      const lit = this._shownRpm >= thr;
+      const col = flash ? C.purple
+        : !lit ? 'rgba(190,210,230,0.13)'
+          : thr < 0.80 ? C.green : thr < 0.92 ? C.amber : C.red;
+      c.beginPath();
+      c.arc(cx, cy, R, -Math.PI / 2 - half + i * segA + gapA * 0.5, -Math.PI / 2 - half + (i + 1) * segA - gapA * 0.5);
+      c.strokeStyle = col;
+      c.lineWidth = 15;
+      if (lit || flash) { c.shadowColor = col; c.shadowBlur = 10; } else { c.shadowBlur = 0; }
+      c.stroke();
+      c.shadowBlur = 0;
+    }
     c.restore();
-    this._label('TELEMETRY', x + 5, y + 9, { size: 7.5, colour: 'rgba(223,233,243,0.4)' });
   }
 
   _pedal(x, y, w, h, t, colour) {
@@ -729,300 +778,280 @@ export class HUD {
       c.fillRect(x, y + h - fh, w, fh);
       c.restore();
     }
-    c.strokeStyle = 'rgba(255,255,255,0.14)'; c.lineWidth = 1;
+    c.strokeStyle = 'rgba(255,255,255,0.16)'; c.lineWidth = this._dev(1);
     c.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-    for (let i = 1; i < 4; i++) {
-      c.fillStyle = 'rgba(5,8,13,0.6)';
-      c.fillRect(x, y + (h * i) / 4, w, 1);
-    }
+    for (let i = 1; i < 4; i++) this._hair(x, y + (h * i) / 4, w, this._dev(1), 'rgba(5,8,13,0.55)');
   }
 
-  // ── lap / delta / sector column ───────────────────────────────────────────
+  // ── timing block (lap / sectors / delta) ──────────────────────────────────
 
-  _timingCard(x, y, race, dt) {
-    const w = 268;
-    const h = 140;
-    this._panel('lap', x, y, w, h, { cut: { bl: 14 }, top: 'rgba(16,21,30,0.60)', bottom: 'rgba(5,8,13,0.78)' });
+  _timing(x, y, race, frame, dt) {
+    const c = this.ctx;
+    const w = LAYOUT.timingW, h = LAYOUT.timingH;
+    const U = LAYOUT.U;
+    this._panel('timing', x, y, w, h, { cut: { bl: LAYOUT.cut }, top: 'rgba(16,21,30,0.62)' });
 
+    // Header: the label, and the conditions (the only place they appear).
     this._label('LAP TIME', x + 12, y + 15);
-    const sessionBest = race.bestOverall;
-    const bestT = parseTime(race.bestLapText);
-    const hasBest = isFinite(bestT);
-    const isBest = hasBest && isFinite(sessionBest) && Math.abs(bestT - sessionBest) < 1e-3;
+    const cond = String(frame.weather?.label ?? race.weatherLabel ?? 'DRY').toUpperCase();
+    this._label(cond, x + w - 12, y + 15, { align: 'right', colour: C.dim });
 
-    this._text(race.currentLapText ?? '--:--.---', x + w - 12, y + 44, {
-      size: 36, weight: 700, align: 'right', font: F_NUM, slant: 8,
-      baseline: 'alphabetic', spacing: 0.2, shadow: 'rgba(0,0,0,0.5)',
+    // Current lap, the loudest numeral in the block.
+    this._text(race.currentLapText ?? '--:--.---', x + w - 12, y + 48, {
+      size: 34, weight: 700, align: 'right', font: F_NUM, slant: 8,
+      baseline: 'alphabetic', shadow: 'rgba(0,0,0,0.5)',
     });
 
-    const rowY = y + 64;
-    this._label('LAST', x + 12, rowY + 8);
-    this._text(race.lastLapText ?? '--:--.---', x + w - 12, rowY + 8, {
-      size: 17, weight: 600, align: 'right', font: F_NUM,
-      colour: isFinite(parseTime(race.lastLapText)) ? C.text : C.faint,
-    });
-    this._label('BEST', x + 12, rowY + 28);
-    this._text(race.bestLapText ?? '--:--.---', x + w - 12, rowY + 28, {
-      size: 17, weight: 700, align: 'right', font: F_NUM,
-      colour: !hasBest ? C.faint : isBest ? C.purple : C.green,
-    });
-
-    // Sector strip.
+    // Sector strip. Splits banked this lap read in their colour; the previous
+    // lap's carry forward at 45% white until this lap overwrites them.
     const st = race.sectorStatus ?? ['', '', ''];
     const times = race.sectorTimes;
-    const sw = (w - 24 - 8) / 3;
+    const prevTimes = race.prevSectorTimes;
+    const cell = (w - 24 - U) / 3;
     for (let i = 0; i < 3; i++) {
-      const sx = x + 12 + i * (sw + 4);
-      const col = sectorColour(st[i]);
-      const t = times?.[i];
-      this._text(isFinite(t) && t > 0 ? t.toFixed(3) : '--.---', sx + sw / 2, y + h - 16, {
-        size: 13, weight: 700, align: 'center', font: F_NUM, baseline: 'alphabetic',
-        colour: isFinite(t) && t > 0 ? col : C.faint,
-      });
-      this._slab(sx, y + h - 11, sw, 5, 2.5);
-      this.ctx.fillStyle = col;
-      this.ctx.fill();
+      const sx = x + 12 + i * (cell + U / 2);
+      const live = isFinite(times?.[i]) && times[i] > 0;
+      const old = !live && isFinite(prevTimes?.[i]) && prevTimes[i] > 0;
+      const col = live ? sectorColour(st[i]) : old ? 'rgba(255,255,255,0.45)' : C.faint;
+      this._text(live ? times[i].toFixed(3) : old ? prevTimes[i].toFixed(3) : '--.---',
+        sx + cell / 2, y + 66, {
+          size: 14, weight: 700, align: 'center', font: F_NUM, baseline: 'alphabetic', colour: col,
+        });
+      c.fillStyle = live ? sectorColour(st[i]) : old ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.10)';
+      c.fillRect(sx, y + 71, cell, 4);
     }
-    return h;
-  }
 
-  _deltaCard(x, y, race, dt) {
-    const w = 268, h = 54;
+    this._hair(x + 12, y + 86, w - 24, this._dev(1));
+
+    // LAST / BEST. This is the only place either appears on the HUD.
+    const bestT = parseTime(race.bestLapText);
+    const hasBest = isFinite(bestT);
+    const sessionBest = race.bestOverall;
+    const isSessionBest = hasBest && isFinite(sessionBest) && Math.abs(bestT - sessionBest) < 1e-3;
+    this._label('LAST', x + 12, y + 102);
+    this._text(race.lastLapText ?? '--:--.---', x + w - 12, y + 102, {
+      size: 17, weight: 600, align: 'right', font: F_NUM, baseline: 'middle',
+      colour: isFinite(parseTime(race.lastLapText)) ? C.text : C.faint,
+    });
+    this._label('BEST', x + 12, y + 124);
+    this._text(race.bestLapText ?? '--:--.---', x + w - 12, y + 124, {
+      size: 17, weight: 700, align: 'right', font: F_NUM, baseline: 'middle',
+      colour: !hasBest ? C.faint : isSessionBest ? C.purple : C.green,
+    });
+
+    // Delta to the driver's own best, as a signed number and a centre-zero rule
+    // along the panel's bottom edge.
     const delta = race.delta ?? 0;
     this._deltaSmooth = approach(this._deltaSmooth, delta, 6, dt);
     const d = this._deltaSmooth;
-    const ahead = d < 0;
-    const col = ahead ? C.green : C.red;
-    this._panel('delta', x, y, w, h, { cut: { bl: 14 }, top: 'rgba(16,21,30,0.58)', bottom: 'rgba(5,8,13,0.76)' });
-    this._label('DELTA', x + 12, y + 14);
     const live = isFinite(d) && (race.deltaText || Math.abs(d) > 1e-4);
-    if (live) this._label(ahead ? 'GAINING' : 'LOSING', x + 62, y + 14, { colour: hexA(col, 0.85) });
-    const txt = live ? `${d >= 0 ? '+' : '-'}${Math.abs(d).toFixed(3)}` : '--.---';
-    this._text(txt, x + w - 12, y + 24, {
-      size: 28, weight: 700, align: 'right', font: F_NUM, slant: 8, baseline: 'alphabetic',
-      colour: live ? col : C.faint,
-    });
-
-    // Centre-zero bar: ±1.5 s of scale.
-    const bx = x + 12, bw = w - 24, by = y + h - 14, bh = 6;
-    const c = this.ctx;
+    const col = d < 0 ? C.green : C.red;
+    this._label('DELTA', x + 12, y + h - 17);
+    if (live) {
+      this._text(`${d >= 0 ? '+' : '-'}${Math.abs(d).toFixed(3)}`, x + w - 12, y + h - 16, {
+        size: 19, weight: 700, align: 'right', font: F_NUM, baseline: 'middle', colour: col,
+      });
+    } else {
+      this._text('--.---', x + w - 12, y + h - 16, {
+        size: 19, weight: 700, align: 'right', font: F_NUM, baseline: 'middle', colour: C.faint,
+      });
+    }
+    const bx = x + 12, bw = w - 24, by = y + h - 6;
     c.fillStyle = 'rgba(255,255,255,0.07)';
-    c.fillRect(bx, by, bw, bh);
-    const mid = bx + bw / 2;
-    const t = clamp(d / 1.5, -1, 1);
-    c.fillStyle = hexA(col, 0.9);
-    if (t >= 0) c.fillRect(mid, by, (bw / 2) * t, bh);
-    else c.fillRect(mid + (bw / 2) * t, by, (bw / 2) * -t, bh);
-    c.fillStyle = 'rgba(255,255,255,0.75)';
-    c.fillRect(mid - 0.5, by - 2, 1, bh + 4);
+    c.fillRect(bx, by, bw, 3);
+    if (live) {
+      const mid = bx + bw / 2;
+      const t = clamp(d / 1.5, -1, 1);
+      c.fillStyle = hexA(col, 0.92);
+      if (t >= 0) c.fillRect(mid, by, (bw / 2) * t, 3);
+      else c.fillRect(mid + (bw / 2) * t, by, (bw / 2) * -t, 3);
+    }
+    this._hair(bx + bw / 2, by - 1, this._dev(1), 5, 'rgba(255,255,255,0.7)');
     return h;
   }
 
-  // ── tyres, fuel ───────────────────────────────────────────────────────────
+  // ── tyres ─────────────────────────────────────────────────────────────────
 
-  _tyreCard(x, y, tel, race, dt) {
-    const w = 214, h = 178;
+  /**
+   * Four corners, three bands each. The physics publishes ONE surface
+   * temperature per tyre, so the bands are an inference, not a lie: the shoulder
+   * loaded by the current corner runs hotter than the inner one, fronts pick up
+   * brake heat and rears traction heat, and the numeral is the CORE temperature
+   * (which is what a pit wall quotes, and what stays inside the 90-110 window on
+   * a straight while the surface cools into the airstream).
+   */
+  _tyres(x, y, tel, race) {
     const c = this.ctx;
-    this._panel('tyres', x, y, w, h, { cut: { tl: 14 }, top: 'rgba(16,21,30,0.60)', bottom: 'rgba(5,8,13,0.78)' });
+    const w = LAYOUT.tyreW, h = LAYOUT.tyreH;
+    this._panel('tyres', x, y, w, h, { cut: { tl: LAYOUT.cut } });
 
     const compound = tel.compound ?? 'soft';
     const comp = COMPOUNDS[compound] ?? COMPOUNDS.soft;
-    this._label('TYRES', x + 13, y + 16);
-    // Compound button.
-    const bx = x + w - 24, by = y + 17;
-    c.beginPath(); c.arc(bx, by, 9.5, 0, Math.PI * 2);
-    c.fillStyle = 'rgba(6,9,14,0.9)'; c.fill();
-    c.lineWidth = 2.6; c.strokeStyle = comp.colour; c.stroke();
-    this._text(comp.letter, bx, by + 0.6, { size: 11, weight: 700, align: 'center', colour: comp.colour });
+    this._label('TYRES', x + 12, y + 15);
+    this._compound(x + w - 22, y + 15, 8.5, comp);
     const age = tel.tyreAge ?? Math.max(0, (race.lap ?? 1) - 1);
-    this._text(`${age} LAP${age === 1 ? '' : 'S'}`, bx - 16, by + 0.5, {
-      size: 11.5, weight: 600, align: 'right', font: F_NUM, colour: C.dim,
+    this._text(`${age}L`, x + w - 36, y + 15, {
+      size: 15, weight: 700, align: 'right', font: F_NUM, colour: C.dim,
     });
 
-    // Wear estimate — replaced by telemetry.tyreWear when the physics exposes it.
-    const wear = tel.tyreWear ?? this._estimateWear(tel, dt);
-
-    const cw = 62, ch = 46, gx = 22, gy = 12;
+    const wear = tel.tyreWear ?? this._estimateWear(tel);
+    const cw = 74, ch = 32, gx = 12, gy = LAYOUT.U;
     const ox = x + (w - (cw * 2 + gx)) / 2;
-    const oy = y + 34;
-    // Faint chassis between the tyres so it reads as a plan view.
-    c.save();
-    c.strokeStyle = 'rgba(255,255,255,0.10)';
-    c.lineWidth = 1;
-    c.beginPath();
-    c.moveTo(x + w / 2, oy + 6); c.lineTo(x + w / 2, oy + ch * 2 + gy - 6);
-    c.moveTo(ox + cw, oy + ch / 2); c.lineTo(ox + cw + gx, oy + ch / 2);
-    c.moveTo(ox + cw, oy + ch + gy + ch / 2); c.lineTo(ox + cw + gx, oy + ch + gy + ch / 2);
-    c.stroke();
-    c.restore();
+    const oy = y + 30;
+
+    // Steering tells us which shoulder the corner is loading (positive steer =
+    // right, so a right-hander loads the car's LEFT shoulders).
+    const shoulder = -clamp((tel.steer ?? 0) * 2.4, -1, 1);
+    const work = clamp(Math.abs(tel.gLat ?? 0) / 3.2, 0, 1);
 
     for (let i = 0; i < 4; i++) {
       const tx = ox + (i % 2) * (cw + gx);
-      const ty = oy + Math.floor(i / 2) * (ch + gy);
-      const temp = tel.tyreTemp?.[i] ?? 88;
-      const col = tyreTempColour(temp);
-      const outer = i % 2 === 0 ? 'left' : 'right';
+      const ty = oy + (i < 2 ? 0 : ch + gy);
+      const core = tel.tyreCore?.[i] ?? tel.tyreTemp?.[i] ?? 92;
+      const longHeat = i < 2 ? (tel.brake ?? 0) * 5 : (tel.throttle ?? 0) * 4;
+      const load = clamp(tel.tyreLoad?.[i] ?? 1, 0, 2);
 
-      this._shape(tx, ty, cw, ch, i % 2 === 0 ? { tl: 8, bl: 8 } : { tr: 8, br: 8 });
-      const g = c.createLinearGradient(0, ty, 0, ty + ch);
-      g.addColorStop(0, hexA(col, 0.92));
-      g.addColorStop(1, hexA(col, 0.55));
-      c.fillStyle = g;
-      c.fill();
-      c.strokeStyle = 'rgba(0,0,0,0.45)'; c.lineWidth = 1; c.stroke();
+      // Three bands, car-left to car-right, each with its own temperature.
+      const bw = (cw - 2) / 3;
+      for (let b = 0; b < 3; b++) {
+        const across = b - 1;                        // -1 left, 0 mid, +1 right
+        const t = core + longHeat + across * shoulder * work * 13 - Math.abs(across) * 2.5 + (load - 1) * 4;
+        const g = c.createLinearGradient(0, ty, 0, ty + ch);
+        g.addColorStop(0, hexA(tyreTempColour(t), 0.95));
+        g.addColorStop(1, hexA(tyreTempColour(t), 0.62));
+        c.fillStyle = g;
+        c.fillRect(tx + 1 + b * bw, ty, bw - this._dev(1), ch);
+      }
+      c.strokeStyle = 'rgba(0,0,0,0.5)'; c.lineWidth = this._dev(1);
+      c.strokeRect(tx + 0.5, ty + 0.5, cw - 1, ch - 1);
 
-      // Tread grooves.
-      c.save();
-      this._shape(tx, ty, cw, ch, i % 2 === 0 ? { tl: 8, bl: 8 } : { tr: 8, br: 8 });
-      c.clip();
-      c.fillStyle = 'rgba(0,0,0,0.14)';
-      for (let g2 = 0; g2 < 3; g2++) c.fillRect(tx + 8 + g2 * 16, ty, 3, ch);
-      c.restore();
-
-      this._text(String(Math.round(temp)), tx + cw / 2 + 4, ty + ch / 2 + 9, {
-        size: 25, weight: 700, align: 'right', font: F_NUM, baseline: 'alphabetic',
-        colour: 'rgba(5,8,12,0.94)',
+      // Numerals in ink ON the block — the grey-on-cyan version was invisible.
+      this._text(String(Math.round(core)), tx + cw - 6, ty + ch - 8, {
+        size: 20, weight: 700, align: 'right', font: F_NUM, baseline: 'alphabetic',
+        colour: 'rgba(11,26,34,0.94)',
       });
-      this._text('°', tx + cw / 2 + 6, ty + ch / 2 + 9, {
-        size: 13, weight: 700, align: 'left', baseline: 'alphabetic', colour: 'rgba(5,8,12,0.6)',
-      });
-      this._text(CORNERS[i], tx + 5, ty + 10, {
-        size: 8.5, weight: 700, spacing: 0.8, colour: 'rgba(5,8,12,0.60)',
+      this._text(CORNERS[i], tx + 5, ty + 11, {
+        size: 13, weight: 700, spacing: 0.4, colour: 'rgba(11,26,34,0.82)',
       });
 
-      // Wear on the outboard edge, brake temperature on the inboard edge.
-      const wv = clamp(wear[i] ?? 0, 0, 1);
-      const wx = outer === 'left' ? tx - 7 : tx + cw + 3;
-      c.fillStyle = 'rgba(255,255,255,0.10)';
-      c.fillRect(wx, ty, 4, ch);
-      c.fillStyle = wv > 0.75 ? C.red : wv > 0.5 ? C.amber : C.green;
-      c.fillRect(wx, ty + ch * wv, 4, ch * (1 - wv));
-
-      const bt = clamp(((tel.brakeTemp?.[i] ?? 260) - 120) / 700, 0, 1);
-      const bx2 = outer === 'left' ? tx + cw + 1 : tx - 3;
-      const bg = c.createLinearGradient(0, ty + ch, 0, ty);
-      bg.addColorStop(0, hexA('#ff5a17', 0.15));
-      bg.addColorStop(1, hexA('#ff5a17', 0.95));
-      c.fillStyle = 'rgba(255,255,255,0.06)';
-      c.fillRect(bx2, ty, 2, ch);
-      c.fillStyle = bg;
-      c.fillRect(bx2, ty + ch * (1 - bt), 2, ch * bt);
+      // Wear as a bottom-edge fill INSIDE the block: slate until it matters.
+      const life = 1 - clamp(wear[i] ?? 0, 0, 1);
+      c.fillStyle = 'rgba(11,26,34,0.45)';
+      c.fillRect(tx + 1, ty + ch - 4, cw - 2, 3);
+      c.fillStyle = life < 0.2 ? C.red : life < 0.4 ? C.amber : hexA(C.slate, 0.85);
+      c.fillRect(tx + 1, ty + ch - 4, (cw - 2) * life, 3);
     }
 
-    // Fuel.
-    const fy = y + h - 26;
-    const laps = race.totalLaps ?? 24;
-    const lapNow = race.lap ?? 1;
-    const prog = clamp((lapNow - 1 + this._lapFraction(tel)) / laps, 0, 1);
-    const fuel = tel.fuelKg ?? 103 * (1 - prog) + 1.5;
-    const perLap = 103 / laps;
-    const margin = fuel / perLap - (laps - lapNow + 1 - this._lapFraction(tel));
-    this._label('FUEL', x + 13, fy + 2);
-    this._text(`${fuel.toFixed(1)}`, x + 62, fy + 3, { size: 17, weight: 700, font: F_NUM, baseline: 'middle' });
-    this._text('kg', x + 62 + this._measure(fuel.toFixed(1), { size: 17, weight: 700, font: F_NUM }) + 3, fy + 4, {
-      size: 9.5, weight: 700, colour: C.dim,
-    });
-    this._text(`${margin >= 0 ? '+' : ''}${margin.toFixed(2)}`, x + w - 13, fy + 3, {
-      size: 15, weight: 700, align: 'right', font: F_NUM,
-      colour: margin >= 0 ? C.green : C.red,
-    });
-    this._label('LAP', x + w - 13 - this._measure(`${margin >= 0 ? '+' : ''}${margin.toFixed(2)}`, { size: 15, weight: 700, font: F_NUM }) - 5, fy + 3, { align: 'right' });
-    this._bar(x + 13, y + h - 12, w - 26, 4, fuel / 103, hexA('#9fd8ff', 0.85));
-    return h;
+    // Temperature ramp legend with a 1 px bracket on the operating window, so
+    // blue / green / red are anchored to something.
+    const lx = x + 12, lw = w - 24, ly = y + h - 14;
+    const g = c.createLinearGradient(lx, 0, lx + lw, 0);
+    for (let i = 0; i <= 8; i++) {
+      const t = lerp(52, 138, i / 8);
+      g.addColorStop(i / 8, tyreTempColour(t));
+    }
+    c.fillStyle = g;
+    c.fillRect(lx, ly, lw, 4);
+    const at = (t) => lx + lw * clamp((t - 52) / 86, 0, 1);
+    c.fillStyle = 'rgba(255,255,255,0.92)';
+    for (const t of TYRE_WINDOW) c.fillRect(this._snap(at(t)), ly - 3, this._dev(1), 10);
+    c.fillRect(this._snap(at(TYRE_WINDOW[0])), ly - 3, at(TYRE_WINDOW[1]) - at(TYRE_WINDOW[0]), this._dev(1));
   }
 
-  _lapFraction(tel) {
-    if (!this.circuit || !isFinite(tel.trackS)) return 0;
-    return clamp(tel.trackS / this.circuit.length, 0, 1);
-  }
-
-  _estimateWear(tel, dt) {
+  _estimateWear(tel) {
     const slipR = tel.slipRatio, slipA = tel.slipAngle;
     for (let i = 0; i < 4; i++) {
       const s = Math.abs(slipR?.[i] ?? 0) + Math.abs(slipA?.[i] ?? 0) * 1.6;
-      this._wear[i] = clamp(this._wear[i] + (0.0004 + s * 0.0022) * dt, 0, 1);
+      this._wear[i] = clamp(this._wear[i] + (0.0004 + s * 0.0022) / 60, 0, 1);
     }
     return this._wear;
   }
 
   // ── minimap ───────────────────────────────────────────────────────────────
 
-  _minimap(x, y, size, cars, playerIndex, race) {
+  /**
+   * No title, no footer, no glow. A 2-device-pixel trace, DRS zones stroked
+   * UNDER it so a dot pile can never hide them, and a de-clutter rule that fans
+   * a train of cars out perpendicular to the track instead of stacking them
+   * into a bead necklace.
+   */
+  _minimap(x, y, size, cars, playerIndex) {
     const c = this.ctx;
     const circuit = this.circuit;
     if (!circuit) return;
     if (!this._miniPath || this._miniSize !== size) this._buildMiniPath(size);
 
-    this._panel('mini', x, y, size, size, { cut: { tl: 14, br: 14 }, top: 'rgba(14,19,27,0.55)', bottom: 'rgba(5,8,13,0.72)' });
-    this._label('CIRCUIT MAP', x + 12, y + 14);
+    this._panel('mini', x, y, size, size, { cut: { tr: LAYOUT.cut } });
 
     c.save();
-    c.translate(x, y);
-
-    // Casing, then the ribbon, then sector-coloured overlays.
+    c.translate(this._snap(x), this._snap(y));
     c.lineJoin = 'round'; c.lineCap = 'round';
-    c.strokeStyle = 'rgba(0,0,0,0.55)'; c.lineWidth = 7.5; c.stroke(this._miniPath);
-    c.strokeStyle = 'rgba(190,208,226,0.30)'; c.lineWidth = 5.5; c.stroke(this._miniPath);
-    c.strokeStyle = 'rgba(236,244,252,0.92)'; c.lineWidth = 1.8; c.stroke(this._miniPath);
 
-    // DRS zones in cyan.
+    // Casing, DRS zones, then the trace on top: 2 device px, no shadow.
+    c.strokeStyle = 'rgba(4,7,11,0.8)'; c.lineWidth = this._dev(7); c.stroke(this._miniPath);
     for (const path of this._miniDrs) {
-      c.strokeStyle = hexA(C.cyan, 0.9);
-      c.lineWidth = 2.6;
+      c.strokeStyle = C.steel;
+      c.lineWidth = this._dev(7);
       c.stroke(path);
     }
+    c.strokeStyle = 'rgba(216,226,235,0.94)'; c.lineWidth = this._dev(2); c.stroke(this._miniPath);
 
-    // Sector boundaries; the start/finish gets a chequered block.
+    // Start/finish as a single bar; sector boundaries as short perpendicular
+    // ticks (the local `right` vector, which is perpendicular by construction).
     for (let i = 0; i < this._miniSectorMarks.length; i++) {
       const m = this._miniSectorMarks[i];
-      if (i === 0) {
-        c.save();
-        c.translate(m.x, m.y);
-        c.rotate(Math.atan2(m.ny, m.nx));
-        for (let q = 0; q < 6; q++) {
-          c.fillStyle = q % 2 ? '#ffffff' : '#12161c';
-          c.fillRect(-6 + q * 2, -3.5, 2, 3.5);
-          c.fillStyle = q % 2 ? '#12161c' : '#ffffff';
-          c.fillRect(-6 + q * 2, 0, 2, 3.5);
-        }
-        c.restore();
-      } else {
-        c.strokeStyle = 'rgba(255,255,255,0.6)';
-        c.lineWidth = 1.6;
-        c.beginPath();
-        c.moveTo(m.x - m.nx * 5, m.y - m.ny * 5);
-        c.lineTo(m.x + m.nx * 5, m.y + m.ny * 5);
-        c.stroke();
-      }
+      const len = i === 0 ? 6 : 4;
+      c.strokeStyle = i === 0 ? '#ffffff' : 'rgba(255,255,255,0.42)';
+      c.lineWidth = this._dev(i === 0 ? 2 : 1);
+      c.beginPath();
+      c.moveTo(m.x - m.nx * len, m.y - m.ny * len);
+      c.lineTo(m.x + m.nx * len, m.y + m.ny * len);
+      c.stroke();
     }
 
+    // Dots. Base positions first, then fan out any train.
+    const R = 3.0;
+    const dots = [];
     for (const car of cars ?? []) {
       const p = circuit.sampleAt(car.s);
-      const px = this._mini.ox + (p.position.x + p.right.x * car.lateral) * this._mini.scale;
-      const py = this._mini.oy + (p.position.z + p.right.z * car.lateral) * this._mini.scale;
-      const me = car.index === playerIndex;
-      c.beginPath();
-      c.arc(px, py, me ? 4.4 : 2.9, 0, Math.PI * 2);
-      c.fillStyle = me ? '#ffffff' : car.colour;
-      if (me) { c.shadowColor = '#ffffff'; c.shadowBlur = 9; }
-      c.fill();
-      c.shadowBlur = 0;
-      c.strokeStyle = 'rgba(4,7,11,0.85)';
-      c.lineWidth = me ? 1.5 : 1;
+      const nx = p.right.x, nz = p.right.z;
+      const nl = Math.hypot(nx, nz) || 1;
+      dots.push({
+        s: car.s,
+        bx: this._mini.ox + (p.position.x + p.right.x * car.lateral) * this._mini.scale,
+        by: this._mini.oy + (p.position.z + p.right.z * car.lateral) * this._mini.scale,
+        nx: nx / nl, ny: nz / nl,
+        me: car.index === playerIndex,
+        colour: car.colour,
+      });
+    }
+    dots.sort((a, b) => a.s - b.s);
+    let tier = 0, sign = 1, prev = null;
+    for (const d of dots) {
+      d.x = d.bx; d.y = d.by;
+      if (prev && Math.hypot(d.bx - prev.bx, d.by - prev.by) < R * 1.5) {
+        tier++;
+        const mag = R * 1.9 * Math.ceil(tier / 2) * sign;
+        d.x += d.nx * mag; d.y += d.ny * mag;
+        sign = -sign;
+      } else { tier = 0; sign = 1; }
+      prev = d;
+    }
+    for (const d of dots) {
+      if (d.me) continue;
+      c.beginPath(); c.arc(d.x, d.y, R, 0, Math.PI * 2);
+      c.fillStyle = d.colour; c.fill();
+      c.strokeStyle = 'rgba(4,7,11,0.9)'; c.lineWidth = this._dev(1); c.stroke();
+    }
+    const meDot = dots.find((d) => d.me);
+    if (meDot) {
+      c.beginPath(); c.arc(meDot.x, meDot.y, R * 1.6, 0, Math.PI * 2);
+      c.fillStyle = '#ffffff'; c.fill();
+      c.strokeStyle = '#ffffff'; c.lineWidth = this._dev(2);
+      c.beginPath(); c.arc(meDot.x, meDot.y, R * 1.6 + this._dev(2), 0, Math.PI * 2);
       c.stroke();
     }
     c.restore();
-
-    // Sector legend along the bottom edge.
-    const st = race.sectorStatus ?? ['', '', ''];
-    for (let i = 0; i < 3; i++) {
-      const sw = (size - 24 - 8) / 3;
-      const sx = x + 12 + i * (sw + 4);
-      this._slab(sx, y + size - 13, sw, 4, 2);
-      c.fillStyle = sectorColour(st[i]);
-      c.fill();
-      this._label(`S${i + 1}`, sx + sw / 2, y + size - 20, { align: 'center', size: 8 });
-    }
   }
 
   _buildMiniPath(size) {
@@ -1032,16 +1061,18 @@ export class HUD {
       minX = Math.min(minX, s.position.x); maxX = Math.max(maxX, s.position.x);
       minZ = Math.min(minZ, s.position.z); maxZ = Math.max(maxZ, s.position.z);
     }
-    const padX = 22, padTop = 30, padBot = 32;
-    const availW = size - padX * 2;
-    const availH = size - padTop - padBot;
-    const scale = Math.min(availW / (maxX - minX), availH / (maxZ - minZ));
+    const pad = 18;
+    const avail = size - pad * 2;
+    const scale = Math.min(avail / (maxX - minX), avail / (maxZ - minZ));
     this._mini = {
       scale,
-      ox: padX + (availW - (maxX - minX) * scale) / 2 - minX * scale,
-      oy: padTop + (availH - (maxZ - minZ) * scale) / 2 - minZ * scale,
+      ox: pad + (avail - (maxX - minX) * scale) / 2 - minX * scale,
+      oy: pad + (avail - (maxZ - minZ) * scale) / 2 - minZ * scale,
     };
-    const P = (s) => [this._mini.ox + s.position.x * this._mini.scale, this._mini.oy + s.position.z * this._mini.scale];
+    const P = (s) => [
+      this._snap(this._mini.ox + s.position.x * this._mini.scale),
+      this._snap(this._mini.oy + s.position.z * this._mini.scale),
+    ];
 
     this._miniPath = new Path2D();
     circuit.samples.forEach((s, i) => {
@@ -1050,7 +1081,6 @@ export class HUD {
     });
     this._miniPath.closePath();
 
-    // DRS zones as separate sub-paths.
     this._miniDrs = [];
     for (const z of circuit.drsZones ?? []) {
       const path = new Path2D();
@@ -1064,7 +1094,6 @@ export class HUD {
       this._miniDrs.push(path);
     }
 
-    // Start/finish + sector boundaries.
     this._miniSectorMarks = (circuit.sectorStarts ?? [0]).map((s) => {
       const sm = circuit.sampleAt(s);
       const [px, py] = P(sm);
@@ -1074,16 +1103,20 @@ export class HUD {
     this._miniSize = size;
   }
 
-  // ── event cards ───────────────────────────────────────────────────────────
+  // ── the contextual slot ───────────────────────────────────────────────────
 
-  /** Detect sector completions, personal bests and session bests. */
+  /**
+   * ONE slot, top centre. A flag or a race-control call owns it while it is
+   * true; otherwise the newest personal-best / sector toast gets it for ~3 s.
+   * Nothing is drawn when there is nothing to say — which is most of the time,
+   * and is exactly why a broadcast package does not feel like a dashboard.
+   */
   _pumpEvents(race, dt) {
     const st = race.sectorStatus ?? ['', '', ''];
     const lap = race.lap ?? 1;
     if (lap !== this._prevLap) {
       this._prevLap = lap;
       this._prevSectors = ['', '', ''];
-      this._lapMark = this.time;
       this._sectorMark = this.time;
       const last = parseTime(race.lastLapText);
       if (isFinite(last) && last > 0) {
@@ -1092,15 +1125,13 @@ export class HUD {
         const personal = last <= (this._personalBest ?? Infinity) + 1e-3;
         this._personalBest = Math.min(this._personalBest, last);
         if (session || personal) {
-          this._pushCard({
-            kind: session ? 'fastest' : 'pb',
+          this._push({
+            key: 'lap',
             title: session ? 'FASTEST LAP' : 'PERSONAL BEST',
             value: formatLapTime(last),
-            // A PERSONAL BEST card is about the player, so it must never borrow
-            // the fastest-lap holder's code.
             sub: (session ? race.fastestLap?.code : null) ?? race.playerCode ?? '',
             colour: session ? C.purple : C.green,
-            life: session ? 6 : 4.5,
+            life: session ? 4 : 3,
           });
         }
       }
@@ -1110,97 +1141,81 @@ export class HUD {
         this._prevSectors[i] = st[i];
         const t = race.sectorTimes?.[i] ?? this.time - this._sectorMark;
         this._sectorMark = this.time;
-        this._pushCard({
-          kind: 'sector',
-          title: `SECTOR ${i + 1}`,
-          value: t > 0 && t < 300 ? t.toFixed(3) : '--.---',
-          sub: st[i] === 'purple' ? 'SESSION BEST' : st[i] === 'green' ? 'PERSONAL BEST' : '',
-          colour: sectorColour(st[i]),
-          life: 3.4,
-        });
+        if (st[i] === 'purple' || st[i] === 'green') {
+          this._push({
+            key: 'sector',
+            title: `SECTOR ${i + 1}`,
+            value: t > 0 && t < 300 ? t.toFixed(3) : '--.---',
+            sub: st[i] === 'purple' ? 'SESSION BEST' : 'PERSONAL BEST',
+            colour: sectorColour(st[i]),
+            life: 3,
+          });
+        }
       }
     }
-    for (const card of this._cards) card.age += dt;
-    this._cards = this._cards.filter((c) => c.age < c.life);
+    for (const t of this._toasts) t.age += dt;
+    this._toasts = this._toasts.filter((t) => t.age < t.life);
   }
 
-  _pushCard(card) {
-    card.age = 0;
-    this._cards = this._cards.filter((c) => c.kind !== card.kind || c.title !== card.title);
-    this._cards.push(card);
+  _push(toast) {
+    toast.age = 0;
+    this._toasts = this._toasts.filter((t) => t.key !== toast.key);
+    this._toasts.push(toast);
   }
 
-  /** Cards stack upward from `y`, sliding in from the right edge. */
-  _drawCards(right, y) {
+  _slot(frame, race, dt) {
     const c = this.ctx;
-    let cursor = y;
-    for (let i = this._cards.length - 1; i >= 0; i--) {
-      const card = this._cards[i];
-      const w = 268, h = card.kind === 'sector' ? 50 : 58;
-      const inT = clamp(card.age / 0.32, 0, 1);
-      const outT = clamp((card.life - card.age) / 0.28, 0, 1);
-      const e = easeOutBack(inT) * outT;
-      const x = right - w + (1 - e) * (w + 30);
-      const alpha = clamp(e, 0, 1);
-      cursor -= h + 8;
-      c.save();
-      c.globalAlpha = alpha;
-      this._panel(`card${i}`, x, cursor, w, h, {
-        cut: { bl: 14 }, accent: card.colour, accentH: 3,
-        top: hexA(card.colour, 0.20), bottom: 'rgba(5,8,13,0.82)',
-        alpha,
-      });
-      this._label(card.title, x + 12, cursor + 16, { colour: hexA(card.colour, 0.95), size: 10, spacing: 2 });
-      this._text(card.value, x + w - 12, cursor + h - 12, {
-        size: card.kind === 'sector' ? 26 : 30, weight: 700, align: 'right', font: F_NUM,
-        slant: 8, baseline: 'alphabetic', colour: '#ffffff',
-      });
-      if (card.sub) {
-        this._text(card.sub, x + 12, cursor + h - 15, {
-          size: 12, weight: 700, spacing: 1.2, colour: hexA(card.colour, 0.9),
-        });
-      }
-      c.restore();
+    const flag = frame.flag ?? race.flag ?? 'green';
+    const banner = frame.banner ?? race.banner ?? null;
+    let item = null;
+    if (flag !== 'green' || banner) {
+      // A flag owns its colour; an informational race-control call is neutral,
+      // because green in this HUD means personal best and DRS, nothing else.
+      const flagCol = flag === 'yellow' || flag === 'double' ? C.yellow
+        : flag === 'red' ? C.red : flag === 'sc' || flag === 'vsc' ? C.amber
+          : flag === 'blue' ? '#4aa3ff' : C.slate;
+      item = {
+        title: banner ?? (flag === 'sc' ? 'SAFETY CAR' : flag === 'vsc' ? 'VIRTUAL SAFETY CAR'
+          : flag === 'red' ? 'RED FLAG' : flag === 'blue' ? 'BLUE FLAG' : 'YELLOW FLAG'),
+        value: '', sub: race.message?.text ?? '', colour: flagCol, urgent: flag !== 'green',
+      };
+    } else if (this._toasts.length) {
+      item = this._toasts[this._toasts.length - 1];
     }
-  }
 
-  // ── top strip ─────────────────────────────────────────────────────────────
+    this._slotOpen = approach(this._slotOpen, item ? 1 : 0, 16, dt);
+    if (this._slotOpen < 0.01 || !item) return;
+    const e = this._slotOpen;
 
-  _sessionStrip(race, frame) {
-    const c = this.ctx;
-    const w = 330, h = 30;
-    const x = (this.uw - w) / 2, y = 20;
-    const flag = frame.flag ?? 'green';
-    const flagCol = flag === 'yellow' ? C.yellow : flag === 'red' ? C.red : flag === 'sc' ? C.amber : C.green;
-    this._panel('strip', x, y, w, h, { cut: { tl: 12, br: 12 }, top: 'rgba(14,19,27,0.58)', bottom: 'rgba(5,8,13,0.76)' });
+    const titleW = this._labelW(item.title, { size: 14 });
+    const valW = item.value ? this._measure(item.value, { size: 24, weight: 700, font: F_NUM }) : 0;
+    const subW = item.sub ? this._labelW(item.sub) : 0;
+    const inner = titleW + (subW ? subW + LAYOUT.U : 0) + (valW ? valW + LAYOUT.U * 2 : 0);
+    const w = Math.round(inner + LAYOUT.U * 5);
+    const h = 34;
+    const x = Math.round((this.uw - w) / 2);
+    const y = LAYOUT.inset - (1 - e) * (h + LAYOUT.U);
+
     c.save();
-    this._shape(x, y, w, h, { tl: 12, br: 12 });
-    c.clip();
-    c.fillStyle = flagCol;
-    if (flag !== 'green') c.globalAlpha = 0.5 + 0.5 * Math.sin(this.time * 6);
-    c.fillRect(x, y, 6, h);
+    c.globalAlpha = clamp(e, 0, 1);
+    this._panel('slot', x, y, w, h, {
+      cut: { tl: LAYOUT.cut }, accent: item.colour, accentH: 3,
+      top: hexA(item.colour, 0.20), bottom: 'rgba(5,8,13,0.84)',
+    });
+    let cx = x + LAYOUT.U * 2;
+    this._label(item.title, cx, y + h / 2 + 1, { size: 14, colour: hexA(item.colour, 0.98) });
+    cx += titleW + LAYOUT.U;
+    if (item.sub) {
+      this._label(item.sub, cx, y + h / 2 + 1, { colour: C.dim });
+      cx += subW + LAYOUT.U;
+    }
+    if (item.value) {
+      this._text(item.value, x + w - LAYOUT.U * 2, y + h - 9, {
+        size: 24, weight: 700, align: 'right', font: F_NUM, slant: 8,
+        baseline: 'alphabetic', colour: '#ffffff',
+      });
+    }
     c.restore();
-
-    const label = frame.banner ?? (flag === 'sc' ? 'SAFETY CAR' : flag === 'yellow' ? 'YELLOW FLAG' :
-      flag === 'red' ? 'RED FLAG' : (race.phase === 'finished' ? 'CHEQUERED FLAG' : 'RACE'));
-    this._text(label, x + 16, y + h / 2 + 0.5, {
-      size: 12.5, weight: 700, spacing: 2.4, colour: flag === 'green' ? C.text : flagCol,
-    });
-    // Laps remaining, then conditions.
-    const remain = Math.max(0, (race.totalLaps ?? 0) - (race.lap ?? 1) + 1);
-    const mid = x + w - 132;
-    c.fillStyle = 'rgba(255,255,255,0.12)';
-    c.fillRect(mid - 12, y + 8, 1, h - 16);
-    this._text(`${remain}`, mid + 14, y + h / 2 + 1, {
-      size: 16, weight: 700, align: 'right', font: F_NUM,
-    });
-    this._label('LAPS TO GO', mid + 18, y + h / 2 + 1, { size: 8 });
-    c.fillStyle = 'rgba(255,255,255,0.12)';
-    c.fillRect(x + w - 62, y + 8, 1, h - 16);
-    const wx = frame.weather?.label ?? 'DRY';
-    this._text(String(wx).toUpperCase(), x + w - 14, y + h / 2 + 0.5, {
-      size: 11.5, weight: 700, spacing: 1.2, align: 'right', colour: C.dim,
-    });
   }
 
   // ── main ──────────────────────────────────────────────────────────────────
@@ -1219,25 +1234,16 @@ export class HUD {
     const tel = frame.telemetry ?? {};
     const race = frame.race ?? EMPTY_RACE;
     const playerIndex = frame.playerIndex ?? 0;
+    const L = LAYOUT;
 
     this._pumpEvents(race, dt);
 
-    const pad = 26;
-    const towerH = this._tower(pad, pad, race, playerIndex, dt);
-
-    const rightX = this.uw - pad - 268;
-    const lapH = this._timingCard(rightX, pad, race, dt);
-    this._deltaCard(rightX, pad + lapH + 8, race, dt);
-
-    const tyreY = this.uh - pad - 178;
-    this._tyreCard(this.uw - pad - 214, tyreY, tel, race, dt);
-
-    const miniSize = 208;
-    this._minimap(pad, Math.max(pad + towerH + 14, this.uh - pad - miniSize), miniSize, frame.cars, playerIndex, race);
-
-    this._driverBar(tel, race, playerIndex, dt);
-    this._sessionStrip(race, frame);
-    this._drawCards(this.uw - pad, tyreY - 14);
+    this._tower(L.inset, L.inset, race, playerIndex, dt);
+    this._timing(this.uw - L.inset - L.timingW, L.inset, race, frame, dt);
+    this._minimap(L.inset, this.uh - L.inset - L.mini, L.mini, frame.cars, playerIndex);
+    this._tyres(this.uw - L.inset - L.tyreW, this.uh - L.inset - L.tyreH, tel, race);
+    this._cluster(tel, race, playerIndex, dt);
+    this._slot(frame, race, dt);
 
     // Countdown / phase overlay.
     if (race.phase === 'countdown' && (race.countdown ?? 0) > 0) {
@@ -1249,13 +1255,14 @@ export class HUD {
     }
 
     // Flag wash.
-    if (frame.flag && frame.flag !== 'green') {
-      const col = frame.flag === 'yellow' ? C.yellow : frame.flag === 'red' ? C.red : C.cyan;
+    const flag = frame.flag ?? race.flag ?? 'green';
+    if (flag && flag !== 'green') {
+      const col = flag === 'yellow' || flag === 'double' ? C.yellow : flag === 'red' ? C.red : C.amber;
       const g = c.createLinearGradient(0, 0, 0, this.uh);
-      g.addColorStop(0, hexA(col, 0.16));
+      g.addColorStop(0, hexA(col, 0.14));
       g.addColorStop(0.35, hexA(col, 0.0));
       g.addColorStop(0.65, hexA(col, 0.0));
-      g.addColorStop(1, hexA(col, 0.16));
+      g.addColorStop(1, hexA(col, 0.14));
       c.fillStyle = g;
       c.fillRect(0, 0, this.uw, this.uh);
     }
@@ -1275,9 +1282,10 @@ const EMPTY_RACE = {
   standings: [], phase: 'green',
 };
 
+/** Two tokens and one hold colour: sessionBest (purple), personalBest (green). */
 function sectorColour(status) {
   return status === 'purple' ? C.purple : status === 'green' ? C.green
-    : status === 'yellow' ? C.yellow : 'rgba(255,255,255,0.13)';
+    : status === 'yellow' ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.13)';
 }
 
 /** Cold blue → working green → amber → red, keyed to real slick temperatures. */
@@ -1316,13 +1324,6 @@ function parseTime(text) {
   const [m, s] = String(text).split(':');
   const v = parseInt(m, 10) * 60 + parseFloat(s);
   return isFinite(v) ? v : NaN;
-}
-
-function easeOutBack(t) {
-  if (t >= 1) return 1;
-  const c1 = 1.70158, c3 = c1 + 1;
-  const p = t - 1;
-  return 1 + c3 * p * p * p + c1 * p * p;
 }
 
 /** '#rrggbb' + alpha -> 'rgba()'. Falls back to the input for non-hex colours. */

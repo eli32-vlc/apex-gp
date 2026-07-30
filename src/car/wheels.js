@@ -41,8 +41,8 @@
  */
 
 import * as THREE from 'three';
-import { assets, mergeGeometries } from '../core/assets.js';
-import { clamp, lerp, makeRng, hashSeed } from '../core/rng.js';
+import { assets, mergeGeometries, loft } from '../core/assets.js';
+import { clamp, lerp, smoothstep, makeRng, hashSeed } from '../core/rng.js';
 import { COMPOUND_COLOURS } from '../textures/procedural.js';
 
 export const TYRE_RADIUS = 0.360;          // 720 mm outer diameter
@@ -139,6 +139,47 @@ function canvas2d(w, h) {
   const c = document.createElement('canvas');
   c.width = w; c.height = h;
   return { c, x: c.getContext('2d', { willReadFrequently: true }) };
+}
+
+/**
+ * The team's base coat, recovered from the livery canvas.
+ *
+ * `materials.js` does not publish the team colours: `paint` carries the livery
+ * texture and a white base, and the only named colours on the bundle are the
+ * accent (`caliper`) and the dark secondary (`paintSecondary`). The aero cover
+ * has to be the PRIMARY, so take the modal colour of the livery canvas — every
+ * painter lays the primary down as a full-canvas band before a single graphic
+ * goes on top, which makes the most common quantised colour the base coat by
+ * construction. Nearest-neighbour downsample, or the resampler blends
+ * neighbouring graphics into colours the car does not actually wear.
+ */
+function liveryBaseColour(paintMaterial) {
+  const fallback = () => new THREE.Color(0x2a2c33);
+  const img = paintMaterial?.map?.image;
+  if (!img || !img.width) return fallback();
+  try {
+    const N = 256, M = 128;
+    const { x } = canvas2d(N, M);
+    x.imageSmoothingEnabled = false;
+    x.drawImage(img, 0, 0, N, M);
+    const d = x.getImageData(0, 0, N, M).data;
+    const bins = new Map();
+    let best = null;
+    for (let i = 0; i < d.length; i += 4) {
+      const key = ((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4);
+      let b = bins.get(key);
+      if (!b) bins.set(key, b = [0, 0, 0, 0]);
+      b[0] += d[i]; b[1] += d[i + 1]; b[2] += d[i + 2]; b[3]++;
+      if (!best || b[3] > best[3]) best = b;
+    }
+    if (!best) return fallback();
+    return new THREE.Color().setRGB(
+      best[0] / best[3] / 255, best[1] / best[3] / 255, best[2] / best[3] / 255,
+      THREE.SRGBColorSpace
+    );
+  } catch {
+    return fallback();
+  }
 }
 
 /** A small tileable grain tile, drawn repeatedly instead of per-pixel loops. */
@@ -470,6 +511,21 @@ function buildBandGeometry(halfWidth) {
   return g;
 }
 
+/** Turn a surface inside out, in place: reversed winding AND flipped normals. */
+function flipFaces(g) {
+  const idx = g.index;
+  for (let i = 0; i < idx.count; i += 3) {
+    const a = idx.getX(i);
+    idx.setX(i, idx.getX(i + 2));
+    idx.setX(i + 2, a);
+  }
+  idx.needsUpdate = true;
+  const n = g.attributes.normal;
+  for (let i = 0; i < n.count; i++) n.setXYZ(i, -n.getX(i), -n.getY(i), -n.getZ(i));
+  n.needsUpdate = true;
+  return g;
+}
+
 /** Explicit polygon ring — avoids Path.absarc's shared `curveSegments`. */
 function circlePoly(r, n, cx = 0, cy = 0, cw = false) {
   const pts = [];
@@ -497,6 +553,104 @@ function bladeSlot(r0, r1, aMid, halfW, twist, seg = 8) {
 /** Outboard face of the rim barrel: where the aero cover sits. */
 const coverPlaneX = (halfWidth) => halfWidth * 0.80;
 
+// ---------------------------------------------------------------------------
+// The 2022+ aero wheel cover
+// ---------------------------------------------------------------------------
+/**
+ * A regulation aero cover is a NEARLY SOLID dished disc in the team's base
+ * colour. It is not a wheel: there are no spokes, and from three metres you see
+ * paint, not daylight. The numbers below are the whole finding — the slot ring
+ * opens 28 % of a narrow annulus, which works out at 11 % of the cover face, so
+ * every web is 2.6x wider than the slot beside it.
+ *
+ *   COVER_SLOT_R0 / R1   0.545 .. 0.822 of RIM_RADIUS. The hub boss inside and
+ *                        the outer 18 % of the radius are solid.
+ *   COVER_SLOT_HALF      angular half-width, rad. Pitch is 2pi/12 = 0.5236, so
+ *                        2*0.080 / 0.5236 = 31 % open, i.e. 12 % of the face.
+ *   COVER_DISH           the face is pulled 14 mm inboard toward the hub and
+ *   COVER_LIP            rolls 5.5 mm back out over the last 10 % of the radius.
+ *                        That roll is what catches a rim highlight; without it a
+ *                        flat plate has no form at all.
+ */
+const COVER_OUTER = RIM_RADIUS - 0.012;      // 0.2166
+const COVER_HUB_HOLE = 0.040;
+const COVER_DISH = 0.014;
+const COVER_LIP = 0.0055;
+const COVER_SLOTS = 12;
+const COVER_SLOT_R0 = RIM_RADIUS * 0.525;    // 0.1200
+const COVER_SLOT_R1 = RIM_RADIUS * 0.822;    // 0.1879
+const COVER_SLOT_HALF = 0.0800;              // 2*0.08/0.5236 = 30.6 % open, webs 2.3x
+const COVER_SLOT_TWIST = 0.115;
+
+/** Outboard offset of the cover face at radius `r`, metres. */
+function coverDish(r) {
+  const t = clamp(r / COVER_OUTER, 0, 1);
+  return -COVER_DISH * (1 - Math.pow(t, 1.9)) + COVER_LIP * smoothstep(0.90, 1.0, t);
+}
+
+/** d(coverDish)/dr, central difference — used for the analytic dish normal. */
+function coverDishSlope(r) {
+  return (coverDish(r + 1e-4) - coverDish(r - 1e-4)) / 2e-4;
+}
+
+/**
+ * Bend a flat extruded cover part onto the dish. The part is already rotated so
+ * that +X is outboard and the (y, z) plane is the face, so this is a pure
+ * function of radius and cannot shear the slot walls.
+ *
+ * The lid faces then get ANALYTIC normals. `ExtrudeGeometry` is non-indexed, so
+ * `computeVertexNormals` produces per-triangle flat normals — and earcut
+ * triangulates a 96-gon dish into long skinny slivers, which shaded as a dozen
+ * visible flat plates rather than as a turned surface. The dish is a surface of
+ * revolution, so its normal is exactly `(1, -f'(r) * rhat)`; only the slot walls
+ * and the bevel (group 1) keep the faceted normals, which is correct for them.
+ */
+function dishRadially(g, bias) {
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    p.setX(i, p.getX(i) + bias + coverDish(Math.hypot(p.getY(i), p.getZ(i))));
+  }
+  p.needsUpdate = true;
+  g.computeVertexNormals();
+
+  const n = g.attributes.normal;
+  const lids = g.groups.find((gr) => gr.materialIndex === 0) ?? { start: 0, count: p.count };
+  for (let i = lids.start; i < lids.start + lids.count; i++) {
+    const y = p.getY(i), z = p.getZ(i);
+    const r = Math.hypot(y, z);
+    if (r < 1e-5) continue;
+    const s = n.getX(i) < 0 ? -1 : 1;
+    const k = -coverDishSlope(r);
+    const inv = s / Math.hypot(1, k);
+    n.setXYZ(i, inv, inv * k * (y / r), inv * k * (z / r));
+  }
+  n.needsUpdate = true;
+  return g;
+}
+
+/**
+ * Bake the wheel-well gradient into the cover's vertex colours.
+ *
+ * A dished cover sunk 40 mm inside a 720 mm tyre is DARKER and BLUER toward the
+ * hub: the well shades it and what light does reach the recess is sky ambient,
+ * not sun. Without that gradient a one-colour painted disc renders as a flat
+ * saturated plastic lid however good its clearcoat is — the specular has nothing
+ * to sit against. `_coverMaterial()` runs with `vertexColors`, so EVERY geometry
+ * it is used on has to come through here, including the merged low-detail rim.
+ */
+function coverVertexShade(g) {
+  const p = g.attributes.position;
+  const col = new Float32Array(p.count * 3);
+  for (let i = 0; i < p.count; i++) {
+    const t = smoothstep(0.06, 0.90, Math.hypot(p.getY(i), p.getZ(i)) / COVER_OUTER);
+    col[i * 3] = lerp(0.40, 1.00, t);
+    col[i * 3 + 1] = lerp(0.45, 1.00, t);
+    col[i * 3 + 2] = lerp(0.56, 1.00, t);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  return g;
+}
+
 /** Rim barrel: the structural wheel, bead flanges seated on the tyre profile. */
 function buildRimBarrelGeometry(halfWidth) {
   const parts = [];
@@ -514,10 +668,14 @@ function buildRimBarrelGeometry(halfWidth) {
     parts.push(lip);
   }
 
-  // Drive hub the cover bolts to, plus the brake bell.
+  // Drive hub the cover bolts to, plus the brake bell. It has to END INBOARD OF
+  // THE COVER DISH: at `plane - 0.030` its 60 mm outboard face stood 7.5 mm
+  // proud of the dished face and punched a black dark-metal disc straight
+  // through the middle of the cover, which is what the old proud hex nut used
+  // to be hiding.
   const hub = new THREE.CylinderGeometry(0.060, 0.052, 0.075, 20);
   hub.rotateZ(-Math.PI / 2);
-  hub.translate(coverPlaneX(halfWidth) - 0.030, 0, 0);
+  hub.translate(coverPlaneX(halfWidth) - 0.055, 0, 0);
   parts.push(hub);
   parts.push(buildBrakeBellGeometry());
 
@@ -525,88 +683,126 @@ function buildRimBarrelGeometry(halfWidth) {
 }
 
 /**
- * The mandated aero wheel cover: a shallow dished disc with turbine slots and
- * a rolled outer lip. The slots are what let the glowing disc read from
- * outboard, which is the whole reason the brakes are worth modelling.
+ * The mandated aero wheel cover: a near-solid dished disc, a narrow ring of
+ * twelve turbine slots over the disc's friction band, twelve raised webs
+ * between them and a rolled outer edge that tucks under the rim flange.
+ *
+ * The only thing you see daylight through is the slot ring, and behind that
+ * sits the drum backplate — so what reads is the cherry-orange disc, not the
+ * track. Everything here is one painted part; the centre-lock nut is captive
+ * BEHIND the flush cap and never shows.
  */
 function buildWheelCoverGeometry(halfWidth) {
-  const outer = RIM_RADIUS - 0.010;
-  const shape = new THREE.Shape(circlePoly(outer, 72));
-  shape.holes.push(new THREE.Path(circlePoly(0.049, 24, 0, 0, true)));
+  const plane = coverPlaneX(halfWidth);
+  const DEPTH = 0.010;
+  const parts = [];
+  const pitch = (Math.PI * 2) / COVER_SLOTS;
 
-  // Twelve swept turbine openings. Wide enough that the disc, caliper and duct
-  // vanes are legible through them — otherwise there is no point modelling
-  // them — but narrow enough to still read as a modern aero cover.
-  const SLOTS = 12;
-  const pitch = (Math.PI * 2) / SLOTS;
-  for (let i = 0; i < SLOTS; i++) {
-    shape.holes.push(new THREE.Path(bladeSlot(0.072, 0.190, i * pitch, 0.185, 0.26)));
+  // --- dished face -------------------------------------------------------
+  const shape = new THREE.Shape(circlePoly(COVER_OUTER, 96));
+  shape.holes.push(new THREE.Path(circlePoly(COVER_HUB_HOLE, 20, 0, 0, true)));
+  for (let i = 0; i < COVER_SLOTS; i++) {
+    shape.holes.push(new THREE.Path(
+      bladeSlot(COVER_SLOT_R0, COVER_SLOT_R1, i * pitch, COVER_SLOT_HALF, COVER_SLOT_TWIST, 6)
+    ));
   }
-
-  const g = new THREE.ExtrudeGeometry(shape, {
-    depth: 0.011, bevelEnabled: true, bevelThickness: 0.0026,
-    bevelSize: 0.0026, bevelSegments: 1, curveSegments: 2,
+  const face = new THREE.ExtrudeGeometry(shape, {
+    depth: DEPTH, bevelEnabled: true, bevelThickness: 0.0016,
+    bevelSize: 0.0020, bevelSegments: 1, curveSegments: 2,
   });
-  g.rotateY(Math.PI / 2);          // extrude +Z -> +X (outboard)
-  g.translate(coverPlaneX(halfWidth), 0, 0);
+  face.rotateY(Math.PI / 2);       // extrude +Z -> +X (outboard)
+  parts.push(dishRadially(face, plane));
 
-  // Spoke fillets: each remaining web thickens towards the hub so the cover
-  // reads as a machined part rather than a laser-cut plate.
-  const parts = [g];
-  for (let i = 0; i < SLOTS; i++) {
-    const a = i * pitch + pitch / 2 + 0.13;
-    const rib = new THREE.BoxGeometry(0.010, 0.120, 0.012);
-    rib.translate(0, 0.132, 0);
-    rib.rotateX(a);
-    rib.translate(coverPlaneX(halfWidth) - 0.005, 0, 0);
-    parts.push(rib);
+  // --- rolled outer edge --------------------------------------------------
+  // A short skirt running back inboard from the lip, closing the gap to the
+  // bead flange. Without it the cover silhouettes as a disc floating in a hole.
+  const SKIRT = 0.021;
+  const skirt = new THREE.CylinderGeometry(COVER_OUTER, COVER_OUTER - 0.0035, SKIRT, 96, 1, true);
+  skirt.rotateZ(-Math.PI / 2);
+  skirt.translate(plane + coverDish(COVER_OUTER) + DEPTH - SKIRT / 2, 0, 0);
+  parts.push(skirt);
+
+  // --- raised webs --------------------------------------------------------
+  // Shallow turbine vanes swelling ~2 mm out of the dish, one per web, filling
+  // 55 % of the web so a slot never touches one. These are the cover's only
+  // relief: a soft ridge on a solid face reads nothing like a through-spoke.
+  for (let i = 0; i < COVER_SLOTS; i++) {
+    const aMid = i * pitch + pitch / 2 + COVER_SLOT_TWIST * 0.5;
+    const fin = new THREE.ExtrudeGeometry(
+      new THREE.Shape(bladeSlot(COVER_SLOT_R0 - 0.002, COVER_SLOT_R1 + 0.006, aMid, 0.046, COVER_SLOT_TWIST, 6)),
+      {
+        // Almost all bevel and only 1.6 mm of wall: a soft swell in the paint,
+        // not a rib. At 3.4 mm they threw twelve hard shadows and the cover read
+        // as a twelve-spoke alloy again, in red.
+        depth: 0.0016, bevelEnabled: true, bevelThickness: 0.0011,
+        bevelSize: 0.0038, bevelSegments: 2, curveSegments: 2,
+      }
+    );
+    fin.rotateY(Math.PI / 2);
+    parts.push(dishRadially(fin, plane + DEPTH - 0.0008));
   }
+
+  // --- flush captive centre cap ------------------------------------------
+  // Flush: 4 mm of total relief. It reads as a machined cap sitting IN the dish,
+  // where the old 43 mm hex read as a road-car centre lock sitting on top of it.
+  const capX = plane + coverDish(0.030) + DEPTH;
+  for (const [r0, r1, len, at] of [
+    [0.058, 0.0555, 0.0055, -0.0030],
+    [0.036, 0.0285, 0.0040, 0.0020],
+  ]) {
+    const step = new THREE.CylinderGeometry(r1, r0, len, 32);
+    step.rotateZ(-Math.PI / 2);
+    step.translate(capX + at + len / 2, 0, 0);
+    parts.push(step);
+  }
+
+  return coverVertexShade(mergeGeometries(parts));
+}
+
+/**
+ * Exposed metal wheel furniture. A modern F1 corner shows six cover retaining
+ * bolts and nothing else — the centre-lock nut is a captive part sitting
+ * INBOARD of the cap, so it is modelled where it really is and is never seen
+ * proud of the cover. (It used to be a 40 mm hex standing 43 mm off the face,
+ * which is what made the whole corner read as a road-car alloy.)
+ */
+function buildWheelNutGeometry(halfWidth) {
+  const parts = [];
+  const plane = coverPlaneX(halfWidth);
+
+  // Retaining bolts, sunk into the dish around the cap.
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2 + 0.26;
+    const r = 0.080;
+    const b = new THREE.CylinderGeometry(0.0058, 0.0058, 0.0065, 6);
+    b.rotateZ(-Math.PI / 2);
+    b.translate(plane + coverDish(r) + 0.0115, Math.cos(a) * r, Math.sin(a) * r);
+    parts.push(b);
+  }
+
+  // The nut itself, behind the cap.
+  const nut = new THREE.CylinderGeometry(0.034, 0.038, 0.026, 6);
+  nut.rotateZ(-Math.PI / 2);
+  nut.translate(plane + coverDish(0.030) - 0.016, 0, 0);
+  parts.push(nut);
 
   return mergeGeometries(parts);
 }
 
 /**
- * Team-coloured wheel furniture: the rolled outer ring of the aero cover plus
- * the centre-lock nut, recessed so nothing sits proud of the sidewall.
+ * 328 mm carbon-carbon disc — 0.164 m radius against RIM_RADIUS 0.2286, so it
+ * fills 72 % of the 457 mm rim opening, which is what a real front corner does.
  */
-function buildWheelNutGeometry(halfWidth) {
-  const parts = [];
-  const x0 = coverPlaneX(halfWidth) - 0.004;
-
-  const ring = new THREE.TorusGeometry(RIM_RADIUS - 0.013, 0.0085, 8, 64);
-  ring.rotateY(Math.PI / 2);
-  ring.translate(x0 + 0.017, 0, 0);
-  parts.push(ring);
-
-  // Retaining bolts around the cover boss.
-  for (let i = 0; i < 6; i++) {
-    const a = (i / 6) * Math.PI * 2 + 0.26;
-    const b = new THREE.CylinderGeometry(0.0068, 0.0068, 0.008, 6);
-    b.rotateZ(-Math.PI / 2);
-    b.translate(x0 + 0.012, Math.cos(a) * 0.062, Math.sin(a) * 0.062);
-    parts.push(b);
-  }
-  const collar = new THREE.CylinderGeometry(0.048, 0.052, 0.018, 24);
-  collar.rotateZ(-Math.PI / 2);
-  collar.translate(x0, 0, 0);
-  parts.push(collar);
-  const nut = new THREE.CylinderGeometry(0.036, 0.040, 0.030, 6);
-  nut.rotateZ(-Math.PI / 2);
-  nut.translate(x0 + 0.022, 0, 0);
-  parts.push(nut);
-  const cap = new THREE.CylinderGeometry(0.014, 0.030, 0.014, 6);
-  cap.rotateZ(-Math.PI / 2);
-  cap.translate(x0 + 0.043, 0, 0);
-  parts.push(cap);
-  return mergeGeometries(parts);
-}
+export const DISC_RADIUS = 0.1640;
+/** Fraction of DISC_RADIUS where the pad actually sweeps. */
+const DISC_BAND_IN = 0.615;
 
 /**
  * Carbon-carbon brake disc: a drilled annulus (real through-holes so the heat
  * glow reads through the wheel-cover slots) plus the mounting bell.
  */
 function buildBrakeDiscGeometry(high) {
-  const rOuter = 0.1625, rInner = 0.0980, thick = 0.032;
+  const rOuter = DISC_RADIUS, rInner = 0.0980, thick = 0.032;
   const parts = [];
 
   const shape = new THREE.Shape(circlePoly(rOuter, 84));
@@ -614,7 +810,7 @@ function buildBrakeDiscGeometry(high) {
 
   if (high) {
     // Two staggered rings of cooling drillings.
-    for (const [radius, count, phase] of [[0.1150, 40, 0], [0.1420, 48, 0.5]]) {
+    for (const [radius, count, phase] of [[0.1165, 40, 0], [0.1440, 48, 0.5]]) {
       for (let i = 0; i < count; i++) {
         const a = ((i + phase) / count) * Math.PI * 2;
         shape.holes.push(new THREE.Path(
@@ -725,51 +921,100 @@ function buildBrakeDuctGeometry(side, front, high, halfWidth) {
   const parts = [];
   const out = side;                       // +1 towards the outside of the car
   const inner = -out * (halfWidth * 0.86);  // inboard face of the wheel
-  // The drum wraps the disc from the top-rear round to the bottom-front, so
-  // the disc, caliper and upright still read through the open mouth.
-  const T0 = Math.PI * 0.22, TL = Math.PI * 1.30;
+  const fore = front ? -1 : 1;
+  // The drum now wraps 1.72*pi. It used to wrap 1.30*pi with its mouth on the
+  // rear-upper sector, which is exactly where a front-outboard camera looks
+  // THROUGH the cover slot ring — so the aperture showed sky.
+  const T0 = Math.PI * 0.14, TL = Math.PI * 1.72;
 
-  const drum = new THREE.CylinderGeometry(0.194, 0.194, 0.150, 32, 1, true, T0, TL);
+  const drum = new THREE.CylinderGeometry(0.194, 0.194, 0.150, 40, 1, true, T0, TL);
   drum.rotateZ(-Math.PI / 2);
   drum.translate(-out * 0.020, 0, 0);
   parts.push(drum);
 
-  const backFace = new THREE.RingGeometry(0.062, 0.194, 32, 1, T0, TL);
-  backFace.rotateY(-out * Math.PI / 2);
-  backFace.translate(-out * 0.095, 0, 0);
-  parts.push(backFace);
+  // Inner liner. An open-ended cylinder only has outward normals, so from
+  // outboard — looking through the cover slots at the far wall of the drum — the
+  // drum was backface-culled and contributed nothing. The liner is the surface
+  // you actually see inside the aperture.
+  const liner = flipFaces(new THREE.CylinderGeometry(0.1925, 0.1925, 0.148, 40, 1, true, T0, TL));
+  liner.rotateZ(-Math.PI / 2);
+  liner.translate(-out * 0.020, 0, 0);
+  parts.push(liner);
+
+  // FULL-CIRCLE BACKPLATE. This is the single thing that stops the wheel
+  // reading as a hole: behind the disc there is now dark carbon in every
+  // direction, so the slot ring frames a glowing disc against a shadowed drum
+  // instead of framing daylight. Two rings back to back — RingGeometry is
+  // single sided and the wheel is seen from both flanks.
+  for (const n of [1, -1]) {
+    const plate = new THREE.RingGeometry(0.058, 0.1945, 48, 1);
+    plate.rotateY(n * out * Math.PI / 2);
+    plate.translate(-out * (0.093 + (n > 0 ? 0 : 0.0015)), 0, 0);
+    parts.push(plate);
+  }
 
   // Inboard fence plate — the visible carbon "cake tin" behind the wheel.
   const fence = new THREE.BoxGeometry(0.011, 0.300, 0.330);
-  fence.translate(inner - out * 0.012, -0.010, front ? -0.015 : 0.015);
+  fence.translate(inner - out * 0.012, -0.010, fore * 0.015);
   parts.push(fence);
 
-  // Inlet scoop facing into the airflow.
-  const scoop = new THREE.BoxGeometry(0.078, 0.130, 0.110);
-  scoop.translate(-out * 0.030, -0.060, front ? -0.180 : 0.180);
-  parts.push(scoop);
-  const lipTop = new THREE.BoxGeometry(0.086, 0.011, 0.060);
-  lipTop.translate(-out * 0.030, 0.008, front ? -0.222 : 0.222);
-  parts.push(lipTop);
-  const throat = new THREE.BoxGeometry(0.070, 0.090, 0.120);
-  throat.translate(-out * 0.030, -0.090, front ? -0.090 : 0.090);
-  parts.push(throat);
+  // --- forward-facing inlet ------------------------------------------------
+  // The most recognisable front-corner detail after the wishbones, and it was
+  // previously a box buried at |z| = 0.18 — INSIDE a tyre of radius 0.36, so it
+  // could never be seen from anywhere. It has to reach past the tyre's leading
+  // edge (|z| = 0.34 at this height) and sit inboard of the inner sidewall,
+  // which is where a real duct mouth lives: in the gap between tyre and floor.
+  const mouthRing = (z, cx, cy, w, h, k) => {
+    const pts = [];
+    const N = 14;
+    for (let i = 0; i < N; i++) {
+      const a = (i / N) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const s = 1 / Math.pow(Math.abs(ca) ** k + Math.abs(sa) ** k, 1 / k);
+      pts.push(new THREE.Vector3(cx + ca * s * w, cy + sa * s * h, z));
+    }
+    return pts;
+  };
+  const sections = [
+    mouthRing(fore * 0.392, inner - out * 0.034, -0.048, 0.040, 0.072, 3.4),
+    mouthRing(fore * 0.330, inner - out * 0.030, -0.050, 0.043, 0.074, 3.2),
+    mouthRing(fore * 0.235, inner - out * 0.020, -0.056, 0.048, 0.070, 2.8),
+    mouthRing(fore * 0.130, inner + out * 0.004, -0.062, 0.052, 0.062, 2.4),
+    mouthRing(fore * 0.040, inner + out * 0.030, -0.058, 0.052, 0.056, 2.2),
+  ];
+  // `loft` winds by (ring tangent) x (row direction); the rings are CCW in XY,
+  // so the rows must run in +Z for the normals to face out.
+  if (fore > 0) sections.reverse();
+  const inlet = loft(sections, { closed: true, caps: false });
+  inlet.computeVertexNormals();   // `mergeGeometries` needs every part to carry them
+  parts.push(inlet);
+
+  // Bell-mouth lip and the mouth splitter, so the inlet reads as an opening.
+  const lip = new THREE.TorusGeometry(0.056, 0.0055, 6, 20);
+  lip.scale(0.76, 1.30, 1);
+  lip.translate(inner - out * 0.034, -0.048, fore * 0.392);
+  parts.push(lip);
+  const splitter = new THREE.BoxGeometry(0.062, 0.006, 0.070);
+  splitter.translate(inner - out * 0.032, -0.048, fore * 0.360);
+  parts.push(splitter);
 
   if (high) {
-    // Internal turning vanes, visible through the drum mouth.
-    for (let i = 0; i < 6; i++) {
-      const a = T0 + TL * ((i + 0.5) / 6);
-      const v = new THREE.BoxGeometry(0.110, 0.055, 0.007);
-      v.translate(0, 0.162, 0);
+    // Internal turning vanes. Now spread over the full wrap and pushed out to
+    // r = 0.170 so they sit directly behind the cover's slot ring and read as
+    // machined depth through it.
+    for (let i = 0; i < 9; i++) {
+      const a = T0 + TL * ((i + 0.5) / 9);
+      const v = new THREE.BoxGeometry(0.108, 0.048, 0.008);
+      v.translate(0, 0.170, 0);
       v.rotateX(a + Math.PI / 2);
-      v.rotateY(out * 0.20);
-      v.translate(-out * 0.028, 0, 0);
+      v.rotateY(out * 0.22);
+      v.translate(-out * 0.030, 0, 0);
       parts.push(v);
     }
     // Louvres on the inboard fence.
     for (let i = 0; i < 4; i++) {
       const w = new THREE.BoxGeometry(0.048, 0.007, 0.075);
-      w.translate(0, -0.075 + i * 0.055, front ? -0.075 : 0.075);
+      w.translate(0, -0.075 + i * 0.055, fore * 0.075);
       w.rotateZ(out * 0.14);
       w.translate(inner - out * 0.040, 0, 0);
       parts.push(w);
@@ -874,29 +1119,64 @@ function blurTexture() {
 // Blackbody ramp for the carbon discs
 // ---------------------------------------------------------------------------
 
-/** [t, linear r, g, b, emissiveIntensity] — dull red -> orange -> white hot. */
+/**
+ * Absolute EXPOSED radiance of the friction band, [t, r, g, b].
+ *
+ * Two things were wrong before. The peak was `(1, 0.82, 0.56) x 9.5` — nine
+ * times diffuse white and almost achromatic — so ACES clipped it and the glow
+ * came out as a white blob with no colour information whatsoever, which is the
+ * entire point of a heat ramp. And carbon-carbon at working temperature is
+ * ~1000-1300 K: DEEP ORANGE. It never goes white; a white brake disc is a
+ * 3000 K tungsten filament.
+ *
+ * Peak here is (2.55, 0.72, 0.09), luminance 1.06 — it sits just UNDER the 1.25
+ * bloom threshold in luminance while its red channel is 2x over it, so the ring
+ * blooms red-orange and the green/blue channels never clip. `postfx` authors the
+ * threshold in exposed units, so these are exposed units too.
+ */
 const HEAT_RAMP = [
-  [0.00, 0.00, 0.00, 0.00, 0.0],
-  [0.26, 0.35, 0.02, 0.005, 0.30],
-  [0.46, 1.00, 0.07, 0.010, 1.10],
-  [0.66, 1.00, 0.26, 0.035, 2.90],
-  [0.86, 1.00, 0.55, 0.150, 5.60],
-  [1.00, 1.00, 0.82, 0.560, 9.50],
+  [0.00, 0.000, 0.000, 0.000],
+  [0.22, 0.090, 0.004, 0.001],
+  [0.42, 0.420, 0.026, 0.003],
+  [0.62, 0.980, 0.096, 0.010],
+  [0.82, 1.680, 0.300, 0.030],
+  [1.00, 2.550, 0.720, 0.090],
 ];
 
-function applyHeat(material, t01) {
+const _heat = new THREE.Color();
+
+/** Sample HEAT_RAMP into `out` (linear-sRGB radiance). */
+function heatRadiance(t01, out) {
   const t = clamp(t01, 0, 1);
   let i = 0;
   while (i < HEAT_RAMP.length - 2 && t > HEAT_RAMP[i + 1][0]) i++;
   const a = HEAT_RAMP[i], b = HEAT_RAMP[i + 1];
   const k = (t - a[0]) / (b[0] - a[0] || 1);
-  material.emissive.setRGB(
-    lerp(a[1], b[1], k), lerp(a[2], b[2], k), lerp(a[3], b[3], k),
-    THREE.LinearSRGBColorSpace
-  );
-  material.emissiveIntensity = lerp(a[4], b[4], k);
-  // Hot carbon also loses its matte look as the surface glazes.
-  material.roughness = 0.62 - t * 0.20;
+  return out.setRGB(lerp(a[1], b[1], k), lerp(a[2], b[2], k), lerp(a[3], b[3], k),
+    THREE.LinearSRGBColorSpace);
+}
+
+/**
+ * Drive one disc's heat. The glow is RADIAL and lives in the shader (see
+ * `_discMaterial`): the bell is near-black, the pad sweep is the hot ring, and
+ * the outer 7 % sheds into the airstream. The two uniforms are the radiance at
+ * the hottest point and at the cooler shoulders of the band — sampling the same
+ * ramp at 0.60 t gives the shoulder colour for free, so the ring always has an
+ * orange-to-cherry gradient across it rather than one flat colour.
+ */
+function applyHeat(material, t01, glazes = true) {
+  const t = clamp(t01, 0, 1);
+  const u = material.userData.heatUniforms;
+  if (u) {
+    heatRadiance(t, _heat);
+    u.uGlowHot.value.copy(_heat);
+    heatRadiance(t * 0.60, _heat);
+    u.uGlowCool.value.copy(_heat);
+  }
+  material.userData.heat = t;
+  // Hot carbon also loses its matte look as the surface glazes. A duct fairing
+  // taking the same heat signal does NOT — it is a cold carbon part.
+  if (glazes) material.roughness = 0.72 - t * 0.24;
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +1242,7 @@ export class WheelSet {
     // Per-corner tyre materials: each carries its own spin/squash/heat state.
     this.tyreMaterials = [];
     this.discMaterials = [];
+    this.ductMaterials = [];
 
     const corners = [
       { front: true, side: -1, z: opts.frontZ, track: opts.frontTrack },
@@ -1015,21 +1296,18 @@ export class WheelSet {
         nut.scale.x = c.side;
         spinGroup.add(nut);
       } else {
-        const rim = new THREE.Mesh(assets.geometry(geoKey(`rimLow/${hw}`), () => mergeGeometries([
+        // One mesh for the whole wheel at distance. The barrel and the nut live
+        // inside the tyre, so the COVER material is the one that has to be
+        // right: a dark-metal disc at 70 m loses the team colour that reads at 3 m.
+        const rim = new THREE.Mesh(assets.geometry(geoKey(`rimLow/${hw}`), () => coverVertexShade(mergeGeometries([
           buildRimBarrelGeometry(hw), buildWheelCoverGeometry(hw), buildWheelNutGeometry(hw),
-        ])), materials.darkMetal);
+        ]))), this._coverMaterial());
         rim.scale.x = c.side;
         spinGroup.add(rim);
       }
 
       // --- brakes --------------------------------------------------------
-      const discMat = materials.brakeDisc.clone();
-      // Carbon-carbon is a pale, slightly iridescent grey once bedded in — a
-      // near-black disc simply disappears behind the wheel cover.
-      discMat.color = new THREE.Color(0x585450);
-      discMat.roughness = 0.62;
-      discMat.metalness = 0.22;
-      discMat.envMapIntensity = 1.3;
+      const discMat = this._discMaterial();
       this.discMaterials.push(discMat);
       const disc = new THREE.Mesh(assets.geometry(geoKey(`disc/${high ? 'hi' : 'lo'}`), () => buildBrakeDiscGeometry(high)), discMat);
       disc.scale.x = c.side;
@@ -1049,9 +1327,11 @@ export class WheelSet {
       );
       steerPivot.add(caliper);
 
+      const ductMat = this._ductMaterial();
+      this.ductMaterials.push(ductMat);
       const duct = new THREE.Mesh(
         assets.geometry(geoKey(`duct/${c.side}/${c.front}/${high}`), () => buildBrakeDuctGeometry(c.side, c.front, high, hw)),
-        materials.brakeDuct
+        ductMat
       );
       steerPivot.add(duct);
 
@@ -1090,14 +1370,10 @@ export class WheelSet {
       if (high) {
         const linkGeo = (chord, thick) => assets.geometry(geoKey(`link/${chord}/${thick}`), () => buildAeroLinkGeometry(chord, thick));
         linkMeshes = links.map((l) => {
-          // SUSPENSION LINKS ARE CARBON, NOT BARE METAL. `titanium` is a
-          // roughness-0.9 metal tinted 0x9a9188; on a 60 mm aerofoil under a
-          // bright sky IBL it integrates to a pale warm grey and the wishbones,
-          // track rod and pushrod read as wooden dowels bolted to the car — the
-          // one detail that made every close shot look like a toy. On a real car
-          // every one of these is a carbon fairing. `l.bare` is left as the hook
-          // for anything that genuinely is exposed metal.
-          const m = new THREE.Mesh(linkGeo(l.chord, l.thick), l.bare ? materials.titanium : materials.carbonMatte);
+          // SUSPENSION LINKS ARE LACQUERED BLACK CARBON, NOT BARE METAL and not
+          // the pale floor weave either — see `_linkMaterial()`. `l.bare` is
+          // left as the hook for anything that genuinely is exposed metal.
+          const m = new THREE.Mesh(linkGeo(l.chord, l.thick), l.bare ? materials.titanium : this._linkMaterial());
           m.castShadow = true;
           this.group.add(m);
           return m;
@@ -1191,18 +1467,167 @@ export class WheelSet {
 
   _coverMaterial() {
     if (!this._coverMat) {
-      // The shared body carbon is tiled for bodywork UVs; on a 0.4 m disc it
-      // reads as crumpled foil. Same weave, calmer normals, gloss lacquer.
-      const m = this.materials.carbon.clone();
-      m.normalScale = new THREE.Vector2(0.30, 0.30);
-      m.color = new THREE.Color(0x5c5c62);
-      m.roughness = 0.85;
-      m.clearcoat = 0.95;
-      m.clearcoatRoughness = 0.10;
-      m.envMapIntensity = 1.0;
+      // An aero cover is PAINTED BODYWORK in the team's base coat, not a carbon
+      // part: it is a fairing bolted over the wheel and it is sprayed with the
+      // rest of the car. Base off `paintSecondary` (which is `paint` minus the
+      // livery canvas, so it keeps the flake clearcoat) and re-tint.
+      const m = this.materials.paintSecondary.clone();
+      // Recessed inside the wheel well, so it lives in the tyre's own shadow —
+      // at full body-panel value it reads as a flat fluorescent plastic lid.
+      //
+      // The neutral blend is not decoration. A livery hex like #c8102e is linear
+      // (0.575, 0.008, 0.028): the green and blue channels are essentially ZERO,
+      // so under sun irradiance the red channel clips while the other two stay at
+      // 0 and the part renders as pure #ff0000 plastic. Real automotive red has a
+      // few per cent of broadband reflectance from the pigment binder, and it is
+      // what stops the highlight going neon. 14 % of a dark neutral supplies it.
+      m.color = liveryBaseColour(this.materials.paint)
+        .multiplyScalar(0.58)
+        .lerp(new THREE.Color(0.095, 0.100, 0.115), 0.14);
+      m.roughness = 0.46;
+      m.clearcoat = 1.0;
+      m.clearcoatRoughness = 0.13;
+      m.envMapIntensity = 0.90;
+      m.vertexColors = true;      // see `coverVertexShade`
       this._coverMat = m;
     }
     return this._coverMat;
+  }
+
+  /**
+   * Suspension links. `carbonMatte` is authored for the FLOOR — albedo 0xdad8d6
+   * over a pale weave, tiled 3.4x for bodywork-scale UVs — and on a 60 mm
+   * aerofoil catching the sun square-on it integrates to near-white: the
+   * critics' "bare silver slats". A wishbone fairing is lacquered black carbon,
+   * so pull the albedo to a real carbon value and retile the weave for a part
+   * whose UVs run 0..1 across a 130 mm perimeter and 0..1 along ~0.45 m.
+   */
+  _linkMaterial() {
+    if (!this._linkMat) {
+      const m = this.materials.carbonMatte.clone();
+      // The ORM is one texture in three slots — clone it ONCE or the part costs
+      // three samplers for one image.
+      const seen = new Map();
+      for (const k of ['map', 'normalMap', 'aoMap', 'roughnessMap', 'metalnessMap', 'clearcoatNormalMap']) {
+        const t = m[k];
+        if (!t) continue;
+        let c = seen.get(t);
+        if (!c) {
+          c = t.clone();
+          c.repeat.set(0.55, 1.85);
+          c.needsUpdate = true;
+          seen.set(t, c);
+        }
+        m[k] = c;
+      }
+      m.color = new THREE.Color(0x3a3b3f);
+      m.roughness = 1.0;
+      m.metalness = 0.10;
+      m.normalScale = new THREE.Vector2(0.55, 0.55);
+      m.clearcoat = 0.65;
+      m.clearcoatRoughness = 0.24;
+      m.envMapIntensity = 0.95;
+      this._linkMat = m;
+    }
+    return this._linkMat;
+  }
+
+  /**
+   * One brake disc. The incandescence is a RADIAL RAMP evaluated in the shader
+   * from the vertex's own disc radius, not a flat emissive on the whole part.
+   *
+   * A flat emissive is what produced "two small blown-out white blobs": the bell,
+   * the drive pegs and the vent walls all glowed as hard as the friction band, so
+   * the only shape the eye could find was the outline of the cover slot. With a
+   * ramp the bell stays black carbon and the pad sweep is a distinct ring, which
+   * is exactly what you see through the slots on a real car under braking.
+   *
+   * The radius comes from object-space `position.yz`, so it survives the spin
+   * group's rotation about X and the per-side `scale.x = ±1` for free.
+   */
+  _discMaterial() {
+    const m = this.materials.brakeDisc.clone();
+    // Carbon-carbon is a warm mid grey once bedded in — a near-black disc simply
+    // disappears behind the wheel cover.
+    m.color = new THREE.Color(0x585450);
+    m.roughness = 0.72;
+    m.metalness = 0.22;
+    m.envMapIntensity = 1.3;
+    // The ramp owns emissive outright; leave the built-in term at zero.
+    m.emissive = new THREE.Color(0x000000);
+    m.emissiveIntensity = 1.0;
+    m.userData.heat = 0;
+    m.userData.heatUniforms = null;
+    m.onBeforeCompile = (shader) => {
+      shader.uniforms.uGlowHot = { value: new THREE.Color(0, 0, 0) };
+      shader.uniforms.uGlowCool = { value: new THREE.Color(0, 0, 0) };
+      shader.vertexShader = 'varying float vDiscR;\n' + shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         vDiscR = length(position.yz) * ${(1 / DISC_RADIUS).toFixed(5)};`
+      );
+      shader.fragmentShader = `
+        uniform vec3 uGlowHot; uniform vec3 uGlowCool; varying float vDiscR;
+      ` + shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+         {
+           // Near-black at the bell, full heat across the pad sweep, and the
+           // last 7 % of the radius dumps into the airstream.
+           float g = smoothstep(${DISC_BAND_IN.toFixed(3)}, 0.790, vDiscR);
+           g *= 1.0 - 0.34 * smoothstep(0.930, 1.005, vDiscR);
+           totalEmissiveRadiance += mix(uGlowCool, uGlowHot, smoothstep(0.12, 0.96, g)) * g;
+         }`
+      );
+      m.userData.heatUniforms = shader.uniforms;
+      applyHeat(m, m.userData.heat);
+    };
+    m.customProgramCacheKey = () => 'apex-brakedisc';
+    return m;
+  }
+
+  /**
+   * The brake drum, with the disc's own glow bleeding onto it.
+   *
+   * This is the other half of "the glow does not fill the wheel". A cover slot is
+   * a 6 mm gap 120 mm in front of the disc, so at any oblique angle most slots
+   * do not have line of sight to the friction band at all — three of twelve did,
+   * and the other nine read as black holes. On a real car the whole aperture
+   * glows, because a 1000 K disc radiates onto the drum liner and backplate it is
+   * sitting inside. That is a one-bounce GI term; here it is a cheap analytic
+   * one, banded to the same radii as the disc and at 0.20 of its radiance so the
+   * disc still reads as the source.
+   */
+  _ductMaterial() {
+    const m = this.materials.brakeDuct.clone();
+    m.emissive = new THREE.Color(0x000000);
+    m.emissiveIntensity = 1.0;
+    m.userData.heat = 0;
+    m.userData.heatUniforms = null;
+    m.onBeforeCompile = (shader) => {
+      shader.uniforms.uGlowHot = { value: new THREE.Color(0, 0, 0) };
+      shader.uniforms.uGlowCool = { value: new THREE.Color(0, 0, 0) };
+      shader.vertexShader = 'varying float vDuctR;\n' + shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         vDuctR = length(position.yz) * ${(1 / DISC_RADIUS).toFixed(5)};`
+      );
+      shader.fragmentShader = `
+        uniform vec3 uGlowHot; uniform vec3 uGlowCool; varying float vDuctR;
+      ` + shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+         {
+           // Only the drum interior, and it falls off past the disc's own edge.
+           float g = smoothstep(0.42, 0.78, vDuctR) * (1.0 - smoothstep(1.22, 1.62, vDuctR));
+           totalEmissiveRadiance += mix(uGlowCool, uGlowHot, 0.40) * g * 0.55;
+         }`
+      );
+      m.userData.heatUniforms = shader.uniforms;
+      applyHeat(m, m.userData.heat, false);
+    };
+    m.customProgramCacheKey = () => 'apex-brakeduct';
+    return m;
   }
 
   _marbleMaterial() {
@@ -1273,7 +1698,7 @@ export class WheelSet {
     });
     // Same material as the per-corner links above, or the LOD swap changes the
     // colour of the suspension as a car crosses 70 m.
-    const m = new THREE.Mesh(geo, this.materials.carbonMatte);
+    const m = new THREE.Mesh(geo, this._linkMaterial());
     m.castShadow = true;
     this.group.add(m);
   }
@@ -1376,8 +1801,9 @@ export class WheelSet {
     const arr = Array.isArray(vals) ? vals : [vals, vals, vals, vals];
     for (let i = 0; i < 4; i++) {
       // Fronts do ~65 % of the braking, so they run visibly hotter.
-      const t = Math.max(clamp(arr[i], 0, 1), BRAKE_FLOOR);
-      applyHeat(this.discMaterials[i], t * (i < 2 ? 1.0 : 0.82));
+      const t = Math.max(clamp(arr[i], 0, 1), BRAKE_FLOOR) * (i < 2 ? 1.0 : 0.82);
+      applyHeat(this.discMaterials[i], t);
+      if (this.ductMaterials[i]) applyHeat(this.ductMaterials[i], t, false);
     }
   }
 
@@ -1440,8 +1866,14 @@ export class WheelSet {
     this._restoreBrakeHeat?.();
     for (const m of this.tyreMaterials) m.dispose();
     for (const m of this.discMaterials) m.dispose();
+    for (const m of this.ductMaterials) m.dispose();
     this._bandMat?.dispose();
     this._coverMat?.dispose();
+    for (const k of ['map', 'normalMap', 'aoMap', 'roughnessMap', 'metalnessMap', 'clearcoatNormalMap']) {
+      const t = this._linkMat?.[k];
+      if (t && t !== this.materials.carbonMatte[k]) t.dispose();
+    }
+    this._linkMat?.dispose();
     this._marbleMat?.dispose();
     this._blurMat?.dispose();
   }

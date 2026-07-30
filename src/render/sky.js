@@ -34,18 +34,37 @@
  *   eats a spike, and the cloud source term has its OWN self-calibrating ceiling
  *   at `uCloudContrast` x the brightest sky probe.
  *
- * CLOUDS
- *   Weather map (two 20-60 km octaves -> local coverage and cloud type) ->
- *   coverage-thresholded base fbm -> cumulus height profile (hard flat base,
- *   widest low, eroded crown) -> billow + fine erosion. Every threshold is a
- *   LINEAR remap, never a smoothstep: a smoothstep flattens the noise gradient
- *   into a plateau with a narrow transition, which is precisely a cut-out edge.
- *   Lighting is a three-octave multiple-scattering series (successively dimmer,
- *   less attenuated, more isotropic) plus a height-dependent sky-view ambient
- *   and a ground bounce into the base — that asymmetry is the bright-top /
- *   dark-flat-base signature. The view march uses geometric step growth because
- *   a uniform march over a grazing ray put ds ABOVE the base-noise wavelength,
- *   and the detail octaves fade out past ~60 km as a Nyquist LOD.
+ * CLOUDS — two layers.
+ *   CUMULUS at 1.75 km, raymarched. Weather map (two 20-60 km octaves -> local
+ *   coverage and cloud type) -> coverage-thresholded base fbm -> cumulus height
+ *   profile (hard flat base, widest low, eroded crown) -> billow + fine erosion.
+ *   Every threshold is a LINEAR remap, never a smoothstep: a smoothstep flattens
+ *   the noise gradient into a plateau with a narrow transition, which is
+ *   precisely a cut-out edge. Lighting is a three-octave multiple-scattering
+ *   series (successively dimmer, less attenuated, more isotropic) plus a
+ *   six-step shadow march toward the sun, a Beer-Powder dark edge in
+ *   BACKSCATTER only, and a height-dependent sky-view ambient with a ground
+ *   bounce into the base — that asymmetry is the bright-top / dark-flat-base
+ *   signature.
+ *
+ *   THE STEP LENGTH IS THE WHOLE BALLGAME. `ds` must stay below the vertical
+ *   noise wavelength of the slab, and that number does not grow with distance,
+ *   so no growth law can be right. An earlier geometric march (36 steps, x1.12)
+ *   reached 700 m inside a 1500 m layer on the 30-50 degree rays that fill the
+ *   upper half of a racing frame — six samples through the cloud, which is
+ *   exactly the six-to-eight horizontal pancake slabs the art review measured.
+ *   What is here now: a stride pinned to CLOUD_DS_FRAC (~1/19) of the layer
+ *   thickness with only a gentle projected-footprint LOD, 2.4x empty-space
+ *   skipping on the cheap low-frequency silhouette to pay for it, a step back on
+ *   the first occupied sample, and the whole grid offset per pixel by
+ *   interleaved-gradient noise (animated per frame for the TAA resolve) so the
+ *   residual quantisation is high-frequency dither instead of hard shells.
+ *   Measured cost: ~3.0 ms at 1080p in the sky-heaviest shot.
+ *
+ *   CIRRUS at 8.6 km, a single analytic slab sample (six noise lookups). Two
+ *   altitudes in frame is most of what makes a sky read as deep rather than as
+ *   one painted band, and because the layer is five times higher its
+ *   perspective convergence toward the horizon is far stronger.
  */
 
 import * as THREE from 'three';
@@ -56,8 +75,9 @@ import * as THREE from 'three';
 const R_GROUND = 6360e3;
 const R_TOP = 6420e3;
 const BETA_R = [5.802e-6, 13.558e-6, 33.1e-6];   // Rayleigh scattering, per metre
-const BETA_M_S = 3.996e-6;                        // Mie scattering
-const BETA_M_E = 4.44e-6;                         // Mie extinction (scatter + absorb)
+// Mie scattering / extinction, with the same mild Angstrom slope as the GLSL.
+const BETA_M_S = [3.996e-6 * 0.93, 3.996e-6, 3.996e-6 * 1.09];
+const BETA_M_E = [4.44e-6 * 0.93, 4.44e-6, 4.44e-6 * 1.09];
 const BETA_O = [0.650e-6, 1.881e-6, 0.085e-6];    // ozone absorption
 const H_RAYLEIGH = 8000;
 const H_MIE = 1200;
@@ -71,18 +91,29 @@ const float PI = 3.141592653589793;
 const float R_GROUND = 6360000.0;
 const float R_TOP    = 6420000.0;
 const vec3  BETA_R   = vec3( 5.802e-6, 13.558e-6, 33.1e-6 );
-const float BETA_M_S = 3.996e-6;
-const float BETA_M_E = 4.44e-6;
+// Mie (aerosol). Continental dust has an Angstrom exponent near 1, so its
+// extinction is mildly wavelength dependent and a long horizon path loses more
+// blue than red. A perfectly grey Mie coefficient is what left the horizon a
+// colourless wash under a washed-out zenith; the slope puts a warm band under a
+// deep blue sky, which is what a summer afternoon actually does.
+const vec3  BETA_M_S = 3.996e-6 * vec3( 0.93, 1.00, 1.09 );
+const vec3  BETA_M_E = 4.44e-6  * vec3( 0.93, 1.00, 1.09 );
 const vec3  BETA_O   = vec3( 0.650e-6, 1.881e-6, 0.085e-6 );
 const float H_RAYLEIGH = 8000.0;
 const float H_MIE      = 1200.0;
 
 // Densities of the three absorbing/scattering species at altitude h.
 // Ozone is a tent centred on 25 km, which is what produces the blue twilight.
+// AEROSOL LOADING. The Mie term is scaled by turbidity, normalised so the
+// 2.4 reference (clean mid-afternoon air) is exactly 1.0 — this file used to
+// compute turbidity per time of day and then never send it to the shader, so
+// the air was permanently clean and a low sun had no haze to light. With it
+// wired up, dawn/dusk carry 1.7-1.9x the aerosol and the Mie forward lobe
+// finally produces a real warm band around a low sun instead of a grey wash.
 vec3 speciesDensity( float h ) {
   return vec3(
     exp( -h / H_RAYLEIGH ),
-    exp( -h / H_MIE ),
+    exp( -h / H_MIE ) * uTurbidity * ( 1.0 / 2.4 ),
     max( 0.0, 1.0 - abs( h - 25000.0 ) / 15000.0 )
   );
 }
@@ -175,7 +206,11 @@ vec3 atmosphereRadiance( vec3 ro, vec3 rd, vec3 sun, float tMaxLimit, out vec3 o
   vec3 single = ( sumR * BETA_R * pr + sumM * BETA_M_S * pm );
   // Cheap multiple-scattering: re-emit part of the single-scattered energy
   // isotropically. Without it the sky reads far too dark and oversaturated.
-  vec3 multi = ( sumR * BETA_R + sumM * BETA_M_S ) * ( uMultiScatter / ( 4.0 * PI ) );
+  // The Mie share of this is spectrally flat, i.e. GREY, and it is concentrated
+  // in the bottom kilometre of air — so it lands almost entirely on the horizon
+  // band and desaturates it. Weighting it down keeps the isotropic fill that
+  // stops the sky reading black without bleaching the blue out of it.
+  vec3 multi = ( sumR * BETA_R + sumM * BETA_M_S * 0.5 ) * ( uMultiScatter / ( 4.0 * PI ) );
   vec3 L = ( single + multi ) * uSunIrradiance;
 
   if ( hitGround ) {
@@ -259,6 +294,22 @@ float billowFbm3( vec3 p ) {
   s += billow3( p ) * 0.125;
   return s / 0.875;
 }
+
+/**
+ * Interleaved-gradient noise (Jimenez, "Next Generation Post Processing").
+ * Two multiplies for a spectrum that is very close to blue noise, which is
+ * exactly what a raymarch start offset wants: a white-noise hash puts as much
+ * energy at low frequencies as at high ones, so the dither itself becomes a
+ * visible mottle, while IGN pushes essentially all of its energy above the
+ * frequency the eye (and the TAA resolve) integrates over.
+ *
+ * frame slides the pattern along the sequence's own period so the residual
+ * pattern averages out across the history buffer instead of being burned in.
+ */
+float ign( vec2 pix, float frame ) {
+  pix += 5.588238 * frame;
+  return fract( 52.9829189 * fract( dot( pix, vec2( 0.06711056, 0.00583715 ) ) ) );
+}
 `;
 
 const SKY_VERT = /* glsl */ `
@@ -279,6 +330,7 @@ uniform vec3  uSunDir;
 uniform float uSunIrradiance;
 uniform float uMultiScatter;
 uniform float uMieG;
+uniform float uTurbidity;
 uniform vec3  uGroundColour;
 uniform float uIntensity;
 uniform float uMaxRadiance;
@@ -300,6 +352,13 @@ uniform float uCloudContrast;
 uniform float uCloudErosion;
 uniform vec3  uSkyZenith;
 uniform vec3  uSkyHorizon;
+
+uniform float uCirrusHeight;
+uniform float uCirrusAmount;
+uniform float uCirrusOpacity;
+uniform float uCirrusGain;
+
+uniform float uDitherFrame;  // slides the IGN dither pattern per frame
 
 uniform float uNight;        // 0 day .. 1 full night (star / moon fade)
 uniform vec3  uMoonDir;
@@ -341,34 +400,49 @@ float heightProfile( float h, float typ ) {
 }
 
 /**
+ * WEATHER CELL. Local coverage and cloud type, from two 20-60 km octaves.
+ *
+ * Hoisted out of the density function on purpose: these wavelengths are three
+ * to four orders of magnitude longer than a light-march stride, so recomputing
+ * them at every shadow sample bought nothing and cost a third of the march
+ * budget. cloudShape now takes them as parameters and the view march
+ * evaluates them once per sample.
+ *
+ * far is the normalised distance from the viewer (ro sits on the +Y axis, so
+ * |p.xz| IS the ground distance to the parcel) and drives the whole horizon
+ * hierarchy: less coverage, much less vertical development, and a squashed
+ * height profile.
+ */
+void cloudCell( vec3 p, out float cov, out float typ, out float far ) {
+  vec3 q = ( p + uCloudOffset ) * uCloudScale;
+  float region  = vnoise3( q * 0.0000165 + 19.0 );
+  float region2 = vnoise3( q * 0.0000505 + 4.5 );
+  far = smoothstep( 6500.0, 78000.0, length( p.xz ) );
+  cov = clamp( uCloudCoverage * ( 0.40 + 1.15 * region ) * ( 0.80 + 0.40 * region2 ), 0.0, 0.95 );
+  cov *= 1.0 - 0.30 * far;
+  typ = clamp( 0.16 + 1.20 * region2, 0.0, 1.0 ) * ( 1.0 - 0.66 * far );
+}
+
+/**
  * Low-frequency silhouette in 0..1, NOT scaled by uCloudDensity. Cheap enough
  * to be the light march's density and the view march's empty-space skip test.
  */
-float cloudBase( vec3 p ) {
+float cloudShape( vec3 p, float cov, float typ, float far ) {
   float h = ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness;
   if ( h < -0.03 || h > 1.03 ) return 0.0;
   h = clamp( h, 0.0, 1.0 );
+  // FLATTENING WITH DISTANCE. Squashing h upward moves a far cell's whole mass
+  // into the bottom of the slab, so the deck loses its vertical development and
+  // recedes as a thin flat band rather than stamping identical popcorn all the
+  // way to the skyline. Coverage thinning alone only makes far cloud sparser,
+  // not shallower, which is the perspective cue that was missing.
+  h = mix( h, min( h * 1.9, 1.0 ), far );
   vec3 q = ( p + uCloudOffset ) * uCloudScale;
-
-  float region  = vnoise3( q * 0.0000165 + 19.0 );
-  float region2 = vnoise3( q * 0.0000505 + 4.5 );
-  float cov = clamp( uCloudCoverage * ( 0.40 + 1.15 * region ) * ( 0.80 + 0.40 * region2 ), 0.0, 0.95 );
-
-  // HORIZON THINNING. p.xz is the horizontal offset from the viewer (ro sits
-  // on the +Y axis), so this is literally "how far away is this cloud". Distant
-  // cells lose coverage and lose vertical development, which is what makes a
-  // real cloudscape flatten into a band instead of stamping identical popcorn
-  // all the way to the horizon.
-  float far = smoothstep( 9000.0, 85000.0, length( p.xz ) );
-  cov *= 1.0 - 0.14 * far;
-
   float base = fbm3_4( q * 0.000400 );
   // Upper bound < 1 so the cores actually reach density 1 instead of asymptoting.
   float d = remap01( base, 1.0 - cov, 1.0 - cov * 0.52 );
   if ( d <= 0.0 ) return 0.0;
-
-  float typ = clamp( 0.16 + 1.20 * region2, 0.0, 1.0 ) * ( 1.0 - 0.35 * far );
-  return d * heightProfile( h, typ );
+  return d * heightProfile( h, typ ) * ( 1.0 - 0.26 * far );
 }
 
 /**
@@ -377,9 +451,7 @@ float cloudBase( vec3 p ) {
  * constant shifts the whole field down and clips it flat, remapping rescales it
  * and keeps a gradient at the new boundary.
  */
-float cloudDensity( vec3 p ) {
-  float d = cloudBase( p );
-  if ( d <= 0.0 ) return 0.0;
+float cloudDetail( vec3 p, float dBase, float far ) {
   float h = clamp( ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness, 0.0, 1.0 );
   vec3 q = ( p + uCloudOffset ) * uCloudScale;
 
@@ -388,48 +460,71 @@ float cloudDensity( vec3 p ) {
   // Strongest where the cloud is already thin (the silhouette) and toward the
   // top; the base stays a coherent flat sheet.
   //
-  // DETAIL LOD. The march's step length grows geometrically, so by 60 km a
-  // sample spans several kilometres and the 330 m erosion octave is far below
-  // Nyquist: keeping it there does not add detail, it adds a moving hash of
-  // aliased hard edges along the horizon. Fading it out with distance turns
-  // that aliasing back into the smooth, low-contrast band a distant cloud
-  // layer actually is.
-  float lod = 1.0 - 0.80 * smoothstep( 14000.0, 62000.0, length( p.xz ) );
-  float strength = uCloudErosion * mix( 0.20, 0.52, h ) * ( 0.62 + 0.50 * ( 1.0 - d ) ) * lod;
-  d = remap01( d, erode * strength, 1.0 );
-  return d * uCloudDensity;
+  // DETAIL LOD. Still a Nyquist guard, but a far weaker one than before: the
+  // march no longer grows its stride geometrically, so at 60 km a step is ~500 m
+  // rather than ~12 km and the 330 m octave is only just under-sampled. The old
+  // fade killed 80% of the detail by 62 km, which removed exactly the horizon
+  // texture that sells the scale of the layer.
+  float lod = 1.0 - 0.55 * smoothstep( 34000.0, 130000.0, length( p.xz ) );
+  float strength = uCloudErosion * mix( 0.20, 0.52, h ) * ( 0.62 + 0.50 * ( 1.0 - dBase ) ) * lod;
+  return remap01( dBase, erode * strength, 1.0 ) * uCloudDensity;
 }
 
 /**
- * Optical depth from p toward the sun. Steps grow geometrically and are offset
- * around a cone: a sample must be shadowed by NEIGHBOURING billows, not only by
- * the column directly above it, or every cloud lights like a smooth ball.
+ * Optical depth from p toward the sun — the self-shadowing term. Steps grow
+ * geometrically and are offset around a cone: a sample must be shadowed by
+ * NEIGHBOURING billows, not only by the column directly above it, or every
+ * cloud lights like a smooth ball.
  */
-float cloudLightDepth( vec3 p, vec3 sun, vec3 ta, vec3 tb, float jitter ) {
-  float ds = uCloudThickness * 0.085;
-  // Jittered start, shared with the view march. Five geometric strides quantise
-  // self-shadowing into concentric shells; without the offset those shells read
-  // as horizontal bands across a grazing cloud deck.
-  float t = ds * ( 0.25 + 0.65 * jitter );
+float cloudLightDepth( vec3 p, vec3 sun, vec3 ta, vec3 tb, float jitter,
+                       float cov, float typ, float far ) {
+  float ds = uCloudThickness * 0.062;
+  // Jittered start AND a jittered spiral phase, both shared with the view
+  // march. Without them the handful of geometric strides quantise
+  // self-shadowing into concentric shells, which read as horizontal bands
+  // across a grazing cloud deck.
+  float t = ds * ( 0.18 + 0.82 * jitter );
   float acc = 0.0;
   for ( int i = 0; i < CLOUD_LIGHT_STEPS; i ++ ) {
-    float a = float( i ) * 2.39996;                       // golden-angle spiral
+    float a = float( i ) * 2.39996 + jitter * 6.2831853;   // golden-angle spiral
     vec3 off = ( ta * cos( a ) + tb * sin( a ) ) * t * 0.33;
-    acc += cloudBase( p + sun * t + off ) * uCloudDensity * ds;
+    acc += cloudShape( p + sun * t + off, cov, typ, far ) * uCloudDensity * ds;
     t += ds;
-    ds *= 1.62;
+    ds *= 1.45;
   }
   // One long stride for the mass further up-sun: cheap self-shadowing from the
   // rest of the layer, which is what darkens the underside of a deep cumulus.
-  acc += cloudBase( p + sun * ( t + uCloudThickness ) ) * uCloudDensity * uCloudThickness * 0.85;
+  acc += cloudShape( p + sun * ( t + uCloudThickness * 0.9 ), cov, typ, far )
+       * uCloudDensity * uCloudThickness * 0.85;
   return acc;
 }
 
 /**
  * Front-to-back march of the cumulus shell. Returns premultiplied radiance,
  * writes the remaining transmittance and the distance to the first hit.
+ *
+ * STEP DISTRIBUTION — this is the whole ballgame.
+ *
+ * The previous march grew its stride 12% per step from a 135 m base. On a ray
+ * that leaves the slab quickly that is fine, but on the 30-50 degree rays that
+ * fill the upper half of a racing frame the geometric series reached 700 m
+ * inside a 1500 m layer, i.e. SIX samples through the cloud — which is exactly
+ * the "six to eight horizontal pancake slabs" the review measured. Any growth
+ * law is wrong here, because the quantity that must bound ds is the vertical
+ * noise wavelength of the layer, and that does not grow with distance.
+ *
+ * So: a stride pinned to a fixed fraction of the layer thickness
+ * (CLOUD_DS_FRAC, ~1/19 of it), scaled only by a gentle projected-footprint LOD
+ * so far cloud is not paying near-field rates; empty-space skipping at 2.4x
+ * that stride using the cheap low-frequency silhouette as the occupancy test,
+ * which is what pays for the extra resolution; a step BACK on the first
+ * occupied sample so the leading edge is resolved at the fine rate; and the
+ * whole grid offset per pixel by interleaved-gradient noise so the residual
+ * quantisation is high-frequency dither for the TAA resolve to eat rather than
+ * a set of hard shells.
  */
-vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, out float transmittance, out float firstHit ) {
+vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, float dither,
+                  out float transmittance, out float firstHit ) {
   transmittance = 1.0;
   firstHit = 1e9;
   if ( uCloudDensity <= 0.001 || uCloudCoverage <= 0.001 ) return vec3( 0.0 );
@@ -443,23 +538,10 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, out float transmittance, out float
   tNear = max( tNear, 0.0 );
   if ( tFar <= tNear ) return vec3( 0.0 );
 
-  float span = min( tFar - tNear, 105000.0 );
+  float span = min( tFar - tNear, CLOUD_RANGE );
+  float tEnd = tNear + span;
 
-  // GEOMETRIC STEP DISTRIBUTION. A uniform march over a grazing ray put ds at
-  // 5 km — larger than the 4.8 km base-noise wavelength — so the horizon band
-  // was sampled below Nyquist and came out as hard-edged slabs. Starting at
-  // ~1/8 of the layer thickness and growing 12% per step covers 105 km in 36
-  // steps while resolving the near field properly, which is the half of the
-  // dome the camera can actually see detail in.
-  float ds = min( uCloudThickness * 0.090, span / float( CLOUD_STEPS ) );
-  float growth = 1.12;
-  // Normalise so the geometric series lands exactly on the far edge.
-  float series = ( pow( growth, float( CLOUD_STEPS ) ) - 1.0 ) / ( growth - 1.0 );
-  ds = max( ds, span / series );
-
-  // Interleaved-gradient jitter of the entry point. Without it the first
-  // sample plane is a visible shell boundary across the whole sky.
-  float jitter = fract( sin( dot( rd.xy * 91.7 + rd.z * 47.3, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 );
+  float dsUnit = uCloudThickness * CLOUD_DS_FRAC;
 
   float mu = dot( rd, sun );
   vec3 sunT = sunTransmittance( ro + vec3( 0.0, uCloudBase, 0.0 ), sun );
@@ -478,15 +560,42 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, out float transmittance, out float
                      dot( uSkyZenith,  vec3( 0.2126, 0.7152, 0.0722 ) ) ) * uCloudContrast;
 
   vec3 acc = vec3( 0.0 );
-  float t = tNear + ds * jitter;
+  float t = tNear + dsUnit * dither;
+  float ld = 0.0;
+  bool refine = false;
   for ( int i = 0; i < CLOUD_STEPS; i ++ ) {
-    if ( transmittance < 0.010 || t > tNear + span ) break;
+    if ( transmittance < 0.008 || t >= tEnd ) break;
+    float ds = dsUnit * ( 1.0 + t * CLOUD_LOD_RATE );
     vec3 p = ro + rd * t;
-    float d = cloudDensity( p );
+
+    float cov, typ, far;
+    cloudCell( p, cov, typ, far );
+    float dBase = cloudShape( p, cov, typ, far );
+
+    if ( dBase <= 0.0015 ) {
+      t += ds * 2.2;              // empty-space skip on the cheap silhouette
+      refine = true;
+      continue;
+    }
+    if ( refine ) {
+      // First occupied sample after a coarse stride: back up and re-enter at the
+      // fine rate so the lit leading edge is not quantised to the skip grid.
+      // The back-step is deliberately SHORTER than the skip (1.3 vs 2.2): equal
+      // lengths let a thin cloud front ping-pong empty/occupied around the same
+      // 1.5 km, advancing a fraction of a stride per iteration and eating the
+      // step budget before the ray reaches the far side of the deck.
+      refine = false;
+      t = max( tNear, t - ds * 1.3 );
+      continue;
+    }
+
+    float d = cloudDetail( p, dBase, far );
     if ( d > 0.0015 ) {
       if ( firstHit > 1e8 ) firstHit = t;
       float alt = clamp( ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness, 0.0, 1.0 );
-      float ld = cloudLightDepth( p, sun, ta, tb, jitter );
+      // Once the interior has gone dark the shadow term stops mattering, so stop
+      // paying for it and reuse the last one. Worth ~15% of the march.
+      if ( transmittance > 0.16 ) ld = cloudLightDepth( p, sun, ta, tb, dither, cov, typ, far );
       float tau = ld * uCloudAbsorption;
 
       // MULTIPLE SCATTERING, as a sum of successively dimmer, more attenuated,
@@ -504,20 +613,33 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, out float transmittance, out float
         a *= 0.44; b *= 0.56; c *= 0.58;
       }
 
-      // Powder / dark-edge: an optically THIN patch lit from the viewer's own
-      // side scatters less back at them, so the sunward fringe of a cumulus goes
-      // dark before it goes white. Only applies in backscatter (mu > 0 means we
-      // are looking away from the sun, i.e. the sun is behind us).
-      float powder = 1.0 - exp( -tau * 3.2 );
-      direct *= mix( 1.0, 0.30 + 0.70 * powder, 0.55 * clamp( mu, 0.0, 1.0 ) );
+      // BEER-POWDER. In BACKSCATTER — sun behind the camera, which for
+      // mu = dot(view, sun) is mu < 0 — an optically thin patch has too little
+      // mass to turn the beam around, so the near fringe of a cumulus goes DARK
+      // before it goes white. The sign here used to be inverted, which applied
+      // the darkening in the FORWARD lobe instead: it dimmed precisely the
+      // backlit edges that are supposed to carry the silver lining, and left the
+      // sun-behind-camera side flat. That is most of "no bright rim".
+      float powder = 1.0 - exp( -tau * 3.4 );
+      direct *= mix( 1.0, 0.30 + 0.70 * powder, 0.60 * clamp( -mu, 0.0, 1.0 ) );
 
       // AMBIENT = the sky this parcel can see. The crown sees the whole dome,
       // the base sees almost none of it (its own mass is in the way) plus a
       // little warm bounce off the ground. That asymmetry is the bright-top /
       // dark-flat-base signature; a single ambient term gives a flat white blob.
-      float skyView = ( 0.42 + 0.58 * alt ) * exp( -tau * 0.08 );
-      vec3 ambient = mix( uSkyHorizon, uSkyZenith, 0.30 + 0.55 * alt ) * skyView * uCloudAmbient
-                   + uGroundColour * uSunIrradiance * 0.020 * ( 1.0 - alt ) * ( 0.4 + 0.6 * max( sun.y, 0.0 ) );
+      // The base fraction is deliberately low (0.24, not 0.42) and the ramp is
+      // quadratic: with an exposure keyed to the sky, an ambient floor that high
+      // put the shaded underside within a stop of the sunlit crown, so ACES'
+      // shoulder mapped the whole cloud to one white. A measured cumulus base
+      // sits at roughly a quarter to a third of its crown, which is what this is.
+      float skyView = ( 0.30 + 0.70 * alt * alt ) * exp( -tau * 0.10 );
+      vec3 ambCol = mix( uSkyHorizon, uSkyZenith, 0.30 + 0.55 * alt );
+      // A cumulus base is lit by the whole lower dome AND by the ground, not by
+      // one patch of blue sky. Desaturating toward its own luminance low down is
+      // what stops the underside reading as inky navy.
+      ambCol = mix( vec3( dot( ambCol, vec3( 0.2126, 0.7152, 0.0722 ) ) ), ambCol, 0.55 + 0.45 * alt );
+      vec3 ambient = ambCol * skyView * uCloudAmbient
+                   + uGroundColour * uSunIrradiance * 0.038 * ( 1.0 - alt ) * ( 0.4 + 0.6 * max( sun.y, 0.0 ) );
 
       vec3 S = direct + ambient;
       // Soft luminance ceiling: a cubic knee that is the identity well below
@@ -533,9 +655,83 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, out float transmittance, out float
       transmittance *= stepT;
     }
     t += ds;
-    ds *= growth;
   }
   return acc;
+}
+
+// --- high cirrus -----------------------------------------------------------
+//
+// A second, much thinner layer at 8-9 km. Two altitudes in frame is most of
+// what makes a sky read as deep rather than as one painted band, and because
+// the layer is eight kilometres up its perspective convergence toward the
+// horizon is far stronger than the cumulus deck's — a 5 degree ray meets it
+// ninety kilometres away, so the streaks compress into fine lines exactly where
+// the review wanted small elements.
+//
+// It is a single analytic slab sample, not a march: cirrus is optically thin
+// (od well under 1), so one Beer term through the sheet is the right model and
+// the whole layer costs six noise lookups.
+
+float cirrusDensity( vec3 p ) {
+  vec3 q = p + uCloudOffset * 2.6;             // the jet stream runs faster
+  // Sheared coordinates: cirrus is drawn out downwind, so the along-wind
+  // wavelength is several times the across-wind one.
+  vec3 s = vec3( q.x * 0.0000230, 0.0, q.z * 0.0000960 );
+  float cov = uCirrusAmount * ( 0.45 + 1.05 * vnoise3( s * 0.85 + 41.0 ) );
+  float band = fbm3_3( s * 4.0 + vec3( 3.1, 8.4, 1.7 ) );
+  float d = remap01( band, 1.0 - cov, 1.0 - cov * 0.30 );
+  if ( d <= 0.0 ) return 0.0;
+  float fine = fbm3_2( s * 19.0 + vec3( 0.0, 21.0, 0.0 ) );
+  return remap01( d, 0.62 * fine * ( 1.0 - d ), 1.0 );
+}
+
+/**
+ * Premultiplied cirrus radiance; multiplies transmittance down in place.
+ *
+ * skyL is the LOCAL sky radiance behind the veil (before the sun disc is added).
+ * It has to be the ambient reference rather than a fixed blend of the zenith and
+ * horizon probes: a fixed blend is darker than the sky near the horizon and
+ * brighter than it near the zenith, so the layer read as dirty grey-blue smears
+ * low down and as a wash high up. Referenced to the local sky, a thin ice veil
+ * can only ever add the forward-scattered sunlight on top of what was already
+ * there, which is exactly what a cirrus deck does.
+ */
+vec3 shadeCirrus( vec3 ro, vec3 rd, vec3 sun, vec3 skyL, float ceilL, inout float transmittance ) {
+  if ( uCirrusAmount <= 0.001 ) return vec3( 0.0 );
+  if ( raySphereNear( ro, rd, R_GROUND ) > 0.0 ) return vec3( 0.0 );
+  float t = raySphereFar( ro, rd, R_GROUND + uCirrusHeight );
+  if ( t <= 0.0 ) return vec3( 0.0 );
+
+  vec3 p = ro + rd * t;
+  float d = cirrusDensity( p );
+  if ( d <= 0.002 ) return vec3( 0.0 );
+
+  // Grazing rays cut a longer chord through the sheet, which is what thickens
+  // the layer into the horizon band instead of ending it in mid-air.
+  float slant = 1.0 / max( abs( rd.y ), 0.055 );
+  float od = d * uCirrusOpacity * min( slant, 9.0 );
+  float alpha = 1.0 - exp( -od );
+
+  float mu = dot( rd, sun );
+  // Ice crystals are strongly forward scattering; the broad lobe is what makes a
+  // cirrus veil glow when the sun is behind it.
+  float ph = mix( hgPhase( mu, 0.82 ), hgPhase( mu, 0.10 ), 0.42 ) * 4.0 * PI;
+  vec3 sunT = sunTransmittance( ro + vec3( 0.0, uCirrusHeight, 0.0 ), sun );
+  vec3 S = sunT * uSunIrradiance * uCirrusGain * ph * exp( -od * 0.8 ) + skyL * 0.94;
+
+  // Same self-calibrating knee the cumulus uses — nothing in this file gets an
+  // unbounded source term.
+  float sl = max( dot( S, vec3( 0.2126, 0.7152, 0.0722 ) ), 1e-5 );
+  S *= 1.0 / pow( 1.0 + pow( sl / ceilL, 3.0 ), 0.33333 );
+
+  // Recede into the horizon haze: by ~120 km a cirrus streak is behind more air
+  // than cloud and has to become the haze band itself.
+  float fade = smoothstep( 55000.0, 210000.0, t );
+  S = mix( S, uSkyHorizon, fade );
+  alpha *= 1.0 - 0.35 * fade;
+
+  transmittance *= 1.0 - alpha;
+  return S * alpha;
 }
 
 // --- stars -----------------------------------------------------------------
@@ -567,6 +763,9 @@ void main() {
 
   vec3 viewTransmittance;
   vec3 sky = atmosphereRadiance( ro, dir, sun, 1e9, viewTransmittance );
+  // The sky WITHOUT the sun disc — the cirrus layer's ambient reference. Using
+  // the post-disc value would hand a 220-unit spike to a cloud source term.
+  vec3 skyBase = sky;
 
   // --- sun disc with limb darkening ---------------------------------------
   float mu = dot( dir, sun );
@@ -597,16 +796,32 @@ void main() {
   }
 
   // --- clouds ---------------------------------------------------------------
+  //
+  // Per-pixel blue-noise offset for BOTH marches. See ign() — this is the single
+  // change that turns the residual step quantisation from a set of horizontal
+  // shells into dither the temporal resolve integrates away.
+  float dither = ign( gl_FragCoord.xy, uDitherFrame );
+
+  float ceilL = max( dot( uSkyHorizon, vec3( 0.2126, 0.7152, 0.0722 ) ),
+                     dot( uSkyZenith,  vec3( 0.2126, 0.7152, 0.0722 ) ) ) * uCloudContrast;
+
+  // Two layers, composited back to front: cirrus at ~8.6 km sits above the
+  // cumulus deck, so the deck is in front of it and the sky is behind both.
+  float cirrusT = 1.0;
+  vec3 cirrus = shadeCirrus( ro, dir, sun, skyBase, ceilL, cirrusT );
+  sky = sky * cirrusT + cirrus;
+
   float cloudT;
   float cloudDist;
-  vec3 cloud = marchClouds( ro, dir, sun, cloudT, cloudDist );
+  vec3 cloud = marchClouds( ro, dir, sun, dither, cloudT, cloudDist );
   if ( cloudT < 0.999 ) {
-    // Aerial perspective on the cloud layer itself: distant cloud fades into
-    // the horizon haze, which is what gives the sky its sense of scale.
-    float fade = smoothstep( 46000.0, 165000.0, cloudDist );
-    vec3 hazeCol = uSkyHorizon;
-    cloud = mix( cloud, hazeCol * ( 1.0 - cloudT ), fade );
-    cloudT = mix( cloudT, mix( cloudT, 1.0, 0.42 ), fade );
+    // Aerial perspective on the cloud layer itself: distant cloud fades into the
+    // horizon haze, which is what gives the sky its sense of scale. The fade now
+    // COMPLETES (well inside CLOUD_RANGE), so the deck dissolves into the
+    // skyline band instead of ending at a visible march cut-off.
+    float fade = smoothstep( 24000.0, 66000.0, cloudDist );
+    cloud = mix( cloud, uSkyHorizon * ( 1.0 - cloudT ), fade );
+    cloudT = mix( cloudT, 1.0, fade );
     sky = sky * cloudT + cloud;
   }
 
@@ -794,6 +1009,8 @@ export class Sky {
       uSunIrradiance: { value: opts.sunIrradiance ?? 22.0 },
       uMultiScatter: { value: opts.multiScatter ?? 1.35 },
       uMieG: { value: opts.mieG ?? 0.76 },
+      /** Aerosol loading; 2.4 = clean air and is the normalisation reference. */
+      uTurbidity: { value: opts.turbidity ?? 2.7 },
       uGroundColour: { value: new THREE.Vector3(0.14, 0.13, 0.11) },
       uIntensity: { value: opts.intensity ?? 0.21 },
       uMaxRadiance: { value: opts.maxRadiance ?? 40 },
@@ -824,7 +1041,7 @@ export class Sky {
       // left the shader at 4-24 radiance against a 0.18 sky and whited out every
       // frame that contained the sun. Nothing in this file may reintroduce an
       // unbounded source term.
-      uCloudGain: { value: opts.cloudGain ?? 0.46 },
+      uCloudGain: { value: opts.cloudGain ?? 0.52 },
       /** Fraction of the sky's own radiance a cloud parcel scatters back. <= 1. */
       uCloudAmbient: { value: opts.cloudAmbient ?? 1.00 },
       /** Hard ceiling on cloud radiance as a multiple of the brightest sky probe. */
@@ -834,6 +1051,18 @@ export class Sky {
       uSkyZenith: { value: new THREE.Vector3(0.12, 0.2, 0.38) },
       uSkyHorizon: { value: new THREE.Vector3(0.5, 0.6, 0.75) },
 
+      // HIGH CIRRUS — the second altitude. One analytic slab at 8.6 km, so the
+      // frame has cumulus at 1.75 km AND ice cloud five times higher up, which
+      // is what stops a sky reading as one painted band. Opacity is deliberately
+      // low: a cirrus veil is optically thin (od < 1) and must never compete
+      // with a cumulus crown for brightness.
+      uCirrusHeight: { value: opts.cirrusHeight ?? 8600 },
+      uCirrusAmount: { value: opts.cirrusAmount ?? 0.55 },
+      uCirrusOpacity: { value: opts.cirrusOpacity ?? 0.44 },
+      uCirrusGain: { value: opts.cirrusGain ?? 0.052 },
+
+      uDitherFrame: { value: 0 },
+
       uNight: { value: 0 },
       uMoonDir: { value: new THREE.Vector3(-0.4, 0.6, 0.7).normalize() },
       uMoonIntensity: { value: 14 },
@@ -841,7 +1070,17 @@ export class Sky {
 
     this.material = new THREE.ShaderMaterial({
       uniforms: this.uniforms,
-      defines: { ATMO_STEPS: 16, ATMO_LIGHT_STEPS: 5, CLOUD_STEPS: 36, CLOUD_LIGHT_STEPS: 5 },
+      // CLOUD_DS_FRAC is the stride as a fraction of the layer thickness — the
+      // number that has to stay below the vertical noise wavelength or the deck
+      // quantises into slabs. 0.053 gives ~19 samples through a 1500 m layer.
+      // CLOUD_LOD_RATE grows it by 1 unit per 9 km of distance (a projected
+      // footprint LOD), and CLOUD_STEPS has to be large enough that the 2.4x
+      // empty-space skip can still cross CLOUD_RANGE of clear air.
+      defines: {
+        ATMO_STEPS: 16, ATMO_LIGHT_STEPS: 5,
+        CLOUD_STEPS: 128, CLOUD_LIGHT_STEPS: 6,
+        CLOUD_DS_FRAC: '0.053', CLOUD_LOD_RATE: '0.000111', CLOUD_RANGE: '72000.0',
+      },
       vertexShader: SKY_VERT,
       fragmentShader: SKY_FRAG,
       side: THREE.BackSide,
@@ -856,7 +1095,11 @@ export class Sky {
     // a much lower step count — the irradiance integral does not care.
     this.envMaterial = new THREE.ShaderMaterial({
       uniforms: this.uniforms,
-      defines: { ATMO_STEPS: 10, ATMO_LIGHT_STEPS: 3, CLOUD_STEPS: 14, CLOUD_LIGHT_STEPS: 3 },
+      defines: {
+        ATMO_STEPS: 10, ATMO_LIGHT_STEPS: 3,
+        CLOUD_STEPS: 26, CLOUD_LIGHT_STEPS: 2,
+        CLOUD_DS_FRAC: '0.34', CLOUD_LOD_RATE: '0.000200', CLOUD_RANGE: '40000.0',
+      },
       vertexShader: SKY_VERT,
       fragmentShader: SKY_FRAG,
       side: THREE.BackSide,
@@ -926,13 +1169,16 @@ export class Sky {
     // Azimuth from north, mirrored about solar noon.
     let az = THREE.MathUtils.radToDeg(Math.acos(cosA));
     if (H > 0) az = 360 - az;
-    this.setSun(THREE.MathUtils.radToDeg(el), az + this.northOffset);
-
     // Thicker, hazier air near the horizon; ozone does the twilight colour, so
-    // turbidity only has to handle the dust/aerosol part.
+    // turbidity only has to handle the dust/aerosol part. This has to be set
+    // BEFORE setSun(), because setSun triggers the radiance probe refresh and
+    // the probes now read the aerosol loading.
     const low = THREE.MathUtils.clamp(1 - THREE.MathUtils.radToDeg(el) / 25, 0, 1);
     this.turbidity = 2.4 + low * 2.2;
+    this.uniforms.uTurbidity.value = this.turbidity;
     this.uniforms.uMieG.value = 0.74 + low * 0.06;
+
+    this.setSun(THREE.MathUtils.radToDeg(el), az + this.northOffset);
     return this;
   }
 
@@ -952,8 +1198,12 @@ export class Sky {
 
   /** Cloud layer controls; `weather/weather.js` drives these. */
   setClouds({ coverage, density, scale, base, thickness, height,
-              gain, ambient, contrast, erosion } = {}) {
+              gain, ambient, contrast, erosion,
+              cirrus, cirrusHeight, cirrusOpacity } = {}) {
     const u = this.uniforms;
+    if (cirrus !== undefined) u.uCirrusAmount.value = cirrus;
+    if (cirrusHeight !== undefined) u.uCirrusHeight.value = cirrusHeight;
+    if (cirrusOpacity !== undefined) u.uCirrusOpacity.value = cirrusOpacity;
     if (coverage !== undefined) u.uCloudCoverage.value = coverage;
     if (density !== undefined) u.uCloudDensity.value = density;
     if (scale !== undefined) u.uCloudScale.value = scale;
@@ -988,7 +1238,7 @@ export class Sky {
     const irr = this.uniforms.uSunIrradiance.value;
     const ms = this.uniforms.uMultiScatter.value;
     const g = this.uniforms.uMieG.value;
-    const opts = { altitude: alt, irradiance: irr, multiScatter: ms, mieG: g };
+    const opts = { altitude: alt, irradiance: irr, multiScatter: ms, mieG: g, turbidity: this.turbidity };
 
     sampleSkyRadiance(_v3.set(0, 1, 0), sun, opts, this.zenithRadiance);
 
@@ -1070,6 +1320,11 @@ export class Sky {
     this.time += dt;
     const d = this.time * this.windSpeed;
     this.uniforms.uCloudOffset.value.set(d, 0, d * 0.42);
+    // Slide the IGN dither one frame along its own sequence. The pattern has a
+    // period of 64, and `postfx`'s TAA resolve keeps ~10 frames of history, so
+    // what is left of the march quantisation averages out instead of being a
+    // fixed grain locked to the screen.
+    this.uniforms.uDitherFrame.value = (this.uniforms.uDitherFrame.value + 1) % 64;
   }
 
   dispose() {
@@ -1083,17 +1338,17 @@ export class Sky {
 // JS mirror of the GLSL atmosphere
 // ---------------------------------------------------------------------------
 
-function densities(h) {
+function densities(h, mie) {
   return [
     Math.exp(-h / H_RAYLEIGH),
-    Math.exp(-h / H_MIE),
+    Math.exp(-h / H_MIE) * mie,
     Math.max(0, 1 - Math.abs(h - 25000) / 15000),
   ];
 }
 
 function extinctionOf(od, out) {
   for (let i = 0; i < 3; i++) {
-    out[i] = Math.exp(-(BETA_R[i] * od[0] + BETA_M_E * od[1] + BETA_O[i] * od[2]));
+    out[i] = Math.exp(-(BETA_R[i] * od[0] + BETA_M_E[i] * od[1] + BETA_O[i] * od[2]));
   }
   return out;
 }
@@ -1118,7 +1373,7 @@ const _od = [0, 0, 0];
 const _ex = [0, 0, 0];
 const _ts = [0, 0, 0];
 
-function transmittanceAt(px, py, pz, dx, dy, dz, steps, out) {
+function transmittanceAt(px, py, pz, dx, dy, dz, steps, out, mie = 1) {
   if (sphereNear(px, py, pz, dx, dy, dz, R_GROUND) > 0) { out[0] = out[1] = out[2] = 0; return out; }
   const t = sphereFar(px, py, pz, dx, dy, dz, R_TOP);
   if (t <= 0) { out[0] = out[1] = out[2] = 1; return out; }
@@ -1127,7 +1382,7 @@ function transmittanceAt(px, py, pz, dx, dy, dz, steps, out) {
   for (let i = 0; i < steps; i++) {
     const s = (i + 0.5) * ds;
     const qx = px + dx * s, qy = py + dy * s, qz = pz + dz * s;
-    const d = densities(Math.hypot(qx, qy, qz) - R_GROUND);
+    const d = densities(Math.hypot(qx, qy, qz) - R_GROUND, mie);
     _od[0] += d[0] * ds; _od[1] += d[1] * ds; _od[2] += d[2] * ds;
   }
   return extinctionOf(_od, out);
@@ -1137,12 +1392,12 @@ function transmittanceAt(px, py, pz, dx, dy, dz, steps, out) {
  * Transmittance of the whole atmosphere along the sun ray from `altitude`.
  * Used for the key-light colour.
  */
-export function atmosphereTransmittance(altitude, sunY, opts, target = new THREE.Color()) {
+export function atmosphereTransmittance(altitude, sunY, opts = {}, target = new THREE.Color()) {
   const oy = R_GROUND + altitude;
   const dy = sunY;
   const dh = Math.sqrt(Math.max(0, 1 - dy * dy));
   const out = [1, 1, 1];
-  transmittanceAt(0, oy, 0, dh, dy, 0, 8, out);
+  transmittanceAt(0, oy, 0, dh, dy, 0, 8, out, (opts.turbidity ?? 2.4) / 2.4);
   return target.setRGB(out[0], out[1], out[2], THREE.LinearSRGBColorSpace);
 }
 
@@ -1157,6 +1412,7 @@ export function sampleSkyRadiance(dir, sun, opts = {}, target = new THREE.Color(
   const ms = opts.multiScatter ?? 1.35;
   const g = opts.mieG ?? 0.76;
   const alt = opts.altitude ?? 220;
+  const mie = (opts.turbidity ?? 2.4) / 2.4;
 
   const ox = 0, oy = R_GROUND + alt, oz = 0;
   const dx = dir.x, dy = dir.y, dz = dir.z;
@@ -1181,10 +1437,10 @@ export function sampleSkyRadiance(dir, sun, opts = {}, target = new THREE.Color(
     const s = prev + seg * 0.5;
     prev = t1;
     const px = ox + dx * s, py = oy + dy * s, pz = oz + dz * s;
-    const d = densities(Math.hypot(px, py, pz) - R_GROUND);
+    const d = densities(Math.hypot(px, py, pz) - R_GROUND, mie);
     od[0] += d[0] * seg; od[1] += d[1] * seg; od[2] += d[2] * seg;
     extinctionOf(od, _ex);
-    transmittanceAt(px, py, pz, sun.x, sun.y, sun.z, lightSteps, _ts);
+    transmittanceAt(px, py, pz, sun.x, sun.y, sun.z, lightSteps, _ts, mie);
     for (let c = 0; c < 3; c++) {
       sumR[c] += d[0] * seg * _ex[c] * _ts[c];
       sumM[c] += d[1] * seg * _ex[c] * _ts[c];
@@ -1193,8 +1449,8 @@ export function sampleSkyRadiance(dir, sun, opts = {}, target = new THREE.Color(
 
   const out = [0, 0, 0];
   for (let c = 0; c < 3; c++) {
-    const single = sumR[c] * BETA_R[c] * pr + sumM[c] * BETA_M_S * pm;
-    const multi = (sumR[c] * BETA_R[c] + sumM[c] * BETA_M_S) * (ms / (4 * Math.PI));
+    const single = sumR[c] * BETA_R[c] * pr + sumM[c] * BETA_M_S[c] * pm;
+    const multi = (sumR[c] * BETA_R[c] + sumM[c] * BETA_M_S[c] * 0.5) * (ms / (4 * Math.PI));
     out[c] = (single + multi) * irr;
   }
   return target.setRGB(out[0], out[1], out[2], THREE.LinearSRGBColorSpace);

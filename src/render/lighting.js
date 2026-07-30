@@ -12,10 +12,45 @@
  *
  *   Each cascade fits the bounding SPHERE of its frustum slice (constant radius
  *   under camera rotation) and its centre is snapped to the shadow-map texel
- *   grid in light space, so the shadow edges do not crawl while driving. Bias is
- *   normal-offset scaled by that cascade's world texel size: acne and
- *   peter-panning both scale with texel size, so a single constant cannot work
- *   across a 40 m and a 600 m cascade.
+ *   grid in light space, so the shadow edges do not crawl while driving.
+ *
+ *   THE CASCADE LADDER IS SIZED IN SCREEN PIXELS, NOT IN METRES. A cascade is
+ *   only useful if its world texel is about the size of a screen pixel at the
+ *   NEAR edge of its own depth band; a pixel at distance d subtends
+ *   `d * fovY / height` metres, so the ladder is tuned until
+ *   `2 * radius / mapSize` is ~2 screen pixels at `splits[i]` for every i.
+ *   That is what `CASCADE_FAR` and `splitLambda` are for. The old 520 m far
+ *   plane with lambda 0.86 produced radii of 18/42/108/327 m — the two outer
+ *   cascades had 10 cm and 64 cm texels, and since the normal offset has to
+ *   scale with the texel, they carried 14 cm and 86 cm of normal bias. A 14 cm
+ *   normal offset slides a tyre's contact shadow clean off its contact patch,
+ *   which is why the grid photographed with no contact shadows at all: the
+ *   shadows were being computed, sampled and applied correctly, they were just
+ *   peter-panned out from under every car. The cap is now 5 cm, hard.
+ *
+ *   Bias discipline: `shadow.bias` is in NORMALISED depth, so its world meaning
+ *   is `bias * (far - near)`. It therefore has to be divided by the cascade's
+ *   own depth range or it means something different in every cascade. Ortho
+ *   shadow depth is linear and the map is a native 24-bit DepthTexture, so a
+ *   500 m range costs nothing in precision — but it does silently rescale the
+ *   bias, which is the part that actually bit.
+ *
+ *   Casters are rendered DOUBLE SIDED (`_applyShadowSide`). three's default is
+ *   back faces only, which writes the BOTTOM of a tyre for its own contact patch
+ *   and drops every one-sided aero surface out of the map entirely. See the note
+ *   on that method — it is half of why contact shadows were missing.
+ *
+ *   `?csmdbg=1` paints which cascade each pixel selected, `?csmdbg=2` paints the
+ *   shadow test itself (red = lit, blue = shadowed). Both patch the chunk at
+ *   install time and cost nothing when the flag is absent. Use them before
+ *   believing anything about this file: the failure that produced a shadowless
+ *   grid looked identical to "shadows are broken" and was in fact a 14 cm normal
+ *   offset plus back-face-only casters.
+ *
+ * SUN / SKY RATIO
+ *   `sunBoost` sets how much of the total illuminance is direct. It is a look
+ *   AND a correctness knob — a shadow can only ever be as deep as the fraction of
+ *   light the key carries. See the block where it is declared for the measurement.
  *
  * EXPOSURE
  *   `renderer.toneMappingExposure` is metered, not guessed. We estimate scene
@@ -35,8 +70,30 @@ import { aerialUniforms } from './sky.js';
 
 const CASCADES = 4;
 
-/** View depth (metres) that the cascade split fractions are normalised by. */
-const CASCADE_FAR = 520;
+/**
+ * View depth (metres) the cascade ladder spans. **Baked into the shader** as
+ * `CSM_SHADOW_FAR`, so the CPU-side splits MUST be normalised by this exact
+ * number or the fragment shader picks a different cascade than the one the CPU
+ * fitted. Shortening it is the single biggest lever on shadow sharpness (it
+ * shrinks every cascade radius), at the cost of shadows fading out past it —
+ * 260 m is where a car is ~25 px tall and its shadow is a smudge anyway.
+ */
+const CASCADE_FAR = 260;
+
+/**
+ * Hard ceiling on the normal offset, metres. An F1 floor sits ~40 mm off the
+ * tarmac; anything near that detaches the contact shadow, so this is a
+ * correctness limit and not a taste knob.
+ */
+const MAX_NORMAL_BIAS = 0.05;
+
+/**
+ * Metres of light-space headroom in front of each cascade box, so a caster that
+ * is ABOVE the box (grandstand roof, gantry, floodlight pylon, tree) is still
+ * inside the shadow frustum and still throws its shadow into the box. Measured
+ * along the light axis, so it is divided by the sun's elevation sine.
+ */
+const CASTER_HEADROOM = 150;
 
 /**
  * Shared cascade-break uniform. `UniformsUtils.clone` copies Colors and Vectors
@@ -47,6 +104,17 @@ const CASCADE_FAR = 520;
 const cascadeBreaks = new Float32Array(CASCADES * 2);
 
 let csmInstalled = false;
+
+/** `?csmdbg=1` paints the selected cascade, `=2` paints the shadow test. */
+const CSM_DEBUG = (() => {
+  if (typeof location === 'undefined') return 0;
+  const v = new URLSearchParams(location.search).get('csmdbg');
+  return v ? parseInt(v, 10) : 0;
+})();
+
+/** The shadow lookup, verbatim from `CSMShader.lights_fragment_begin`. */
+const SHADOW_CALL =
+  'directLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
 
 /** Patch three's lighting chunks for CSM. Must run before the first compile. */
 function installCascadeShadows() {
@@ -64,10 +132,23 @@ function installCascadeShadows() {
   // three's CSM normalises view depth with cameraNear/shadowFar uniforms, which
   // would have to be pushed per material. A compile-time constant costs nothing
   // and keeps the whole thing uniform-free apart from the shared break array.
-  THREE.ShaderChunk.lights_fragment_begin = CSMShader.lights_fragment_begin.replace(
+  let frag = CSMShader.lights_fragment_begin.replace(
     'float linearDepth = (vViewPosition.z) / (shadowFar - cameraNear);',
     'float linearDepth = ( vViewPosition.z ) / CSM_SHADOW_FAR;'
   );
+
+  if (CSM_DEBUG) {
+    if (frag.indexOf(SHADOW_CALL) < 0) console.warn('lighting: CSM debug patch missed the shadow call');
+    const dbg = CSM_DEBUG === 1
+      // Cascade selection: 0 = red, 1 = green, 2 = blue, 3 = white.
+      ? 'directLight.color = 3.0 * vec3( UNROLLED_LOOP_INDEX == 0 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0, UNROLLED_LOOP_INDEX == 1 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0, UNROLLED_LOOP_INDEX == 2 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0 );'
+      // Shadow test: red = lit, blue = shadowed.
+      : 'float csmDbg = ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;\n' +
+        'directLight.color = 3.0 * vec3( csmDbg, 0.0, 1.0 - csmDbg );';
+    frag = frag.split(SHADOW_CALL).join(dbg);
+  }
+
+  THREE.ShaderChunk.lights_fragment_begin = frag;
 
   for (const name of Object.keys(THREE.ShaderLib)) {
     const lib = THREE.ShaderLib[name];
@@ -80,12 +161,10 @@ installCascadeShadows();
 
 // ---------------------------------------------------------------------------
 
-const _corner = new THREE.Vector3();
 const _centre = new THREE.Vector3();
 const _right = new THREE.Vector3();
 const _up = new THREE.Vector3();
 const _fwd = new THREE.Vector3();
-const _tmp = new THREE.Vector3();
 const _camPos = new THREE.Vector3();
 const _camDir = new THREE.Vector3();
 const _colour = new THREE.Color();
@@ -107,10 +186,31 @@ export class Lighting {
     this.sky = sky;
 
     this.cascadeCount = CASCADES;
-    this.cascadeFar = opts.cascadeFar ?? CASCADE_FAR;
-    this.cascadeNear = opts.cascadeNear ?? 2.5;
-    this.splitLambda = opts.splitLambda ?? 0.86;
-    this.mapSizes = opts.mapSizes ?? [2048, 2048, 2048, 1024];
+    // Never larger than CASCADE_FAR: that constant is compiled into the shader.
+    this.cascadeFar = Math.min(opts.cascadeFar ?? CASCADE_FAR, CASCADE_FAR);
+    this.cascadeNear = opts.cascadeNear ?? 1.2;
+    // 0.92 is nearly a pure logarithmic split. The uniform term only exists to
+    // stop cascade 0 collapsing; at 0.86 it dominated and pushed the first
+    // break out to 27 m, which is why cascade 1 had to cover 27-68 m at a 42 m
+    // radius. See the ladder note in the file header.
+    this.splitLambda = opts.splitLambda ?? 0.92;
+    // Resolution is the ONLY lever left on shadow sharpness once the ladder is
+    // right: the texel-to-pixel ratio at a cascade's near edge is set by the
+    // split ratio r = (far/near)^(1/N), and with four cascades over 1.2..260 m
+    // that r is ~2.9 no matter how the splits are arranged — which is 2.6-3.1
+    // screen pixels per shadow texel at 2048. Doubling the three cascades that
+    // cover 0-78 m (where the subject lives in every shot but `wide`) takes
+    // that to ~1.4 px, which is the difference between a soft grey bruise and a
+    // contact shadow. The far cascade stays at 2048: at 78 m+ a car is 25 px
+    // tall and 1.6 px of penumbra is free.
+    //
+    // MEASURED COST, `chase` and `grid` at 1600x900 on an M3 Max with a
+    // readPixels stall around each batch so the GPU is actually drained:
+    // 4096/4096/4096/2048 = 21.3 / 24.7 ms, 2048 x4 = 20.7 / 24.1 ms, whole
+    // shadow pass removed = 21.3 ms on `grid`. So the upgrade is ~0.6-1.0 ms and
+    // the entire cascade pass is ~3 ms. If the frame needs that back, this is a
+    // one-line constructor option — pass `mapSizes: [2048, 2048, 2048, 2048]`.
+    this.mapSizes = opts.mapSizes ?? [4096, 4096, 4096, 2048];
 
     /** @type {THREE.DirectionalLight[]} cascade 0 is the tight near shadow. */
     this.cascadeLights = [];
@@ -122,11 +222,14 @@ export class Lighting {
       l.shadow.camera.near = 1;
       l.shadow.camera.far = 4000;
       l.shadow.bias = -0.00008;
-      l.shadow.normalBias = 0.04;
+      l.shadow.normalBias = 0.02;
       // three 0.185 folds PCFSoft into PCF, so `radius` is the PCF kernel
-      // spread. Near cascades can afford a wider, softer kernel.
-      l.shadow.radius = [2.4, 2.0, 1.6, 1.2][i];
-      // Cascades are placed by hand every frame; three must not re-fit them.
+      // spread IN TEXELS over a 5-tap Vogel disk. The ladder is already tuned
+      // so one texel is ~2 screen pixels, so anything over ~1.6 turns a contact
+      // shadow into a bruise. The sun's own penumbra is ~1 cm per metre of gap,
+      // i.e. a contact shadow is nearly hard — keep the kernel tight.
+      l.shadow.radius = [1.3, 1.2, 1.1, 1.0][i];
+      // Placement is ours, but the MAP still has to be re-rendered every frame.
       l.shadow.autoUpdate = true;
       l.target.position.set(0, 0, 0);
       scene.add(l, l.target);
@@ -194,6 +297,28 @@ export class Lighting {
     this.exposureRange = [0.35, 6.0];
     this.exposureOverride = null;
 
+    // -- SUN / SKY RATIO ----------------------------------------------------
+    //
+    // This is the number that decides whether a shadow READS. Measured off the
+    // `grid` frame before this existed: sunlit tarmac 0.078 display-linear,
+    // the same tarmac with the key at zero 0.026 — a 3.0:1 ratio, so a perfect
+    // shadow could only ever be 1.6 stops down. A clear sky at 49 deg of
+    // elevation puts ~610 W/m^2 of direct on the horizontal against ~110 of sky
+    // diffuse, i.e. 6.5:1, which is 2.7 stops. The shadows were correct and
+    // simply had nothing to bite on.
+    //
+    // The IBL is NOT what is wrong: the sky's radiance is calibrated (see the
+    // cloud note in the contract) and halving `environmentIntensity` would gut
+    // every car's specular. The key light is what was light. `_skyBase` cannot
+    // change (weather.js round-trips through it), so the boost lives here and
+    // is applied on the way out of `_applyKeyIntensity`.
+    //
+    // The exposure meter sees the boost too, so ~72% of it is given straight
+    // back as a lower exposure (`adaptation`): the frame keeps its mid-tone and
+    // gains contrast, which is exactly the trade wanted. Re-measured on `chase`
+    // (which looks into the sun) for clipping after every change to this.
+    this.sunBoost = opts.sunBoost ?? 1.85;
+
     // -- aerial perspective -------------------------------------------------
     // 1.55 put ~75% haze on a 2 km hill at a low sun, which erased the sky's
     // own colour and left golden hour looking overcast. 0.90 lands nearer the
@@ -244,6 +369,11 @@ export class Lighting {
     }
     this._splits[0] = n;
     this._splits[CASCADES] = f;
+    // NORMALISE BY THE SHADER'S CONSTANT, not by `this.cascadeFar`. The shader
+    // computes `linearDepth = viewZ / CSM_SHADOW_FAR` with CSM_SHADOW_FAR baked
+    // at install time; using the instance field here (which `setCascade` can
+    // change) would silently shift every break and select a cascade the CPU
+    // never fitted.
     for (let i = 0; i < CASCADES; i++) {
       cascadeBreaks[i * 2] = this._splits[i] / CASCADE_FAR;
       cascadeBreaks[i * 2 + 1] = this._splits[i + 1] / CASCADE_FAR;
@@ -251,6 +381,10 @@ export class Lighting {
     // The first cascade has to start at the camera or the car's own shadow
     // vanishes when the chase camera is close.
     cascadeBreaks[0] = 0;
+    // The last cascade is the shader's catch-all (`|| i == CSM_CASCADES - 1`),
+    // and its CSM_FADE ramp is derived from this edge. It must read 1.0 or the
+    // fade-out band sits somewhere other than the far end of the ladder.
+    cascadeBreaks[CASCADES * 2 - 1] = 1;
   }
 
   /**
@@ -284,8 +418,9 @@ export class Lighting {
   /** Ortho half-extent (metres) and how far the light sits back. Legacy API. */
   setCascade(radius, distance) {
     // Interpreted as "the near cascade should cover `radius` metres"; the rest
-    // of the split scheme scales with it.
-    this.cascadeFar = Math.max(120, radius * 10);
+    // of the split scheme scales with it. Clamped to CASCADE_FAR because that
+    // number is compiled into the shader.
+    this.cascadeFar = THREE.MathUtils.clamp(radius * 10, 90, CASCADE_FAR);
     if (distance) this.cascadeDistance = distance;
     this._computeSplits();
     return this;
@@ -338,8 +473,16 @@ export class Lighting {
     return this;
   }
 
+  /**
+   * `_skyBase` has to keep the literal shape `0.35 + 3.6 * sunIntensity()`
+   * because `weather.js` writes its own copy of it into `sun.intensity` and
+   * `update()` divides by `_skyBase` to recover the cloud scale. `sunBoost` is
+   * therefore applied on the way OUT and never folded into `_skyBase` — that
+   * keeps the weather read-back exact while letting the key light carry a
+   * physical share of the total illuminance.
+   */
   _applyKeyIntensity() {
-    const key = this._skyBase * this._weatherScale + this.floodBoost;
+    const key = this._skyBase * this._weatherScale * this.sunBoost + this.floodBoost;
     for (const l of this.cascadeLights) l.intensity = key;
     this._lastApplied = key;
     this.keyIntensity = key;
@@ -360,7 +503,7 @@ export class Lighting {
     const sunLum = 0.2126 * this.sun.color.r + 0.7152 * this.sun.color.g + 0.0722 * this.sun.color.b;
     const cosGround = Math.max(0, s.sunDirection.y);
     const cosKey = Math.max(0, this.keyDirection.y);
-    const direct = (this._skyBase * this._weatherScale) * sunLum * cosGround
+    const direct = (this._skyBase * this._weatherScale * this.sunBoost) * sunLum * cosGround
       + this.floodBoost * cosKey;
     const ambient = (s.averageLuminance() * this.environmentIntensity + this.fill.intensity) * Math.PI;
     // Reflected luminance off an 18% grey Lambertian ground.
@@ -410,10 +553,56 @@ export class Lighting {
       this._applyKeyIntensity();
     }
 
+    this._applyShadowSide();
     this._fitCascades();
     this._updateAerial();
 
     if (this._envDirty || this._envAge > this.envRefreshInterval) this.refreshEnvironment();
+  }
+
+  /**
+   * SHADOW-CASTING FACE POLICY — the other half of the missing contact shadow.
+   *
+   * `WebGLShadowMap` renders casters with `shadowSide[material.side]`, which for
+   * a FrontSide material is **BackSide**. That default exists to hide acne on
+   * closed meshes without any bias, and it costs two things this game cannot
+   * afford:
+   *
+   *   1. A tyre resting on tarmac. Back faces only, so the depth written for the
+   *      contact patch is the BOTTOM of the tyre — coincident with the ground it
+   *      is standing on. Any bias at all then declares the ground unoccluded, so
+   *      a wheel never gets a contact patch no matter how the cascade is fitted.
+   *   2. Thin single-sided aero. A floor plank, a front-wing element or an
+   *      endplate has no back face toward the sun, so it is culled out of the
+   *      shadow map entirely and casts NOTHING. That is the missing "dark wedge
+   *      under the floor".
+   *
+   * `DoubleSide` writes the nearest surface along the light ray, which is what a
+   * shadow map is supposed to contain: correct for closed bodywork, correct for
+   * a one-sided plate, and correct for a tyre (the tread, 0.72 m up). The acne
+   * it re-exposes is exactly what the normal offset above is for.
+   *
+   * `shadowSide` is read ONLY by the shadow pass, so this cannot change how any
+   * material looks in the beauty pass — it is a shadow policy, not a look edit,
+   * which is why it belongs here and not in the nine files that own materials.
+   * Re-run periodically because weather, particles and the front end all create
+   * materials after boot; `_shadowSideSeen` keeps it to a no-op walk.
+   */
+  _applyShadowSide() {
+    this._shadowSideAge = (this._shadowSideAge ?? 1e9) + 1;
+    if (this._shadowSideAge < 45) return;
+    this._shadowSideAge = 0;
+    if (!this._shadowSideSeen) this._shadowSideSeen = new WeakSet();
+    const seen = this._shadowSideSeen;
+    this.scene.traverse((o) => {
+      if (!o.castShadow || !o.material) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m || seen.has(m)) continue;
+        seen.add(m);
+        if (m.shadowSide === null || m.shadowSide === undefined) m.shadowSide = THREE.DoubleSide;
+      }
+    });
   }
 
   _fitCascades() {
@@ -425,6 +614,22 @@ export class Lighting {
     else _right.copy(WORLD_UP).cross(_fwd).normalize();
     _up.copy(_fwd).cross(_right).normalize();
 
+    // Light-space headroom, so a caster above a box still reaches into it. At a
+    // low sun the same vertical clearance needs a much longer run along the
+    // light axis, hence the division by the elevation sine.
+    const head = THREE.MathUtils.clamp(CASTER_HEADROOM / Math.max(dir.y, 0.10), 170, 1400);
+
+    // Slope proxy for the depth bias. The dominant receiver in a racing game is
+    // the ground, and a horizontal plane lit from elevation e has a shadow-map
+    // depth gradient of cot(e) metres per metre. three's `getShadow` has no
+    // access to ddx/ddy of depth, so a real slope-scaled bias is not available;
+    // the light's own elevation is a very good stand-in, and it is what stops a
+    // golden-hour frame from speckling. Capped at 4 so a sunrise cannot bias the
+    // shadow off the car.
+    const slope = Math.min(4.0, Math.sqrt(Math.max(0, 1 - dir.y * dir.y)) / Math.max(dir.y, 0.15));
+
+    let bestFocusSlack = Infinity;
+
     for (let i = 0; i < CASCADES; i++) {
       const light = this.cascadeLights[i];
       let radius;
@@ -435,12 +640,13 @@ export class Lighting {
         _centre.copy(this._focus);
       }
 
-      // Bias the near cascade toward the car so a distant TV camera still gets
-      // a crisp shadow under the subject.
-      if (i === 0 && this._camera) {
-        _tmp.copy(this._focus).sub(_centre);
-        if (_tmp.length() < radius * 1.6) _centre.lerp(this._focus, 0.65);
-      }
+      // NO per-cascade offset along the view vector beyond the slice sphere's
+      // own centre. An earlier version lerped cascade 0 65% of the way toward
+      // the focus, which moved the box out from under the depth band the shader
+      // selects it for — pixels in band 0 landed outside box 0 and came back
+      // unshadowed. The frustum-slice sphere IS the correct centre; if the
+      // subject needs a tighter cascade the answer is a shorter ladder, not a
+      // displaced box.
 
       // Snap the centre to this cascade's shadow texel grid in light space.
       const texel = (radius * 2) / light.shadow.mapSize.x;
@@ -451,23 +657,56 @@ export class Lighting {
         .addScaledVector(_up, cy)
         .addScaledVector(_fwd, cz);
 
-      const back = radius * 3.0 + 260;
+      const back = radius + head;
       light.position.copy(_centre).addScaledVector(dir, back);
       light.target.position.copy(_centre);
       light.target.updateMatrixWorld();
 
       const c = light.shadow.camera;
-      if (c.right !== radius || c.far !== back + radius * 2) {
+      const far = back + radius;
+      if (c.right !== radius || c.far !== far) {
         c.left = -radius; c.right = radius;
         c.top = radius; c.bottom = -radius;
+        // Ortho depth is linear and the map is a native 24-bit DepthTexture, so
+        // this range is about bias sanity, not precision: `shadow.bias` is in
+        // normalised depth and is divided by it below.
         c.near = 1;
-        c.far = back + radius * 2;
+        c.far = far;
         c.updateProjectionMatrix();
       }
-      // Acne and peter-panning both scale with the world size of a texel, so
-      // the offset has to as well.
-      light.shadow.normalBias = Math.max(0.02, texel * 1.35);
-      light.shadow.bias = -0.6e-4 * (radius / 40);
+
+      // Acne scales with the world size of a texel, so the normal offset has to
+      // — but ONLY up to the point where it starts sliding contact shadows off
+      // their contact patches. Past MAX_NORMAL_BIAS the depth bias carries it.
+      light.shadow.normalBias = Math.min(MAX_NORMAL_BIAS, Math.max(0.006, texel));
+      // Depth bias as a WORLD offset, then converted into this cascade's own
+      // normalised depth — `shadow.bias` is added to a [0,1] coordinate, so the
+      // same literal means 3 cm in one cascade and 50 cm in another unless it is
+      // divided by the range. Sized to just cover the depth error the PCF kernel
+      // reaches across on a ground plane (kernel radius x texel x cot(elevation)).
+      const worldBias = (light.shadow.radius + 0.5) * texel * slope + 0.006;
+      light.shadow.bias = -worldBias / (far - c.near);
+
+      if (this._camera) {
+        const slack = _centre.distanceTo(this._focus) - radius;
+        if (slack < bestFocusSlack) bestFocusSlack = slack;
+      }
+    }
+
+    // Debug assert: the shadow focus must lie INSIDE some cascade's box, or the
+    // subject is being shadowed by nothing. (Asserting that a cascade is
+    // CENTRED on the focus would be wrong — a cascaded map deliberately marches
+    // its boxes down the view vector; what matters is coverage.)
+    if (bestFocusSlack > 0) {
+      this._focusMissAge = (this._focusMissAge ?? 0) + 1;
+      if (this._focusMissAge % 120 === 1) {
+        console.warn(
+          `lighting: shadow focus is ${bestFocusSlack.toFixed(1)} m outside every cascade box ` +
+          `(focus ${this._focus.x.toFixed(0)},${this._focus.y.toFixed(0)},${this._focus.z.toFixed(0)})`
+        );
+      }
+    } else {
+      this._focusMissAge = 0;
     }
   }
 

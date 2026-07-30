@@ -29,7 +29,7 @@
 import * as THREE from 'three';
 import { assets } from '../core/assets.js';
 import { brushedMetal, rubber, mapsToMaterial, cloneMaps, setRepeat } from '../textures/procedural.js';
-import { fbm, clamp, lerp, smoothstep } from '../core/rng.js';
+import { fbm, makeRng, clamp, lerp, smoothstep } from '../core/rng.js';
 import { bodySurfaceMaps, buildTeamDecals } from './livery.js';
 
 // ---------------------------------------------------------------------------
@@ -114,9 +114,15 @@ function carbonWeaveMaps() {
           { freq: 380, octaves: 2, seed: 17 });
         const grain = fbm(u, v, { freq: 9, octaves: 3, seed: 53 });
 
-        // Albedo: near-black graphite with a faint blue-grey resin sheen where
-        // the tow crowns catch light.
-        const l = 0.026 + bulge * 0.034 * dip + fil * 0.016 + grain * 0.008;
+        // ALBEDO: near-uniform graphite. This used to run 0.026 to ~0.074 — a
+        // 2.8:1 ratio, which after sRGB encoding is a strong checkerboard that
+        // stays fully legible in shadow, and it turned the tow crowns cream. Real
+        // carbon under clearcoat is one flat dark grey whose weave only appears
+        // where the specular grazes it, so the range is compressed to ~1.6:1 and
+        // the read is moved into the specular below (anisotropy + a wider crown /
+        // interstice roughness split). The weave should VANISH in shade and BLAZE
+        // in the highlight.
+        const l = 0.030 + bulge * 0.012 * dip + fil * 0.006 + grain * 0.003;
         const i = (y * SIZE + x) * 4;
         albedo[i] = clamp(l * 0.96, 0, 1) * 255;
         albedo[i + 1] = clamp(l * 1.00, 0, 1) * 255;
@@ -126,18 +132,30 @@ function carbonWeaveMaps() {
         height[y * SIZE + x] = bulge * dip * 0.86 + fil * 0.06;
 
         // Resin pools in the interstices, so the weave valleys are both darker
-        // and glossier than the crowns.
+        // and glossier than the crowns. That split was 0.30 + edge*0.30; widened
+        // to 0.26 + edge*0.36 (0.26..0.62 instead of 0.30..0.60) so the contrast
+        // the albedo just gave up comes back as a SPECULAR one — the only place a
+        // viewer should ever find carbon weave.
+        //
+        // The review asked for 0.22 + edge*0.42. Measured on `beauty`, that crown
+        // roughness of 0.22 is too sharp for the geometry it lands on: the floor
+        // edge and front-wing footplates present 5 mm tows at a grazing angle and
+        // well under a pixel each, and a lobe that tight turns golden-hour sun into
+        // a shimmering tan basketwork — an undersampled specular, not a weave.
+        // 0.26 keeps the shade/highlight swing and stops the aliasing.
         const edge = 1 - bulge;
         orm[i] = clamp(0.42 + bulge * 0.58, 0, 1) * 255;
-        orm[i + 1] = clamp(0.30 + edge * 0.30 - fil * 0.06 + grain * 0.05, 0.12, 0.85) * 255;
+        orm[i + 1] = clamp(0.26 + edge * 0.36 - fil * 0.06 + grain * 0.05, 0.12, 0.85) * 255;
         orm[i + 2] = clamp(0.10 + bulge * 0.16, 0, 1) * 255;
         orm[i + 3] = 255;
 
         // Anisotropy direction, in tangent/bitangent space. Warp tows run along
-        // v, weft tows along u; the strength falls off at the tow edges.
+        // v, weft tows along u; the strength falls off at the tow edges — the
+        // floor of 0.38 (was 0.35) lifts the interstices just enough to keep the
+        // twill's diagonal reading once the albedo no longer carries it.
         aniso[i] = (warpOver ? 0.5 : 1.0) * 255;
         aniso[i + 1] = (warpOver ? 1.0 : 0.5) * 255;
-        aniso[i + 2] = clamp(0.35 + bulge * 0.65, 0, 1) * 255;
+        aniso[i + 2] = clamp(0.38 + bulge * 0.60, 0, 1) * 255;
         aniso[i + 3] = 255;
       }
     }
@@ -155,23 +173,76 @@ function carbonWeaveMaps() {
 function normalTex(bytes, size) { return dataTex(bytes, size, THREE.NoColorSpace); }
 
 /**
- * Fine facet normal used as a CLEARCOAT normal on painted panels. This is what
- * gives metallic paint its orange-peel and flake glint: the base layer stays
- * smooth, the coat surface wobbles by a fraction of a degree.
+ * CLEARCOAT normal for painted panels — orange peel and metallic flake.
+ *
+ * This map is the correct home for every sub-millimetre feature on a painted
+ * surface, and the reason is worth stating: it is wired ONLY to
+ * `clearcoatNormalMap`, so it perturbs the coat's specular lobe and nothing else.
+ * Diffuse shading, AO and the base layer never see it. Put the same detail in a
+ * base `normalMap` and it terminator-shades the whole panel, which is how a car
+ * ends up looking like hammered metal (see `livery.paintRelief`).
+ *
+ * SCALE. The map covers a 60 mm patch of body (repeat 90 x 32 against a 5.45 m x
+ * ~1.9 m unwrap), which is what buys the sub-mm detail. The old version tiled a
+ * 0.30 m patch and asked for freq 150 out of a 256 px texture — 1.7 px per cycle,
+ * i.e. straight past Nyquist, so the finest "flake" octave was pure aliasing that
+ * mip-filtering then averaged to flat grey. 512 px over 60 mm gives freq 34 a
+ * comfortable 15 px/cycle and the sparse flake domes 3 texels each.
+ *
+ * Three physical layers, three different length scales:
+ *   orange peel  ~10 mm undulation from the spray gun's droplet pattern
+ *   coat texture ~1.8 mm, the sanded-and-polished micro-relief
+ *   flake        sparse ~0.4 mm aluminium platelets, a few degrees off normal.
+ *                Density and TILT make a flake glint, not amplitude — one flake
+ *                per ~110 texels is what reads as sparkle rather than as noise.
  */
 function flakeNormalMap() {
   return assets.get('mat:flakeNormal', () => {
-    const SIZE = 256;
+    const SIZE = 512;
     const h = new Float32Array(SIZE * SIZE);
     for (let y = 0; y < SIZE; y++) {
       for (let x = 0; x < SIZE; x++) {
         const u = x / SIZE, v = y / SIZE;
-        h[y * SIZE + x] = fbm(u, v, { freq: 28, octaves: 3, seed: 211 }) * 0.7
-                        + fbm(u, v, { freq: 150, octaves: 2, seed: 907 }) * 0.3;
+        h[y * SIZE + x] = fbm(u, v, { freq: 6, octaves: 2, seed: 211 }) * 0.62
+                        + fbm(u, v, { freq: 34, octaves: 2, seed: 907 }) * 0.30;
       }
     }
-    const t = normalTex(normalFromHeight(h, SIZE, 1.5), SIZE);
-    t.repeat.set(18, 9);
+
+    const rng = makeRng('mat:flake');
+    const wrap = (a) => ((a % SIZE) + SIZE) % SIZE;
+    const flakes = Math.round((SIZE * SIZE) / 110);
+    for (let k = 0; k < flakes; k++) {
+      const cx = Math.floor(rng() * SIZE), cy = Math.floor(rng() * SIZE);
+      const a = (0.55 + rng() * 0.45) * 0.5;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          h[wrap(cy + dy) * SIZE + wrap(cx + dx)] += a * (dx || dy ? 0.40 : 1);
+        }
+      }
+    }
+
+    const t = normalTex(normalFromHeight(h, SIZE, 0.14), SIZE);
+    t.repeat.set(90, 32);          // body UV: 5.45 m x ~1.9 m -> a ~60 mm tile
+    return t;
+  });
+}
+
+/**
+ * The flake map at a different tiling.
+ *
+ * Necessary because the map is now scaled for BODY UV (repeat 90 x 32 over a
+ * 5.45 m x 1.9 m unwrap = a 60 mm tile), and the carbon buckets are unwrapped in
+ * METRES by `chassis.metricUV`/`loftUV` — one UV unit there is ~0.4 m, so reusing
+ * the body repeat would ask for a 4 mm tile and drive every flake octave below a
+ * pixel. Mip selection would then quietly average it back to flat and the coat
+ * would lose its micro-normal altogether. A clone re-uses the same GPU upload, so
+ * this costs a texture object and nothing else.
+ */
+function flakeTiled(key, rx, ry) {
+  return assets.get(`mat:flakeNormal:${key}`, () => {
+    const t = flakeNormalMap().clone();
+    t.repeat.set(rx, ry);
+    t.needsUpdate = true;
     return t;
   });
 }
@@ -206,13 +277,20 @@ function brushDirectionMap() {
 // ---------------------------------------------------------------------------
 
 /**
+ * Dry-track env gain for painted bodywork. Named because `setWetness` has to
+ * interpolate away from it and a stale literal there silently un-does the fix.
+ */
+const PAINT_ENV = 1.45;
+
+/**
  * @param {object} team          entry from car/livery.js TEAMS
  * @param {THREE.Texture} liveryMap  body albedo in body-UV space
  */
 export function createCarMaterials(team, liveryMap) {
   const weave = carbonWeaveMaps();
   const body = bodySurfaceMaps();
-  const flake = flakeNormalMap();
+  const flake = flakeNormalMap();               // body UV, ~60 mm tile
+  const flakeMetric = flakeTiled('metric', 8, 8);  // metric UV, ~50 mm tile
 
   // --- carbon fibre --------------------------------------------------------
   // Two tilings: the wing bucket is unwrapped chordwise/spanwise, the floor and
@@ -239,11 +317,14 @@ export function createCarMaterials(team, liveryMap) {
     roughness: 1,
     metalness: 1,
     color: 0xffffff,
-    anisotropy: gloss ? 0.85 : 0.55,
+    // Raised from 0.85/0.55: the albedo is now near-uniform, so the anisotropic
+    // streak along the tows is what has to carry the weave. Matte stops at 0.65
+    // rather than the reviewed 0.75 — see the roughness note in carbonWeaveMaps.
+    anisotropy: gloss ? 0.95 : 0.65,
     anisotropyMap: maps.anisotropyMap,
     clearcoat: gloss ? 1.0 : 0.35,
     clearcoatRoughness: gloss ? 0.055 : 0.32,
-    clearcoatNormalMap: flake,
+    clearcoatNormalMap: flakeMetric,
     clearcoatNormalScale: new THREE.Vector2(0.10, 0.10),
     envMapIntensity: gloss ? 1.5 : 1.0,
     specularIntensity: 1.0,
@@ -254,9 +335,37 @@ export function createCarMaterials(team, liveryMap) {
   carbonMatte.color = new THREE.Color(0xdad8d6);
 
   // --- painted bodywork ----------------------------------------------------
-  // The livery map supplies all colour, so the base stays white. Metalness is a
-  // modest scalar (real automotive metallic is a flake suspension, not a
-  // mirror) and the sparkle comes from the clearcoat normal.
+  //
+  // The livery map supplies all colour, so the base stays white.
+  //
+  // F1 PAINT IS A LABORATORY MIRROR. It is wet-sanded and machine-polished
+  // between sessions and it reflects the barriers. `livery.js` now floors the
+  // per-texel clearcoat roughness at 0.030 instead of 0.085 and lets swirl marks,
+  // hand smears and dust own the falloff, so this side of the seam has to hold up
+  // its half of the deal:
+  //
+  //   envMapIntensity 1.45  a sharp coat that reflects a dim probe reads as an
+  //                         empty grey sheet. This is the gain that turns the
+  //                         horizon step and the sun into an identifiable image.
+  //   clearcoatNormalScale 0.34  was 0.16, and with metalness only 0.17 that put
+  //                         the flake below the visible threshold at 1600x900.
+  //                         0.34 against the rebuilt `flakeNormalMap` (sparse
+  //                         0.4 mm platelets) is what makes metallic red sparkle
+  //                         when the sun tracks across it.
+  //   normalScale 0.65      UNCHANGED, deliberately. The review also suggested
+  //                         cutting this 4x to kill the orange peel, but that
+  //                         normal map carries the panel lines, gills, shutlines
+  //                         and fasteners at strength 3.4 — the good part — and
+  //                         4x would erase them along with the fault. The fault
+  //                         was the waviness TERM inside `paintRelief`, and it is
+  //                         fixed there at source.
+  //
+  // KNOWN GAP, NOT MINE TO CLOSE: `render/lighting.js` builds the PMREM from
+  // `sky.envMesh` alone, so the probe contains a sky gradient, clouds and the sun
+  // and nothing else. A mirror coat therefore has a real horizon line and a real
+  // sun to show, but no barrier verticals and no advertising colour. Adding the
+  // trackside band and ground plane to `Lighting.envScene` is a one-line change
+  // in a file I do not own; it would make this paint noticeably better.
   const paint = new THREE.MeshPhysicalMaterial({
     map: liveryMap ?? null,
     color: liveryMap ? 0xffffff : new THREE.Color(team.primary),
@@ -266,14 +375,14 @@ export function createCarMaterials(team, liveryMap) {
     roughnessMap: body.ormMap,
     metalnessMap: body.ormMap,
     roughness: 1,
-    metalness: (team.metallic ?? 0.25) * 0.62,
+    metalness: (team.metallic ?? 0.25) * 0.70,
     clearcoat: 1,
     clearcoatMap: body.clearcoatMap,
     clearcoatRoughness: 1,
     clearcoatRoughnessMap: body.clearcoatMap,
     clearcoatNormalMap: flake,
-    clearcoatNormalScale: new THREE.Vector2(0.16, 0.16),
-    envMapIntensity: 1.15,
+    clearcoatNormalScale: new THREE.Vector2(0.34, 0.34),
+    envMapIntensity: PAINT_ENV,
     specularIntensity: 1.0,
     sheen: 0.0,
   });
@@ -284,7 +393,7 @@ export function createCarMaterials(team, liveryMap) {
   paintSecondary.color = new THREE.Color(team.secondary);
   paintSecondary.clearcoatMap = null;
   paintSecondary.clearcoatRoughnessMap = null;
-  paintSecondary.clearcoatRoughness = 0.06;
+  paintSecondary.clearcoatRoughness = 0.035;
   paintSecondary.roughnessMap = null;
   paintSecondary.aoMap = null;
   paintSecondary.metalnessMap = null;
@@ -424,7 +533,7 @@ export function createCarMaterials(team, liveryMap) {
     // matte, which is what makes it read as a painted structural part.
     roughness: 0.46, metalness: 0.22,
     clearcoat: 1, clearcoatRoughness: 0.06,
-    clearcoatNormalMap: flake,
+    clearcoatNormalMap: flakeMetric,
     clearcoatNormalScale: new THREE.Vector2(0.12, 0.12),
     envMapIntensity: 1.3,
   });
@@ -474,7 +583,7 @@ export function createCarMaterials(team, liveryMap) {
       const x = clamp(w, 0, 1);
       paint.clearcoatRoughness = lerp(1, 0.30, x);
       paint.roughness = lerp(baseRough.paint, 0.42, x);
-      paint.envMapIntensity = lerp(1.15, 1.75, x);
+      paint.envMapIntensity = lerp(PAINT_ENV, 1.90, x);
       carbon.clearcoatRoughness = lerp(baseRough.carbonCC, 0.02, x);
       carbon.envMapIntensity = lerp(1.5, 2.1, x);
       carbonMatte.clearcoat = lerp(0.35, 0.95, x);

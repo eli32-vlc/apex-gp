@@ -342,7 +342,16 @@ void main() {
   float core = clamp( 1.0 - dist / R, 0.0, 1.0 );
   // Head bright, tail thin: a real streak, not a smear.
   float head = clamp( 1.0 + along / max( L, 1.0 ), 0.0, 1.0 );
-  alpha = pow( core, 1.6 ) * mix( 0.05, 1.0, head * head );
+  // OPTICAL HALO. A 2-3 px core is a firefly, and the bloom prefilter's Karis
+  // average is specifically built to throw fireflies away — so a spark whose
+  // radiance is 20x diffuse white still came out as a hard-edged orange dash
+  // with nothing around it. The halo is not a cheat: a real spark photographed
+  // through a broadcast lens is a bright point wrapped in a glow, and giving it
+  // AREA is what lets the bloom chain see it at all. Exponential, so it has no
+  // edge of its own, and it is gated on the head term so only the hot end glows.
+  float glow = exp( -dist / max( 1.6, R * 1.7 ) );
+  alpha = pow( core, 1.6 ) * mix( 0.05, 1.0, head * head )
+        + glow * 0.20 * mix( 0.02, 1.0, head * head );
   albedo = vec3( 1.0 ) + vec3( 0.9, 0.45, 0.12 ) * pow( core, 8.0 ) * head;
   nz = sqrt( max( 0.0, 1.0 - min( 1.0, core ) ) );
 #else
@@ -400,10 +409,14 @@ void main() {
 #endif
 
 #ifdef EMBER
-  // Titanium burns white-hot then cools through orange to a deep red.
-  float k = pow( vLife, 0.65 );
-  vec3 hot  = vec3( 11.0, 6.4, 2.2 );
-  vec3 mid  = vec3( 6.0, 1.9, 0.30 );
+  // Titanium burns white-hot then cools through orange to a deep red. The
+  // exponent is > 0.5 so the chip HOLDS its white-hot phase for the first ~15%
+  // of its life instead of dropping into orange within two frames: the head of
+  // a fresh spark has to sit clear of the bloom threshold (1.25 exposed) after
+  // the motion-blur pass has smeared it, or nothing glows.
+  float k = pow( vLife, 0.90 );
+  vec3 hot  = vec3( 14.0, 8.4, 3.2 );
+  vec3 mid  = vec3( 6.4, 2.1, 0.34 );
   vec3 cool = vec3( 1.9, 0.30, 0.04 );
   vec3 body = k < 0.45 ? mix( hot, mid, k / 0.45 ) : mix( mid, cool, ( k - 0.45 ) / 0.55 );
   albedo *= body;
@@ -698,6 +711,62 @@ const SURFACE_DUST = {
   gravel: [0.62, 0.48, 0.32],
   grass: [0.33, 0.36, 0.19],
 };
+/**
+ * SKID-BLOCK STATIONS — where an F1 car actually throws sparks.
+ *
+ * The titanium skids are two strips inset into the 1.0 m wide plank, ~0.30 m
+ * either side of the floor centreline, one pair at the front end of the plank
+ * and one pair at the rear. FOUR contact points, not one: emitting on the
+ * centreline behind the origin put a vertical orange fountain out of the middle
+ * of the diffuser in every chase frame, which is the one thing a real spark
+ * shower never looks like.
+ *
+ * `wr` / `tr` are the bilinear weights that read a skid's own suspension travel
+ * out of the four corner travels (`[FL,FR,RL,RR]`, compression positive) —
+ * longitudinally from the axle lines at z -1.62 / +1.98, laterally from the
+ * contact patches at x -0.80 / +0.80. Going through the plane instead of a
+ * front/rear average is what makes ROLL dig the outside skid into the road and
+ * lift the inside one, so a car leaning on a kerb sparks from the kerb side.
+ *
+ * `bite` is the travel at which that skid reaches the tarmac. The car runs rake
+ * (28 mm front / 78 mm rear static ride height), so the front of the plank
+ * grounds ~5 mm of travel before the rear does — which is why the front skids
+ * do most of the work and the rear pair only lights up on the big compressions.
+ *
+ * The two bite values are CALIBRATED, not guessed. Measured travel at each skid
+ * over 5 s of each staged shot:
+ *
+ *   shot    speed        front skid p50/p90/max   rear skid p50/p90/max
+ *   hud     57-105 m/s   19.2 / 22.0 / 26.8 mm    23.2 / 24.5 / 30.7 mm
+ *   chase   49-64  m/s    9.6 / 12.4 / 15.8 mm    14.1 / 20.7 / 22.1 mm
+ *   tv      49-67  m/s    9.4 / 12.8 / 15.7 mm    15.6 / 21.1 / 22.2 mm
+ *
+ * 20.6 / 25.2 mm therefore fire ~13 separate strikes in 5 s of the DRS straight
+ * and NOTHING at all mid-corner at 230 km/h — which is what an onboard shows.
+ * A car at cornering load is not scraping its floor; it sparks on straights,
+ * under braking, over crests and on kerbs. Do not "fix" the quiet corner by
+ * dropping the bite: 3 mm lower turns the straight back into a steady torch.
+ */
+const SKID = [
+  { z: -0.95, x: -0.30, wr: 0.186, tr: 0.3125, bite: 0.0206 },
+  { z: -0.95, x: 0.30, wr: 0.186, tr: 0.6875, bite: 0.0206 },
+  { z: 1.55, x: -0.30, wr: 0.881, tr: 0.3125, bite: 0.0252 },
+  { z: 1.55, x: 0.30, wr: 0.881, tr: 0.6875, bite: 0.0252 },
+];
+/** Metres of plank intrusion at which a strike is throwing its full shower. */
+const SKID_SATURATE = 0.0016;
+/**
+ * How fast a strike dies once the skid lifts again, 1/s. This is the knob that
+ * decides burst vs stream: at 9 the tail of one strike was still emitting when
+ * the next one landed and the duty cycle came back to 0.69 — a modulated torch.
+ * At 20 a strike is a ~120 ms shower with real darkness between showers.
+ */
+const SKID_DECAY = 20;
+/** Upper bound on one strike, so an impact flash cannot drain the pool. */
+const SKID_MAX = 1.6;
+/** A kerb stands this far proud of the tarmac, so it bites that much earlier. */
+const KERB_PROUD = 0.011;
+
 const SURFACE_CHIP = {
   track: [0.10, 0.10, 0.11],
   kerb: [0.24, 0.23, 0.23],
@@ -756,9 +825,15 @@ export class Particles {
       // spark was recycled after ~60 ms, so none of them ever got to arc, bounce
       // or cool. One THREE.Points draw call and a 2600-element CPU loop is far
       // cheaper than that trade.
+      // STREAK LENGTH. `stretch` is a shutter time in seconds. At 0.030 s a
+      // spark whose apparent speed is 0.38x of 95 m/s draws a 1.1 m tail, which
+      // at 8 m from a chase camera is 150 px — the cap — so every spark on a
+      // straight rendered as a full-length hard bar and the shower read as a
+      // handful of laser lines. 0.017 s / 84 px keeps them as dashes that vary
+      // in length with distance and speed, which is what a shutter actually does.
       count: o.maxSpark ?? 2600, map: puff, atlas: 2, blending: A, opacity: 1.0,
-      fadeIn: 0.02, fadeOut: 0.55, soft: 0.06, stretch: 0.030, bounce: 0.34,
-      camRel: 1, maxStreak: 150,
+      fadeIn: 0.02, fadeOut: 0.52, soft: 0.06, stretch: 0.017, bounce: 0.42,
+      camRel: 1, maxStreak: 84,
       defines: ['STRETCH', 'EMBER', 'SOFT', 'ADDITIVE'], renderOrder: 22,
     });
 
@@ -960,11 +1035,17 @@ export class Particles {
       const across = (this.rng() - 0.5) * (o.jitter ?? 0.30);
       _sp.set(pos.x + ax * across, pos.y + this.rng() * 0.02, pos.z + az * across);
       const s = (this.rng() - 0.5) * spread;
-      _sv.set(vel.x + ax * s, this.rng() * rise, vel.z + az * s);
+      // RISE IS BIMODAL. A uniform 0..rise kick gives every chip the same little
+      // hop and the shower reads as a fountain. In reality most chips skitter
+      // flat along the tarmac and a few get flicked up and arc — so four out of
+      // five stay under a fifth of the kick and the rest take the whole range.
+      const hop = this.rng();
+      const up = (hop < 0.78 ? hop * 0.26 : 0.2 + (hop - 0.78) * 3.6) * rise;
+      _sv.set(vel.x + ax * s, up, vel.z + az * s);
       this.spark.spawn(_sp, _sv, {
-        size: 0.020 + this.rng() * 0.030,
+        size: 0.026 + this.rng() * 0.034,
         grow: -0.004,
-        lifetime: 0.34 + this.rng() * 0.46,
+        lifetime: 0.30 + this.rng() * 0.42,
         colour: o.colour ?? [1, 1, 1],
         alpha: 0.75 + this.rng() * 0.25,
         seed: this.rng(), drag: o.drag ?? 0.85, gravity: -13.0, floor,
@@ -1082,10 +1163,21 @@ export class Particles {
 
     // A capture or a reset teleports the whole field; drop the stale trail once.
     let st = this._carState.get(car);
-    if (!st) { st = { pos: new THREE.Vector3().copy(v.position), lockS: -1, lockT: 0, kerb: 0 }; this._carState.set(car, st); }
+    if (!st) {
+      st = {
+        pos: new THREE.Vector3().copy(v.position), lockS: -1, lockT: 0, kerb: 0,
+        // Per-skid travel history + the decaying strike each one is running.
+        skid: new Float32Array(4), strike: new Float32Array(4), skidReady: false,
+      };
+      this._carState.set(car, st);
+    }
     const moved = st.pos.distanceToSquared(v.position);
     st.pos.copy(v.position);
     if (moved > 36) {                     // > 6 m in one 1/60 step
+      // A restage makes the travel history meaningless: differencing across it
+      // would read as a 100 m/s floor strike and fire a shower on frame one.
+      st.skidReady = false;
+      st.strike.fill(0);
       if (!this._teleport) { this._teleport = true; this.reset(); }
       return;
     }
@@ -1213,56 +1305,77 @@ export class Particles {
       if (wetness > 0.12 && speed > 10) this.emitSpray(_p, _v, wetness * speed * 0.16 * lod * dt * 60);
     }
 
-    // --- titanium plank sparks ----------------------------------------------
-    // Real cars spark whenever the floor is loaded and the ride height collapses:
-    // over crests, under braking and across kerbs, not just on big compressions.
-    const compF = (v.suspension[0] + v.suspension[1]) * 0.5;
-    const compR = (v.suspension[2] + v.suspension[3]) * 0.5;
-    const load = Math.max(compF, compR);
-    const aero = clamp((speed - 38) / 45, 0, 1);
-    // RATE IS PER FRAME, PER CAR. A plank scrape is a scatter of chips, so ~1-4
-    // per frame per car is already a continuous stream on screen; 12 + 16 was a
-    // welding torch, and with twenty cars in frame it filled a 2600-deep pool
-    // three times a second. `st.kerb` also has to DECAY faster than it builds,
-    // or a car that clips one apex keeps sparking down the following straight.
-    let sparkRate = clamp((load - 0.014) * 900, 0, 3.4) * aero;
-    if (kerbBand) {
-      st.kerb = Math.min(1, st.kerb + dt * 7);
-      sparkRate += st.kerb * 4.5 * clamp((speed - 22) / 30, 0, 1);
-    } else {
-      st.kerb = Math.max(0, st.kerb - dt * 9);
-    }
-    if (sparkRate > 0.02) {
-      // ATTACHMENT. The skid plank is a strip of titanium on the floor
-      // centreline; contact happens where it touches the TARMAC, so the emitter
-      // sits on the road surface under the floor, not at the body origin.
-      // Longitudinally it is the rear half of the floor that grounds first, so
-      // 0.25-1.9 m behind the origin (which sits under the CG).
-      _p.copy(v.position).addScaledVector(_fwd, -(0.25 + this.rng() * 1.65));
-      _p.y = groundY + 0.012;
+    // --- titanium skid-block sparks -----------------------------------------
+    // SPARKS ARE AN EVENT, NOT A FUNCTION OF SPEED. The old gate was
+    // `clamp((maxCompression - 0.014) * 900, 0, 3.4) * aeroRamp`, and on a DRS
+    // straight the measured travel sits at 17-25 mm — so the gate saturated and
+    // stayed saturated, emitting 3.4 chips per frame for ever out of one point
+    // on the centreline. That is a welding torch bolted to the diffuser, on a
+    // flat straight where nothing is striking the floor at all.
+    //
+    // What actually makes a car spark is the PLANK REACHING THE ROAD: each skid
+    // has its own travel (see SKID), its own bite point, and a strike that
+    // persists for the 60-150 ms the titanium is dragging and then decays. So a
+    // crest, a braking compression or a kerb produces a burst, and steady-state
+    // aero squat produces the odd flicker as the road undulates under it.
+    if (kerbBand) st.kerb = Math.min(1, st.kerb + dt * 7);
+    else st.kerb = Math.max(0, st.kerb - dt * 9);
+    // Which side the kerb is on: +ve lateral is the driver's right, and car
+    // local +X is the car's right, so the signs agree.
+    const kerbSide = (v.trackLateral ?? 0) >= 0 ? 1 : -1;
+    const skidSpeed = clamp((speed - 14) / 26, 0, 1);
+
+    for (let k = 0; k < 4; k++) {
+      const S = SKID[k];
+      const colL = v.suspension[0] * (1 - S.wr) + v.suspension[2] * S.wr;
+      const colR = v.suspension[1] * (1 - S.wr) + v.suspension[3] * S.wr;
+      const travel = colL * (1 - S.tr) + colR * S.tr;
+      const prev = st.skid[k];
+      st.skid[k] = travel;
+      // Collapse rate, m/s. First frame after a (re)stage has no history.
+      const closing = st.skidReady ? (travel - prev) / Math.max(dt, 1e-4) : 0;
+
+      const onKerb = Math.sign(S.x) === kerbSide ? st.kerb : st.kerb * 0.25;
+      const intrusion = travel - S.bite + onKerb * KERB_PROUD;
+      // Depth sets how wide the shower is; the closing SPEED sets the flash at
+      // the instant of impact, which is why a strike reads as a burst and a
+      // drag reads as a trickle.
+      let strike = st.strike[k] * Math.exp(-dt * SKID_DECAY);
+      if (intrusion > 0) {
+        const depth = clamp(intrusion / SKID_SATURATE, 0, 1);
+        strike = Math.min(SKID_MAX,
+          Math.max(strike, depth * (0.40 + 1.60 * clamp(closing / 0.18, 0, 1))));
+      }
+      st.strike[k] = strike;
+      if (strike < 0.08 || skidSpeed <= 0) continue;
+
+      // ATTACHMENT. On the road surface under the skid itself — not at the body
+      // origin, and not on the centreline.
+      _p.copy(v.position).addScaledVector(_fwd, -S.z).addScaledVector(_rgt, S.x);
+      _p.y = groundY + 0.010;
       // VELOCITY BASIS. A chip scraped off the plank leaves it moving with the
       // car and then air-brakes, so its WORLD velocity is a fraction of the
       // car's own — forward, decaying — and it therefore trails away BEHIND the
-      // car in the car's frame. The old code launched it at -0.55 * speed along
-      // forward: backwards through the world at 48 m/s, i.e. 1.55x the car's
-      // speed rearward, which is what made the streaks shoot off the car
-      // instead of trailing it.
+      // car in the car's frame. Launching it at -0.55 * speed along forward
+      // sends it backwards through the world at 1.55x the car's speed, which is
+      // what made the streaks shoot off the car instead of trailing it.
       _v.copy(_fwd).multiplyScalar(v.u * 0.62).addScaledVector(_rgt, v.v * 0.62);
-      this.emitSparks(_p, _v, sparkRate * lod * dt * 60, {
-        floor: groundY + 0.012,
+      this.emitSparks(_p, _v, strike * 3.6 * skidSpeed * lod * dt * 60, {
+        floor: groundY + 0.010,
         tangent: _fwd,
         // A plank scrape throws chips ALONG the floor, not out to the side: a
         // 5.5 m/s lateral fan over a 0.5 s life put sparks nearly three metres
         // wide of the car and read as pyrotechnics rather than as titanium on
         // tarmac. A kerb strike genuinely does spray wider, hence the bonus.
-        spread: 2.4 + (kerbBand ? 3.6 : 0),
-        rise: kerbBand ? 3.4 : 1.9,
-        jitter: 0.30,
+        spread: 2.2 + onKerb * 3.0,
+        rise: 1.5 + onKerb * 1.8,
+        jitter: 0.14,
       });
-      if (kerbBand && this.rng() < 8 * dt) {
+      if (onKerb > 0.35 && this.rng() < 8 * dt) {
         this.emitDust(_p, _v, 2, { surface: 'kerb', density: 0.5 });
       }
     }
+    st.skidReady = true;
 
     // --- exhaust heat haze ---------------------------------------------------
     if (lod > 0.9 && this._refractOK) {
@@ -1366,6 +1479,13 @@ export class Particles {
   reset() {
     for (const p of this.pools) p.clear();
     this._shimmerAcc = this._windAcc = 0;
+    // Per-car trail state is stale after a restage too — in particular the skid
+    // travel history, which is differenced.
+    for (const st of this._carState.values()) {
+      st.skidReady = false;
+      st.strike.fill(0);
+      st.kerb = 0;
+    }
     return this;
   }
 

@@ -50,10 +50,38 @@ export const TRACK_REAR = 1.56;
 export const CAR_LENGTH = 5.45;
 export const CAR_WIDTH = 2.0;
 
-/** Front wing half-span; the endplate outer face sits on the 2.0 m width limit. */
-const FW_HALF_SPAN = 0.985;
+/**
+ * Front wing half-span, to the INBOARD face of the endplate.
+ *
+ * This number is the single biggest silhouette tell on the whole car and it was
+ * wrong by 85 mm a side. The front tyre's outer face sits at
+ * `TRACK_FRONT / 2 + TYRE_HALF_WIDTH_FRONT` = 0.810 + 0.1525 = **0.9625 m**. A
+ * real front wing stops visibly INSIDE that line — the endplate, the footplate
+ * roll-out and the diveplane must all stay behind it, or the wing silhouettes
+ * wider than the track and the car reads as a Formula Ford.
+ *
+ * 0.900 + the endplate half-thickness + the footplate's 0.034 outboard curve
+ * puts the widest point of the wing at 0.943 m: 20 mm inboard of the tyre. Head
+ * on, the tips step in under the tyre shoulders, which is the read.
+ */
+const FW_HALF_SPAN = 0.900;
+/** Nothing on the front wing may be outboard of this (metres from centreline). */
+const FW_MAX_X = 0.944;
 /** Rear wing half-span (1.05 m plane between the endplates). */
 const RW_HALF_SPAN = 0.520;
+/**
+ * Rear-wing main-plane leading-edge height, and the DRS flap hinge derived from
+ * it. These two numbers are a PAIR: the flap's leading edge has to sit in the
+ * main plane's wake with a slot you can see through, and it used to sit 148 mm
+ * above it — a biplane, not a two-element wing, with no DRS gap to open because
+ * there was nothing but air between the elements.
+ *
+ * Main plane: zLE 2.100, chord 0.300, aoa 0.28 -> trailing edge at
+ * (y 0.843, z 2.388), upper surface passing (y 0.835, z 2.378).
+ * Flap hinge at (0.852, 2.352) puts the flap's lower surface ~21 mm above that
+ * surface at 10% of flap chord. That is the slot.
+ */
+const RW_MAIN_Y = 0.760;
 
 /**
  * Geometry budget per detail level. `high` is the player's car (~55 k tris),
@@ -389,11 +417,21 @@ function strutRing(n, cz, chord, thick, sweep = 0) {
 // Body station tables
 // ---------------------------------------------------------------------------
 
-/** Nose cone: tip at the wing, climbing to the front bulkhead. */
+/**
+ * Nose cone: tip at the wing, climbing to the front bulkhead.
+ *
+ * **THE TIP MUST PROJECT FORWARD OF THE MAINPLANE.** The defining head-on read
+ * of a modern car is a slender high nose whose tip stands proud of the wing
+ * stack, with the flaps stepping back and up behind it. The tip used to sit at
+ * z = -3.020, i.e. 85 mm BEHIND element 1's leading edge at -3.105, which
+ * inverts that read: the wing became the front of the car and the nose a lump
+ * bolted on top. -3.180 puts the tip 75 mm ahead of the mainplane.
+ */
 const NOSE = [
-  { z: -3.020, hw: 0.072, yBot: 0.168, yTop: 0.272, nTop: 2.6, nBot: 2.4 },
-  { z: -2.900, hw: 0.088, yBot: 0.162, yTop: 0.298, nTop: 2.8, nBot: 2.5 },
-  { z: -2.680, hw: 0.104, yBot: 0.158, yTop: 0.330, nTop: 3.0, nBot: 2.6 },
+  { z: -3.180, hw: 0.050, yBot: 0.152, yTop: 0.236, nTop: 2.3, nBot: 2.2 },
+  { z: -3.084, hw: 0.062, yBot: 0.150, yTop: 0.256, nTop: 2.5, nBot: 2.3 },
+  { z: -2.900, hw: 0.084, yBot: 0.152, yTop: 0.294, nTop: 2.8, nBot: 2.5 },
+  { z: -2.680, hw: 0.102, yBot: 0.156, yTop: 0.328, nTop: 3.0, nBot: 2.6 },
   { z: -2.380, hw: 0.122, yBot: 0.160, yTop: 0.366, nTop: 3.1, nBot: 2.7 },
   { z: -2.060, hw: 0.146, yBot: 0.166, yTop: 0.406, nTop: 3.2, nBot: 2.8 },
   { z: -1.780, hw: 0.180, yBot: 0.172, yTop: 0.452, nTop: 3.3, nBot: 2.9 },
@@ -444,6 +482,10 @@ const POD = [
   { z: 1.450, x: 0.264, hw: 0.166, yBot: 0.162, yTop: 0.382, nTop: 3.8, nBot: 3.2, waist: 0.54 },
   { z: 1.700, x: 0.172, hw: 0.100, yBot: 0.176, yTop: 0.344, nTop: 3.2, nBot: 3.0, waist: 0.70 },
   { z: 1.820, x: 0.110, hw: 0.052, yBot: 0.200, yTop: 0.312, nTop: 2.8, nBot: 2.8, waist: 0.85 },
+  // Tail closer. The pod is lofted with `caps: false` so that its FRONT is an
+  // open ring the inlet can be seen through (see buildSidepodInlet); this
+  // near-degenerate station is what seals the other end instead of a fan cap.
+  { z: 1.868, x: 0.092, hw: 0.005, yBot: 0.250, yTop: 0.262, nTop: 2.6, nBot: 2.6 },
 ];
 
 // ---------------------------------------------------------------------------
@@ -464,7 +506,92 @@ function buildEngineCover(D) {
 
 function buildSidepod(side, D) {
   const stations = POD.map((s) => ({ ...s, x: side * s.x }));
-  return bodyUV(bodyLoft(stations, D.ring));
+  // NO FRONT CAP. The sidepod's fan cap at z = -0.895 was a solid painted disc
+  // across the whole inlet, so all 320 mm of duct behind it was invisible and
+  // the pod read as a closed canoe with a decal where the radiator should be.
+  // `buildSidepodInlet` supplies the chamfered lip that seals this open ring.
+  return bodyUV(bodyLoft(stations, D.ring, { caps: false }));
+}
+
+/**
+ * The lower surface of a sidepod as an open ribbon, offset 5 mm outward.
+ *
+ * A real pod's undercut is BARE CARBON, and that is most of why the tunnel
+ * entrance reads as a shadowed void on a real car and read as a bright red
+ * shoulder here: `paint` runs `envMapIntensity 1.45` with a full clearcoat lobe,
+ * so a downward-facing concave surface in that material collects the whole lower
+ * hemisphere and comes out LIGHTER than the flank above it. Screen-space GTAO
+ * cannot fix that — at its radius it cannot see a 250 mm cavity — but moving the
+ * surface into `carbonMatte` can, and it is also what the car actually is.
+ *
+ * `a` runs 1.13pi -> 1.87pi so the ribbon covers the underside and the bottom
+ * third of each flank and stops before it eats the painted bodyside.
+ */
+function podUnderArc(count, o, grow) {
+  const { z, x = 0, hw, yTop, yBot, nTop = 3.4, nBot = 3.0, waist = 1, waistPow = 1.8 } = o;
+  const cy = (yTop + yBot) * 0.5, hh = (yTop - yBot) * 0.5;
+  const A0 = Math.PI * 1.13, A1 = Math.PI * 1.87;
+  const pts = [];
+  for (let i = 0; i <= count; i++) {
+    const a = A0 + (A1 - A0) * (i / count);
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const n = sa >= 0 ? nTop : nBot;
+    let px = Math.sign(ca) * Math.pow(Math.abs(ca), 2 / n) * hw;
+    const py = Math.sign(sa) * Math.pow(Math.abs(sa), 2 / n) * hh;
+    if (sa < 0 && waist < 1) px *= 1 - (1 - waist) * Math.pow(-sa, waistPow);
+    const l = Math.hypot(px, py) || 1;
+    pts.push(new THREE.Vector3(x + px + (px / l) * grow, cy + py + (py / l) * grow, z));
+  }
+  return pts;
+}
+
+function buildPodShroud(side, D) {
+  const n = D.extras ? 12 : 6;
+  // NOTE the left pod is a TRANSLATE of the right one, not a mirror: only the
+  // station's centre x is negated and `bodySection` is symmetric in x. So the
+  // ring parameterisation — and therefore the winding — is identical on both
+  // sides and must NOT be reversed.
+  const sections = POD.slice(0, POD.length - 1)
+    .map((s) => podUnderArc(n, { ...s, x: side * s.x }, 0.005));
+  const g = loft(sections, { closed: false, caps: false });
+  g.computeVertexNormals();
+  return loftUV(g, sections, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1], false);
+}
+
+/**
+ * The hard carbon lip along the top outboard edge of the sidepod — the edge of
+ * the downwash ramp.
+ *
+ * The review asked for the pod's `nTop` superellipse exponent to be DROPPED from
+ * 5.4-5.6 to ~3.2 to get a crease. That is backwards: a higher exponent is a
+ * squarer section with a TIGHTER shoulder radius, and 3.2 would have rounded the
+ * pod off further. The real reason there was no crease is that
+ * `computeVertexNormals` smooths across the shoulder no matter how tight it is,
+ * so there is no normal discontinuity for a highlight to break on. A physical
+ * lip gives you one — and it is what the part looks like.
+ */
+function buildPodRampLip(side, D) {
+  // The point on the upper superellipse at |px| = f * hw. `f` is unsigned and the
+  // side is applied to the whole (centre + offset), because the section is
+  // symmetric in x and the left pod is a translate, not a mirror.
+  const surfaceAt = (st, f) => {
+    const cy = (st.yTop + st.yBot) * 0.5, hh = (st.yTop - st.yBot) * 0.5;
+    const c = Math.pow(f, st.nTop / 2);
+    const s = Math.sqrt(Math.max(0, 1 - c * c));
+    return { x: side * (st.x + f * st.hw), y: cy + Math.pow(s, 2 / st.nTop) * hh };
+  };
+  const path = [];
+  const steps = D.extras ? 10 : 5;
+  for (let k = 0; k <= steps; k++) {
+    const t = k / steps;
+    const z = -0.740 + t * 1.900;
+    const st = stationAt(POD, z);
+    const p = surfaceAt(st, 0.88);
+    // Fade the lip in and out so it does not end in a step at either extremity.
+    const h = 0.010 + Math.sin(Math.min(1, t / 0.12) * Math.PI * 0.5) * Math.sin(Math.min(1, (1 - t) / 0.18) * Math.PI * 0.5) * 0.016;
+    path.push({ x: p.x, z, y0: p.y - 0.016, y1: p.y + h });
+  }
+  return bladeGeometry(path, 0.010);
 }
 
 /**
@@ -478,12 +605,42 @@ function buildInletThroat(sections, ring) {
   return g;
 }
 
+/**
+ * SIDEPOD INLET — a real aperture, not a painted rectangle.
+ *
+ * Three things had to be true at once and only one of them was:
+ *  1. the sidepod must not be capped at the front (see `buildSidepod`);
+ *  2. there must be a chamfered LIP joining the skin to the mouth, or the open
+ *     ring shows daylight through the backfaces;
+ *  3. the throat must be deep AND close to a point, so the far end is genuinely
+ *     black instead of a bright pinhole.
+ */
 function buildSidepodInlet(side, D) {
-  return buildInletThroat([
-    { z: -0.884, x: side * 0.572, hw: 0.098, yBot: 0.266, yTop: 0.390, nTop: 4.6, nBot: 4.0 },
-    { z: -0.760, x: side * 0.560, hw: 0.084, yBot: 0.276, yTop: 0.376, nTop: 4.0, nBot: 3.6 },
-    { z: -0.560, x: side * 0.520, hw: 0.056, yBot: 0.292, yTop: 0.352, nTop: 3.2, nBot: 3.0 },
-  ], Math.max(10, D.ring >> 1));
+  // MUST match the sidepod's own ring count: the lip's outer edge shares vertices
+  // with the pod's now-uncapped front ring, and a 16-gon inscribed in a 32-gon
+  // leaves sixteen slivers of daylight along the joint.
+  const ring = D.ring;
+  const parts = [];
+  const skin = { ...POD[0], x: side * POD[0].x };
+  const mouth = {
+    z: -0.906, x: side * 0.574, hw: 0.096, yBot: 0.268, yTop: 0.388, nTop: 4.6, nBot: 4.0,
+  };
+
+  // Chamfered lip: mouth ring FIRST so the rows run +Z and the normals point out
+  // of the chamfer (which is what a lip is — a surface you see from in front).
+  const lip = loft([bodySection(ring, mouth), bodySection(ring, skin)], { closed: true, caps: false });
+  lip.computeVertexNormals();
+  parts.push(metricUV(lip, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1]));
+
+  // 436 mm of throat, closing to a 10 mm point.
+  parts.push(buildInletThroat([
+    mouth,
+    { z: -0.840, x: side * 0.566, hw: 0.088, yBot: 0.274, yTop: 0.380, nTop: 4.2, nBot: 3.8 },
+    { z: -0.720, x: side * 0.552, hw: 0.074, yBot: 0.284, yTop: 0.366, nTop: 3.8, nBot: 3.4 },
+    { z: -0.560, x: side * 0.516, hw: 0.044, yBot: 0.300, yTop: 0.344, nTop: 3.2, nBot: 3.0 },
+    { z: -0.470, x: side * 0.500, hw: 0.005, yBot: 0.316, yTop: 0.328, nTop: 2.6, nBot: 2.6 },
+  ], ring));
+  return mergeGeometries(parts);
 }
 
 function buildAirboxInlet(D) {
@@ -562,7 +719,10 @@ function buildFloor(D) {
  */
 function buildDiffuser(D) {
   const parts = [];
-  const strakes = D.strakes ? Math.max(4, D.strakes + 2) : 0;
+  // FOUR strakes a side, not five-plus. A 2022 diffuser has 4-5 vertical strakes
+  // across a ~1050 mm exit; ten of them plus a keel and two walls read as a
+  // radiator grille bolted to the back of the car.
+  const strakes = D.strakes ? Math.max(3, D.strakes + 1) : 0;
   for (const side of [-1, 1]) {
     // Outer wall: follows the floor edge, kicks up over the exit, and hangs
     // below the floor to the plank so the exit reads as a real throat.
@@ -573,15 +733,16 @@ function buildDiffuser(D) {
     wall.translate(side * 0.500, 0, 0);
     parts.push(matteUV(wall));
 
-    // Vertical strakes inside the throat.
+    // Vertical strakes inside the throat. They start well back so the comb is
+    // confined to the kick-up and does not run the whole length of the floor.
     for (let i = 0; i < strakes; i++) {
       const f = i / Math.max(1, strakes - 1);
-      const x = side * (0.086 + f * 0.372);
-      const zStart = 1.760 + f * 0.130;
+      const x = side * (0.126 + f * 0.320);
+      const zStart = 1.880 + f * 0.120;
       const s = plateGeometry([
-        [zStart, 0.048], [2.438, 0.046],
-        [2.438, 0.352 - f * 0.055], [zStart, 0.092 + f * 0.030],
-      ], 0.011);
+        [zStart, 0.050], [2.438, 0.046],
+        [2.438, 0.348 - f * 0.062], [zStart, 0.126 + f * 0.036],
+      ], 0.012);
       s.translate(x, 0, 0);
       parts.push(matteUV(s));
     }
@@ -760,24 +921,34 @@ function buildFrontWing(D) {
   const hs = FW_HALF_SPAN;
   const NEUTRAL = 0.125;    // half-width of the mandated neutral central section
 
+  // The stack is NEARLY FLAT. Three numbers used to turn it into a banana wider
+  // than the car:
+  //   * roll up to 1.05 rad (60 deg) on the top element, ramped from a = 0.70,
+  //     so the outer 30% of a 1970 mm span peeled up like a bath tap;
+  //   * tipRise up to 94 mm on top of that;
+  //   * a y ladder topping out at 0.220 + 0.094 = 0.314 against a 250 mm cap.
+  // A real 2022-spec wing rolls maybe 20 deg and does it in the last 100 mm
+  // against the endplate. Everything inboard of that is a flat cambered plank.
   const elements = [
-    { zLE: -3.105, chord: 0.300, y: 0.046, aoa: 0.07, tipRise: 0.052, from: 0.000, sweep: 0.060, roll: 0.30 },
-    { zLE: -2.868, chord: 0.268, y: 0.100, aoa: 0.23, tipRise: 0.070, from: NEUTRAL, sweep: 0.072, roll: 0.62 },
-    { zLE: -2.652, chord: 0.238, y: 0.158, aoa: 0.38, tipRise: 0.084, from: NEUTRAL, sweep: 0.082, roll: 0.86 },
-    { zLE: -2.456, chord: 0.208, y: 0.220, aoa: 0.54, tipRise: 0.094, from: NEUTRAL, sweep: 0.090, roll: 1.05 },
+    { zLE: -3.105, chord: 0.300, y: 0.040, aoa: 0.08, tipRise: 0.020, from: 0.000, sweep: 0.058, roll: 0.12 },
+    { zLE: -2.940, chord: 0.266, y: 0.084, aoa: 0.18, tipRise: 0.024, from: NEUTRAL, sweep: 0.066, roll: 0.20 },
+    { zLE: -2.808, chord: 0.234, y: 0.130, aoa: 0.27, tipRise: 0.027, from: NEUTRAL, sweep: 0.074, roll: 0.27 },
+    { zLE: -2.692, chord: 0.204, y: 0.176, aoa: 0.35, tipRise: 0.030, from: NEUTRAL, sweep: 0.082, roll: 0.34 },
   ];
 
-  const hsE = hs - 0.026;         // element tip, just inside the endplate
+  const hsE = hs - 0.024;         // element tip, just inside the endplate
   const station = (e, x) => {
     const a = Math.abs(x) / hs;
     const b = THREE.MathUtils.clamp((Math.abs(x) - e.from) / (hsE - e.from || 1), 0, 1);
     return {
       x,
       zLE: e.zLE + Math.pow(b, 1.8) * e.sweep,
-      y: e.y + Math.pow(b, 2.2) * e.tipRise,
-      chord: e.chord * (1 - Math.pow(b, 2.4) * 0.26),
-      aoa: e.aoa * (1 + b * 0.34),
-      roll: Math.sign(x || 1) * Math.pow(smooth(0.70, 1.0, a), 1.3) * e.roll,
+      y: e.y + Math.pow(b, 2.4) * e.tipRise,
+      chord: e.chord * (1 - Math.pow(b, 2.4) * 0.22),
+      // A shallow washout ramp: the tip must not gain so much incidence that its
+      // trailing edge climbs back above the 250 mm box the whole wing lives in.
+      aoa: e.aoa * (1 + b * 0.15),
+      roll: Math.sign(x || 1) * Math.pow(smooth(0.90, 1.0, a), 1.2) * e.roll,
     };
   };
   for (const e of elements) {
@@ -792,7 +963,11 @@ function buildFrontWing(D) {
       const stations = [];
       for (let i = 0; i <= steps; i++) stations.push(station(e, x0 + (x1 - x0) * (i / steps)));
       parts.push(buildWingGeometry(stations, {
-        profileN: D.wingN, thickness: 0.062, camber: 0.115, tile: WEAVE.carbonMatte,
+        // Camber 0.115 over a 300 mm chord droops the mainplane 35 mm below its
+        // own leading edge, which is what made the stack read as a hammock
+        // slung between two upswept tips. 0.072 keeps the section obviously
+        // cambered without the sag.
+        profileN: D.wingN, thickness: 0.058, camber: 0.072, tile: WEAVE.carbonMatte,
       }));
     }
   }
@@ -800,40 +975,44 @@ function buildFrontWing(D) {
   // ---- endplate ---------------------------------------------------------
   // Drawn in (z, y). The top edge follows the element staircase, the trailing
   // edge is the tallest point, and the bottom edge is the footplate line.
+  // The top edge steps DOWN toward the front, following the element staircase,
+  // and the whole plate lives inside the 250 mm box (it used to reach 0.330).
   const epOutline = [
-    [-3.165, 0.008], [-2.860, 0.002], [-2.560, 0.008], [-2.330, 0.026],
-    [-2.222, 0.062], [-2.196, 0.176], [-2.238, 0.292], [-2.330, 0.330],
-    [-2.480, 0.318], [-2.720, 0.244], [-2.960, 0.152], [-3.130, 0.086],
+    [-3.152, 0.006], [-2.900, 0.000], [-2.680, 0.006], [-2.560, 0.020],
+    [-2.505, 0.052], [-2.480, 0.120], [-2.474, 0.186], [-2.492, 0.234],
+    [-2.548, 0.252], [-2.700, 0.234], [-2.900, 0.172], [-3.062, 0.100],
+    [-3.140, 0.046],
   ];
   for (const side of [-1, 1]) {
-    // The outboard face is not flat: it rolls out hard at the bottom (that is
-    // the footplate tuck) and flicks out again at the top trailing corner.
-    const g = plateGeometry(epOutline, 0.017, {
+    // The outboard face is not flat: it rolls out at the bottom (that is the
+    // footplate tuck) and flicks out again at the top trailing corner. Both
+    // amplitudes are capped so the widest point of the plate stays inboard of
+    // FW_MAX_X.
+    const g = plateGeometry(epOutline, 0.016, {
       curveSegments: D.extras ? 5 : 2,
       curl: (y, z) => side * (
-        smooth(0.075, 0.005, y) * 0.052                        // footplate roll-out
-        + smooth(0.190, 0.320, y) * smooth(-2.55, -2.22, z) * 0.062   // upper flick
+        smooth(0.070, 0.004, y) * 0.034                        // footplate roll-out
+        + smooth(0.150, 0.250, y) * smooth(-2.62, -2.47, z) * 0.036   // upper flick
       ),
     });
     g.translate(side * hs, 0, 0);
     parts.push(matteUV(g));
 
     // Footplate: a horizontal shelf curving outboard under the endplate. This
-    // is the single most recognisable front-wing feature after the elements and
-    // it was simply absent before.
+    // is the single most recognisable front-wing feature after the elements.
     const foot = [];
     const fsteps = D.extras ? 7 : 4;
     for (let k = 0; k <= fsteps; k++) {
       const t = k / fsteps;
-      const z = -3.120 + t * 0.900;
+      const z = -3.130 + t * 0.660;
       foot.push({
-        x: side * (hs + 0.008 + Math.pow(t, 1.7) * 0.054),
+        x: side * Math.min(FW_MAX_X, hs + 0.008 + Math.pow(t, 1.7) * 0.034),
         z,
-        y0: 0.006 + Math.pow(t, 2) * 0.014,
-        y1: 0.026 + Math.pow(t, 1.4) * 0.042,
+        y0: 0.006 + Math.pow(t, 2) * 0.012,
+        y1: 0.024 + Math.pow(t, 1.4) * 0.034,
       });
     }
-    parts.push(bladeGeometry(foot, 0.013));
+    parts.push(bladeGeometry(foot, 0.012));
 
     if (D.extras) {
       // Outboard diveplane, mounted on the endplate's outer face.
@@ -841,12 +1020,12 @@ function buildFrontWing(D) {
       for (let k = 0; k <= 5; k++) {
         const t = k / 5;
         dive.push({
-          x: side * (hs + 0.016 + t * 0.046),
-          zLE: -2.600 + t * 0.040,
-          y: 0.198 + t * 0.030,
-          chord: 0.150 - t * 0.040,
-          aoa: 0.26 + t * 0.16,
-          roll: side * t * 0.36,
+          x: side * Math.min(FW_MAX_X, hs + 0.014 + t * 0.030),
+          zLE: -2.620 + t * 0.036,
+          y: 0.158 + t * 0.026,
+          chord: 0.132 - t * 0.034,
+          aoa: 0.24 + t * 0.14,
+          roll: side * t * 0.30,
         });
       }
       if (side < 0) dive.reverse();
@@ -860,9 +1039,9 @@ function buildFrontWing(D) {
         for (let k = 0; k <= 4; k++) {
           const t = k / 4;
           st.push({
-            x: side * (0.640 + i * 0.140 + t * 0.030),
-            z: -3.010 + t * 0.300,
-            y0: 0.012, y1: 0.052 + i * 0.006 + t * 0.026,
+            x: side * (0.590 + i * 0.130 + t * 0.026),
+            z: -3.020 + t * 0.280,
+            y0: 0.010, y1: 0.046 + i * 0.006 + t * 0.024,
           });
         }
         parts.push(bladeGeometry(st, 0.010));
@@ -871,19 +1050,20 @@ function buildFrontWing(D) {
   }
 
   // ---- nose-to-mainplane pylons ----------------------------------------
-  // Aerofoil-section struts, not slabs: they are in every head-on shot.
+  // Aerofoil-section struts, not slabs: they are in every head-on shot. They now
+  // sit under the projecting nose tip, which is where the load path actually is.
   for (const side of [-1, 1]) {
     const rows = [];
     const steps = D.extras ? 5 : 2;
     for (let k = 0; k <= steps; k++) {
       const t = k / steps;
       rows.push({
-        y: 0.058 + t * 0.150,
-        ring: strutRing(D.extras ? 12 : 8, -2.940 + t * 0.070, 0.186 - t * 0.024, 0.032 - t * 0.007),
+        y: 0.052 + t * 0.116,
+        ring: strutRing(D.extras ? 12 : 8, -3.026 - t * 0.024, 0.168 - t * 0.022, 0.030 - t * 0.006),
       });
     }
     const p = verticalLoft(rows);
-    p.translate(side * 0.074, 0, 0);
+    p.translate(side * 0.062, 0, 0);
     parts.push(p);
   }
   return mergeGeometries(parts);
@@ -901,6 +1081,7 @@ function buildRearWing(D) {
   const hs = RW_HALF_SPAN;
 
   // Main plane — spoon-shaped, tips rolling up into the endplates.
+  // RW_MAIN_Y is the number the DRS flap hinge is derived from; see DRS_HINGE.
   const main = [];
   for (let i = 0; i <= D.wingSteps; i++) {
     const t = i / D.wingSteps;
@@ -910,7 +1091,7 @@ function buildRearWing(D) {
     main.push({
       x: Math.sign(x) * hs * (a - smooth(0.80, 1.0, a) * 0.085),
       zLE: 2.100 - smooth(0.55, 1.0, a) * 0.020,
-      y: 0.700 + smooth(0.62, 1.0, a) * 0.062,
+      y: RW_MAIN_Y + smooth(0.62, 1.0, a) * 0.062,
       chord: 0.300 - smooth(0.75, 1.0, a) * 0.040,
       aoa: 0.28,
       roll: Math.sign(x) * roll,
@@ -918,50 +1099,84 @@ function buildRearWing(D) {
   }
   parts.push(buildWingGeometry(main, { profileN: D.wingN, thickness: 0.090, camber: 0.115 }));
 
-  // Beam wing: two elements bridging the diffuser exit to the endplates.
-  for (const [y, chord, aoa] of [[0.372, 0.196, 0.34], [0.298, 0.150, 0.26]]) {
-    const beam = [];
-    for (let i = 0; i <= Math.max(5, D.wingSteps - 4); i++) {
-      const n = Math.max(5, D.wingSteps - 4);
-      const t = i / n;
-      const x = -0.470 + 0.940 * t;
-      beam.push({ x, zLE: 2.150, y: y + Math.pow(Math.abs(x) / 0.47, 3) * 0.016, chord, aoa });
+  // BEAM WING — two elements, in two spans, either side of the crash structure.
+  //
+  // It used to be "completely lost", and it was: at zLE 2.150 / y 0.298-0.372 it
+  // was buried inside the diffuser roof (which is at y 0.318 at z 2.32 and
+  // carries a gurney at y 0.382) and it bridged straight across the centreline
+  // through the exhaust. Moving it back to 2.290 and up to 0.404 / 0.492 puts it
+  // in clear air between the diffuser exit and the main plane, and splitting it
+  // at |x| = 0.132 leaves the exhaust and the crash structure their own gap —
+  // which is what a 2022-spec rear end actually looks like from behind.
+  for (const [y, chord, aoa] of [[0.404, 0.188, 0.34], [0.492, 0.150, 0.26]]) {
+    const n = Math.max(4, D.wingSteps - 6);
+    for (const side of [-1, 1]) {
+      const beam = [];
+      for (let i = 0; i <= n; i++) {
+        const t = i / n;
+        const x = side * (0.104 + t * 0.404);
+        beam.push({ x, zLE: 2.290, y: y + Math.pow(t, 3) * 0.014, chord, aoa });
+      }
+      if (side < 0) beam.reverse();
+      parts.push(buildWingGeometry(beam, { profileN: Math.max(4, D.wingN - 2), thickness: 0.080, camber: 0.100 }));
     }
-    parts.push(buildWingGeometry(beam, { profileN: Math.max(4, D.wingN - 2), thickness: 0.080, camber: 0.100 }));
   }
 
-  // Endplates. A 2022-spec plate wraps over the wing tip and rolls outward at
-  // the top trailing corner; the lower half carries the louvre bank that vents
-  // the tip vortex. Drawn in (z, y), extruded across X, then curled.
+  // ENDPLATES. Drawn in (z, y), extruded across X, then curled.
+  //
+  // The old outline topped out at y = 1.052 — 100 mm above the regulation height
+  // and 250 mm above the wing it was supposed to be holding, which is most of why
+  // the rear of the car read as an air-conditioner: two thin horizontal slats
+  // rattling around inside a pair of tall blank plates. The top edge now closes
+  // ~25 mm over the DRS flap's trailing edge (0.968), so the plate reads as a
+  // wrapper for the wing rather than a signboard beside it.
   const outline = [
-    [2.008, 0.318], [2.320, 0.330], [2.520, 0.362], [2.556, 0.545],
-    [2.548, 0.790], [2.512, 0.960], [2.430, 1.042], [2.256, 1.052],
-    [2.070, 0.996], [1.996, 0.800], [1.984, 0.540],
+    [2.010, 0.300], [2.330, 0.318], [2.520, 0.352], [2.556, 0.500],
+    [2.560, 0.620], [2.556, 0.760], [2.540, 0.888], [2.500, 0.972],
+    [2.360, 0.992], [2.160, 0.956], [2.040, 0.836], [2.006, 0.620],
+    [1.998, 0.460],
   ];
   for (const side of [-1, 1]) {
     const g = plateGeometry(outline, 0.014, {
       curveSegments: D.extras ? 4 : 2,
       curl: (y, z) => side * (
-        smooth(2.24, 2.56, z) * smooth(0.74, 1.04, y) * 0.046      // upper flick
+        smooth(2.30, 2.56, z) * smooth(0.80, 0.99, y) * 0.040      // upper flick
         + smooth(0.44, 0.32, y) * 0.020                            // lower tuck
       ),
     });
     g.translate(side * hs, 0, 0);
     matte.push(matteUV(g));
 
+    // LONGITUDINAL CREASE. A near-flat plate edge-on to the sky is the exact
+    // failure the contract warns about: with no normal break anywhere on it, it
+    // silhouettes as one uniform slab whether it is gloss or matte. This rib runs
+    // the full chord and splits the plate into an upper and a lower band with a
+    // highlight line and a shadow between them.
+    //
+    // It sits at y = 0.50, not the y = 0.62 the review asked for, because
+    // `livery.buildTeamDecals` pins the driver-number panel to this face at
+    // y 0.570-0.740 / z 2.175-2.375 and a rib at 0.62 runs straight through it.
+    const rib = plateGeometry([
+      [2.014, 0.498], [2.548, 0.506], [2.548, 0.536], [2.014, 0.528],
+    ], 0.018, { curveSegments: 1 });
+    rib.translate(side * (hs + 0.014), 0, 0);
+    matte.push(matteUV(rib));
+
     if (D.extras) {
-      // Louvre bank: five gills raked back, standing proud of the outer face.
-      for (let i = 0; i < 5; i++) {
-        const l = new THREE.BoxGeometry(0.026, 0.013, 0.128);
-        l.rotateX(0.40);
-        l.translate(side * (hs + 0.016), 0.560 + i * 0.070, 2.430 - i * 0.014);
+      // Louvre bank: six gills raked back on the OUTBOARD face, above the crease,
+      // where a chase or trackside camera can actually see them. At hs + 0.016
+      // they were all but flush with the plate.
+      for (let i = 0; i < 6; i++) {
+        const l = new THREE.BoxGeometry(0.030, 0.014, 0.120);
+        l.rotateX(0.42);
+        l.translate(side * (hs + 0.028), 0.664 + i * 0.058, 2.474 - i * 0.012);
         matte.push(matteUV(l));
       }
       // Lower vertical strake on the inboard face, under the beam wing.
       const st = [];
       for (let k = 0; k <= 3; k++) {
         const t = k / 3;
-        st.push({ x: side * (hs - 0.020 - t * 0.014), z: 2.120 + t * 0.280, y0: 0.330, y1: 0.400 + t * 0.026 });
+        st.push({ x: side * (hs - 0.020 - t * 0.014), z: 2.120 + t * 0.280, y0: 0.320, y1: 0.392 + t * 0.026 });
       }
       matte.push(bladeGeometry(st, 0.010));
     }
@@ -1024,26 +1239,64 @@ function buildHalo(D) {
   const { geometry, sections } = sweepUpLocked(ring, haloProfile(D.extras ? 16 : 9), D.arc);
   parts.push(loftUV(geometry, sections, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1]));
 
-  // Central forward pylon: a real aerofoil blade from the chassis top deck up to
-  // the front of the hoop, leaning forward with it.
+  // ---- central forward pylon -------------------------------------------
+  //
+  // In a front three-quarter view this single pillar is the most legible thing
+  // on the car, and it used to read as a floating black stub. Three faults:
+  //   * it started at y = 0.398, but the tub top deck at z = -0.70 is at
+  //     y = 0.5985, so only 158 mm of the loft was ever above the skin;
+  //   * the only fairing (`collar`) was at the TOP joint, leaving the bottom
+  //     joint a raw unfaired boolean with a visible notch;
+  //   * it raked 9 deg (-0.700 -> -0.756 over 0.358 of rise). The real pillar
+  //     leans ~18 deg forward, which is what makes it read as a load path
+  //     rather than a post.
+  // Now: visible from y = 0.560 (18 mm inside the deck) with a 210 mm chord that
+  // necks to 114 mm at the hoop, raked 17.6 deg, and BOTH joints faired.
+  const PYL_Y0 = 0.560, PYL_Y1 = 0.762;
+  const PYL_Z0 = -0.700, PYL_Z1 = -0.764;   // 64 mm over 202 mm of rise = 17.6 deg
   const rows = [];
-  const steps = D.extras ? 7 : 3;
+  const steps = D.extras ? 8 : 3;
   for (let k = 0; k <= steps; k++) {
     const t = k / steps;
-    const y = 0.398 + t * 0.358;
     rows.push({
-      y,
-      ring: strutRing(D.extras ? 14 : 8, -0.700 - t * 0.056, 0.150 - t * 0.036, 0.052 - t * 0.016),
+      y: PYL_Y0 + t * (PYL_Y1 - PYL_Y0),
+      ring: strutRing(
+        D.extras ? 14 : 8,
+        PYL_Z0 + t * (PYL_Z1 - PYL_Z0),
+        0.210 - t * 0.096,          // chord 210 -> 114 mm: the taper IS the load path
+        0.056 - t * 0.026,
+      ),
     });
   }
   parts.push(verticalLoft(rows));
 
-  // A small fairing where the pylon meets the hoop, so the joint is not a
-  // straight intersection of two lofts.
+  // Fairings at BOTH ends of the pylon.
   if (D.extras) {
+    // Bottom: a swept fillet where the pylon meets the deck. It flares to a
+    // 356 mm chord and 142 mm width at y = 0.560 and has decayed back to the
+    // pylon's own section by y = 0.636, so it blends over ~120 mm of z and
+    // ~40 mm of y either side of the deck line at 0.5985.
+    const fillet = [];
+    const fsteps = D.extras ? 6 : 2;
+    for (let k = 0; k <= fsteps; k++) {
+      const t = k / fsteps;
+      const flare = Math.pow(1 - t, 1.8);
+      fillet.push({
+        y: PYL_Y0 + t * 0.076,
+        ring: strutRing(
+          D.extras ? 14 : 8,
+          PYL_Z0 - t * 0.024,
+          0.210 + flare * 0.146,
+          0.056 + flare * 0.086,
+        ),
+      });
+    }
+    parts.push(verticalLoft(fillet));
+
+    // Top: a collar at the hoop joint so it is not a straight loft intersection.
     const collar = new THREE.SphereGeometry(0.038, 12, 8);
-    collar.scale(0.72, 0.80, 1.55);
-    collar.translate(0, 0.738, -0.750);
+    collar.scale(0.66, 0.72, 1.50);
+    collar.translate(0, 0.744, -0.756);
     parts.push(matteUV(collar));
   }
 
@@ -1062,9 +1315,23 @@ function buildHalo(D) {
   return mergeGeometries(parts);
 }
 
-/** Cockpit opening: coaming rim, interior trough, headrest surround. */
+/**
+ * Cockpit opening: coaming rim, interior trough, headrest surround.
+ *
+ * SPLIT ACROSS TWO MATERIALS ON PURPOSE. Everything here used to be
+ * `cockpitTrim` (0x101116, roughness 0.94, envMapIntensity 0.35) — the coaming,
+ * the trough, the headrest, the driver and his helmet surround all the same
+ * unlit black. That is why the cockpit read as "a floating helmet in a hole":
+ * the shoulders were already modelled, they were just black-on-black. The
+ * coaming rim is exposed CARBON on a real car, so it goes to `carbonMatte`
+ * (0xdad8d6 satin) and the padded trough and headrest stay black — which is the
+ * separation the review asked for, at zero extra draw calls.
+ *
+ * @returns {{trim: BufferGeometry, carbon: BufferGeometry}}
+ */
 function buildCockpit(D) {
   const parts = [];
+  const carbon = [];
   const seg = D.extras ? 26 : 14;
 
   // Coaming: a raised rim following the opening, slightly proud of the tub.
@@ -1094,7 +1361,7 @@ function buildCockpit(D) {
   {
     const g = loft(rimSections, { closed: true, caps: true });
     g.computeVertexNormals();
-    parts.push(g);
+    carbon.push(loftUV(g, rimSections, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1]));
   }
 
   // Interior trough — a bucket the driver sits in, visible through the opening.
@@ -1114,13 +1381,23 @@ function buildCockpit(D) {
     parts.push(g);
   }
 
-  // Headrest: the padded horseshoe behind the driver's helmet.
+  // HEADREST. The real part is a STEPPED extraction pad: a tall centre block
+  // behind the helmet with two lower wings wrapping round the driver's ears, and
+  // a chamfer where the two tiers meet. A single tapering horseshoe reads as a
+  // black lump; the step is what gives it a shading break at chase distance.
   const hr = [];
-  for (let i = 0; i <= 10; i++) {
-    const t = i / 10;
-    const z = 0.030 + t * 0.230;
+  for (let i = 0; i <= 12; i++) {
+    const t = i / 12;
+    const z = 0.014 + t * 0.252;
+    // The step: the pad's crown holds 0.700 for the first 40% and then drops.
+    const drop = Math.pow(smooth(0.34, 0.62, t), 1.4) * 0.062;
     hr.push(bodySection(D.extras ? 16 : 10, {
-      z, hw: 0.250 - t * 0.040, yTop: 0.690 - t * 0.050, yBot: 0.500, nTop: 3.2, nBot: 4,
+      z,
+      hw: 0.246 - Math.pow(t, 1.6) * 0.052,
+      yTop: 0.702 - drop,
+      yBot: 0.492,
+      nTop: 3.6 - t * 0.8,
+      nBot: 4,
     }));
   }
   {
@@ -1128,46 +1405,114 @@ function buildCockpit(D) {
     g.computeVertexNormals();
     parts.push(g);
   }
+  if (D.extras) {
+    // Side pads: the lower tier, standing 18 mm proud of the main pad so the
+    // step actually casts.
+    for (const side of [-1, 1]) {
+      const pad = [];
+      for (let i = 0; i <= 6; i++) {
+        const t = i / 6;
+        const z = -0.030 + t * 0.230;
+        pad.push(bodySection(D.extras ? 12 : 8, {
+          z, x: side * 0.150,
+          hw: 0.086 - Math.pow(t, 2) * 0.026,
+          yTop: 0.606 - t * 0.030, yBot: 0.470,
+          nTop: 3.0, nBot: 3.4,
+        }));
+      }
+      const g = loft(pad, { closed: true, caps: true });
+      g.computeVertexNormals();
+      parts.push(g);
+    }
+  }
 
   // Dash bulkhead ahead of the driver.
   const dash = new THREE.BoxGeometry(0.300, 0.090, 0.120);
   dash.translate(0, 0.520, -0.560);
   parts.push(dash);
-  return mergeGeometries(parts);
+  return { trim: mergeGeometries(parts), carbon: mergeGeometries(carbon) };
 }
 
+/**
+ * DRIVER — shoulders, arms, HANS collar, and a six-point harness.
+ *
+ * Split into two buckets. The body goes to `paintSecondary` (the team's second
+ * colour, roughness 0.34) because a race suit is team-coloured cloth, and because
+ * a black driver inside a black tub is invisible however well he is modelled —
+ * that is the whole of the "floating helmet in a hole" finding. The HANS collar
+ * and the harness hardware stay black `cockpitTrim`.
+ *
+ * The suit bucket only exists at `high` detail, so it costs ONE extra draw call
+ * for the player's car and nothing for the other nineteen.
+ *
+ * @returns {{trim: BufferGeometry, suit: BufferGeometry|null}}
+ */
 function buildDriverBody(D) {
   const parts = [];
-  const seg = D.extras ? 12 : 6;
+  const suit = [];
+  const seg = D.extras ? 14 : 6;
+  const body = D.extras ? suit : parts;
 
-  const shoulders = new THREE.CapsuleGeometry(0.116, 0.230, Math.max(3, seg >> 1), seg);
+  // Shoulders: 380 mm across the deltoids, filling the opening from y 0.44 to
+  // 0.63 — the coaming top at this z is 0.62-0.63, so they break the rim line.
+  const shoulders = new THREE.CapsuleGeometry(0.118, 0.256, Math.max(3, seg >> 1), seg);
   shoulders.rotateZ(Math.PI / 2);
-  shoulders.scale(1.0, 1.0, 0.86);
-  shoulders.translate(0, 0.498, 0.052);
-  parts.push(shoulders);
+  shoulders.scale(1.0, 1.06, 0.84);
+  shoulders.translate(0, 0.506, 0.046);
+  body.push(shoulders);
 
-  // HANS collar.
-  const collar = new THREE.TorusGeometry(0.108, 0.028, Math.max(4, seg >> 1), seg);
+  // Chest, rising out of the trough toward the wheel.
+  const chest = new THREE.CapsuleGeometry(0.104, 0.130, Math.max(3, seg >> 1), seg);
+  chest.rotateZ(Math.PI / 2);
+  chest.scale(1.0, 0.92, 1.9);
+  chest.translate(0, 0.470, -0.126);
+  body.push(chest);
+
+  // HANS collar — always black, it is a moulded composite part.
+  const collar = new THREE.TorusGeometry(0.112, 0.030, Math.max(4, seg >> 1), seg);
   collar.rotateX(Math.PI / 2 - 0.22);
-  collar.translate(0, 0.598, -0.016);
+  collar.translate(0, 0.602, -0.016);
   parts.push(collar);
 
   if (D.extras) {
     for (const side of [-1, 1]) {
-      const upper = new THREE.CapsuleGeometry(0.052, 0.200, 3, 8);
+      const upper = new THREE.CapsuleGeometry(0.054, 0.200, 3, 10);
       upper.rotateX(1.20);
-      upper.translate(side * 0.150, 0.516, -0.180);
-      parts.push(upper);
-      const fore = new THREE.CapsuleGeometry(0.044, 0.190, 3, 8);
+      upper.translate(side * 0.152, 0.520, -0.180);
+      body.push(upper);
+      const fore = new THREE.CapsuleGeometry(0.046, 0.190, 3, 10);
       fore.rotateX(1.42);
-      fore.translate(side * 0.126, 0.508, -0.372);
-      parts.push(fore);
-      const glove = new THREE.SphereGeometry(0.052, 8, 6);
-      glove.translate(side * 0.116, 0.520, -0.470);
-      parts.push(glove);
+      fore.translate(side * 0.128, 0.512, -0.374);
+      body.push(fore);
+      const glove = new THREE.SphereGeometry(0.054, 10, 8);
+      glove.scale(1.0, 0.9, 1.15);
+      glove.translate(side * 0.118, 0.526, -0.474);
+      body.push(glove);
     }
+
+    // SIX-POINT HARNESS. Four 50 mm webbing straps: two over the shoulders from
+    // the headrest bulkhead, two across the lap. Modelled as thin slabs skinned
+    // in the suit's own colour rather than decal planes — a plane with
+    // depthWrite off and polygonOffset -3 slides through a curved torso.
+    for (const side of [-1, 1]) {
+      const strap = new THREE.BoxGeometry(0.052, 0.300, 0.014);
+      strap.rotateX(-0.42);
+      strap.rotateZ(side * 0.20);
+      strap.translate(side * 0.086, 0.512, -0.078);
+      parts.push(strap);
+      const lap = new THREE.BoxGeometry(0.056, 0.014, 0.140);
+      lap.rotateX(0.24);
+      lap.rotateY(side * 0.30);
+      lap.translate(side * 0.104, 0.408, -0.220);
+      parts.push(lap);
+    }
+    // Central buckle.
+    const buckle = new THREE.BoxGeometry(0.084, 0.070, 0.020);
+    buckle.rotateX(-0.34);
+    buckle.translate(0, 0.428, -0.278);
+    parts.push(buckle);
   }
-  return mergeGeometries(parts);
+  return { trim: mergeGeometries(parts), suit: suit.length ? mergeGeometries(suit) : null };
 }
 
 /** Helmet centre, in car-local space. The crown must clear the halo hoop. */
@@ -1185,7 +1530,10 @@ const HELMET_R = 0.142;
  * mesh sharing one per-driver material and costs no extra draw call.
  */
 function buildHelmetShell(D) {
-  const seg = D.extras ? 24 : 12;
+  // 36 x 30 segments at high detail. At 24 x 18 the crown showed visible facets
+  // in any shot where the helmet spans 200+ px, and it is 1.1 k extra triangles
+  // on ONE mesh per car.
+  const seg = D.extras ? 36 : 12;
   const helmet = new THREE.SphereGeometry(HELMET_R, seg, Math.max(8, seg - 6));
   // Scale BEFORE the quarter turn, so the long axis (1.12) ends up front-to-back
   // rather than across the driver's ears.
@@ -1209,10 +1557,66 @@ function buildHelmetShell(D) {
     fin.rotateX(-0.10);
     fin.translate(0, 0.830, -0.156);
     parts.push(pin(fin));
-    // Chin bar / lower air intake.
+    // Chin bar / lower air intake, with the central duct mouth.
     const chin = new THREE.BoxGeometry(0.150, 0.048, 0.046);
     chin.translate(0, 0.618, -0.330);
     parts.push(pin(chin));
+    const chinDuct = new THREE.BoxGeometry(0.062, 0.026, 0.024);
+    chinDuct.translate(0, 0.620, -0.352);
+    parts.push(pin(chinDuct));
+    // Brow vents above the visor aperture — two small raised scoops.
+    for (const side of [-1, 1]) {
+      const brow = new THREE.BoxGeometry(0.038, 0.018, 0.030);
+      brow.rotateX(0.34);
+      brow.translate(side * 0.052, 0.790, -0.300);
+      parts.push(pin(brow));
+    }
+    // Tear-off tabs stacked on the left of the visor.
+    for (let i = 0; i < 2; i++) {
+      const tab = new THREE.BoxGeometry(0.006, 0.030, 0.020);
+      tab.rotateY(0.30);
+      tab.translate(-0.128 - i * 0.005, 0.706, -0.286);
+      parts.push(pin(tab));
+    }
+  }
+  return mergeGeometries(parts);
+}
+
+// Visor aperture, in the sphere's own (phi, theta) parameters — the same window
+// `livery.helmetTexture()` paints at u 0.235..0.765, v 0.115..0.665.
+const VISOR_PHI = Math.PI * 0.685, VISOR_PHI_LEN = Math.PI * 0.630;
+const VISOR_THETA = Math.PI * 0.415, VISOR_THETA_LEN = Math.PI * 0.190;
+
+/**
+ * VISOR BEZEL — four sphere-patch strips standing 4 mm proud all round the
+ * aperture, so the glass inside them reads as RECESSED.
+ *
+ * The review asked for the visor to be recessed 6 mm with a 3 mm edge. A true
+ * recess needs the aperture cut out of the shell, and the shell cannot be cut:
+ * `livery.helmetTexture()` is authored against one continuous
+ * `THREE.SphereGeometry` unwrap and paints the visor band itself, so punching a
+ * hole in it means the painted band and the glass patch have to agree to the
+ * pixel or you can see through the driver's head. A raised bezel gets the same
+ * read — 4 mm of dark lip standing over the glass, with its own shadow along the
+ * top edge — for four sphere sub-ranges and no risk to the unwrap.
+ */
+function buildVisorBezel(D) {
+  const seg = D.extras ? 24 : 10;
+  const d = Math.PI * 0.026;
+  const R = HELMET_R * 1.026;
+  const strips = [
+    [VISOR_PHI - d, VISOR_PHI_LEN + 2 * d, VISOR_THETA - d, d],                      // brow
+    [VISOR_PHI - d, VISOR_PHI_LEN + 2 * d, VISOR_THETA + VISOR_THETA_LEN, d],        // chin lip
+    [VISOR_PHI - d, d, VISOR_THETA - d, VISOR_THETA_LEN + 2 * d],                    // side
+    [VISOR_PHI + VISOR_PHI_LEN, d, VISOR_THETA - d, VISOR_THETA_LEN + 2 * d],        // side
+  ];
+  const parts = [];
+  for (const [p0, pl, t0, tl] of strips) {
+    const g = new THREE.SphereGeometry(R, Math.max(3, Math.round(seg * pl / Math.PI)), Math.max(2, Math.round(seg * tl / Math.PI)), p0, pl, t0, tl);
+    g.scale(1.12, 1.05, 1.0);
+    g.rotateY(Math.PI / 2);
+    g.translate(HELMET_C.x, HELMET_C.y, HELMET_C.z);
+    parts.push(g);
   }
   return mergeGeometries(parts);
 }
@@ -1226,10 +1630,10 @@ function buildHelmetShell(D) {
  * add the reflection.
  */
 function buildVisor(D) {
-  const seg = D.extras ? 24 : 12;
+  const seg = D.extras ? 30 : 12;
   const g = new THREE.SphereGeometry(
-    HELMET_R * 1.012, seg, Math.max(8, seg - 6),
-    Math.PI * 0.685, Math.PI * 0.630, Math.PI * 0.415, Math.PI * 0.190,
+    HELMET_R * 1.010, seg, Math.max(8, seg - 8),
+    VISOR_PHI, VISOR_PHI_LEN, VISOR_THETA, VISOR_THETA_LEN,
   );
   g.scale(1.12, 1.05, 1.0);
   g.rotateY(Math.PI / 2);
@@ -1425,8 +1829,13 @@ export function buildChassisGeometry(detail = 'high') {
     add('carbonMatte', buildBargeboards(D));
     add('carbonMatte', buildHalo(D));
     add('carbonMatte', buildSuspensionFairings(D));
-    add('carbonMatte', buildSidepodInlet(-1, D));
-    add('carbonMatte', buildSidepodInlet(1, D));
+    for (const side of [-1, 1]) {
+      add('carbonMatte', buildSidepodInlet(side, D));
+      // The undercut is bare carbon, and moving it out of `paint` is what turns
+      // the venturi entrance from a bright red shoulder into a shadowed void.
+      add('carbonMatte', buildPodShroud(side, D));
+      add('carbonMatte', buildPodRampLip(side, D));
+    }
     add('carbonMatte', buildAirboxInlet(D));
     if (D.extras) {
       add('carbonMatte', buildHoopInlets(D));
@@ -1435,14 +1844,22 @@ export function buildChassisGeometry(detail = 'high') {
     }
 
     // Cockpit and driver.
-    add('cockpitTrim', buildCockpit(D));
-    add('cockpitTrim', buildDriverBody(D));
+    const cockpit = buildCockpit(D);
+    add('cockpitTrim', cockpit.trim);
+    add('carbonMatte', cockpit.carbon);       // the coaming rim is exposed carbon
+    const driver = buildDriverBody(D);
+    add('cockpitTrim', driver.trim);
+    // The race suit is the ONE bucket this module adds beyond the nine it used to
+    // have, and only at `high` detail — one draw call for the player's car, zero
+    // for the nineteen AI cars, which are all built at `low`.
+    if (driver.suit) add('paintSecondary', driver.suit);
     // `helmet` is not part of the materials.js bundle: CarModel attaches a
     // per-driver material under that key, so the geometry stays shared and the
     // helmet still costs zero extra draw calls.
     add('helmet', buildHelmetShell(D));
     add('darkMetal', buildSteeringWheel(D));
     if (D.extras) {
+      add('cockpitTrim', buildVisorBezel(D));
       add('glass', buildVisor(D));
       add('glass', buildMirrorGlass());
     }
@@ -1477,8 +1894,8 @@ export function buildChassisGeometry(detail = 'high') {
   });
 }
 
-/** DRS flap hinge position, in car-local space. */
-const DRS_HINGE = new THREE.Vector3(0, 0.848, 2.130);
+/** DRS flap hinge position, in car-local space. See RW_MAIN_Y. */
+const DRS_HINGE = new THREE.Vector3(0, 0.852, 2.352);
 
 export class CarModel {
   /**
