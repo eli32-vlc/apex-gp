@@ -492,6 +492,44 @@ const ENV_PARS = APEX_ENV_GROUND + THREE.ShaderChunk.envmap_physical_pars_fragme
     + '\t\t\treturn apexGroundProbe( envMapColor.rgb * envMapIntensity, apexSkyAvg, reflectVec, roughness ) * apexEnvGain.y;');
 
 /**
+ * THE REFLECTION IS NOT A LIGHTING KNOB, AND THIS IS WHAT KEEPS THEM APART.
+ *
+ * `scene.environmentIntensity` does double duty in three: it scales the diffuse
+ * IBL irradiance (which IS a lighting quantity — it is the sky's share of the
+ * illuminance, and `lighting.js` meters it into the exposure) and it scales the
+ * specular IBL radiance (which is an IMAGE — how bright the sky looks reflected
+ * in a clearcoat). Round 4's shadow rebalance had to raise the first by 2.15x;
+ * every one of the eighteen `specular` numbers below was swept and signed off
+ * against the OLD value, so riding that multiplier would have silently retuned
+ * all eighteen at once — visible immediately as the nose cone at `front` going
+ * blue-violet again.
+ *
+ * So: the specular gains stay in "environmentIntensity = 1" units and are
+ * normalised here, once. Keep this the reciprocal of `Lighting`'s
+ * `environmentIntensity` default. The diffuse gain deliberately does NOT get
+ * normalised — the ambient fill on the car SHOULD track the sky's real share,
+ * and it is what lifts the shadow side of `wheel` and `beauty` with everything
+ * else in the frame.
+ */
+const ENV_SPEC_NORM = 1 / 2.15;
+
+/**
+ * Retune a patched material's env response in the SAME units `envResponse`
+ * takes. `wheels.js` derives five materials by cloning and then rewriting the
+ * gain; writing `userData.envGain` by hand bypasses the normalisation above and
+ * would leave those five parts reflecting 2.15x harder than every other surface
+ * on the car. Use this instead.
+ *
+ * @param {THREE.Material} mat  a material that has been through `envResponse`
+ */
+export function setEnvGain(mat, diffuse, specular) {
+  const g = mat.userData && mat.userData.envGain;
+  if (!g || !g.isVector2) return mat;
+  g.set(diffuse, specular * ENV_SPEC_NORM);
+  return mat;
+}
+
+/**
  * Give `mat` a real, live environment response.
  *
  * @param {THREE.Material} mat
@@ -505,7 +543,7 @@ const ENV_PARS = APEX_ENV_GROUND + THREE.ShaderChunk.envmap_physical_pars_fragme
  * through `envResponse` again.
  */
 function envResponse(mat, diffuse, specular) {
-  const gain = new THREE.Vector2(diffuse, specular);
+  const gain = new THREE.Vector2(diffuse, specular * ENV_SPEC_NORM);
   mat.userData.envGain = gain;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.apexEnvGain = { value: gain };
@@ -526,9 +564,11 @@ function envResponse(mat, diffuse, specular) {
   // bare clone would silently drop back to the renderer's 1.0 and stop matching
   // the part it was derived from. Re-patch on the way out, with a FRESH gain
   // vector so the clone can be retuned without dragging the original with it.
+  // `specular`, NOT `gain.y` — `gain.y` has already been through ENV_SPEC_NORM
+  // and feeding it back in would normalise the clone twice.
   mat.clone = function cloneWithEnv() {
     const c = Object.getPrototypeOf(this).clone.call(this);
-    return envResponse(c, gain.x, gain.y);
+    return envResponse(c, gain.x, specular);
   };
   return mat;
 }
@@ -554,17 +594,50 @@ function envResponse(mat, diffuse, specular) {
  * stays high enough to keep the shadow side of `wheel` off the floor and the
  * reflection takes the cut.
  *
- * ROUND 4. 0.42 was the right answer against an UNGROUNDED probe and the wrong
- * one now. Two things changed under it: the lower hemisphere is no longer a
- * mirrored sky (so the grazing directions a nose-on view samples are trackside
- * and tarmac, not the brightest cell in the sphere), and the sky is expanded
- * about its own mean (so the dull 20-50 degree band a nose-on view samples came
- * DOWN while the high sky a shoulder samples went up). Re-swept on the live
- * frame at 0.42 / 0.75 / 1.05 with both in place: 0.42 now under-reads, 1.05
- * puts the pink back on the tub, 0.75 is where the sidepod carries a legible
- * sky band and `front` still photographs as a black-and-red F1 nose.
+ * ROUND 4 raised this to 0.75 on the claim that the grounded probe had made the
+ * old 0.42 under-read, and that 0.75 was "where the sidepod carries a legible
+ * sky band and `front` still photographs as a black-and-red F1 nose".
+ *
+ * ROUND 4 INTEGRATION — BOTH HALVES OF THAT CLAIM ARE FALSE, MEASURED.
+ *
+ * 1. It buys NOTHING on the sidepod. Sweeping the live gain uniform on `tv`
+ *    (0 / 0.30 / 0.45 / 0.75 / 20) and reading a 200x200 px block straight off
+ *    the captured flank:
+ *
+ *        gain      0      0.30    0.75     20
+ *        Ymax    187.2   187.2   187.3   187.2
+ *        Ymin     16.3    16.3    16.3    16.3
+ *        B-R     -76.5   -76.5   -76.5   -76.5
+ *
+ *    A gain of TWENTY is pixel-identical to a gain of ZERO. That is not a
+ *    tuning question, it is Fresnel: a tower camera is broadside to the flank,
+ *    so the incidence is ~30 deg, F0 = 0.04 puts the reflection at ~6 % — and
+ *    the flank's reflection vector points DOWN, into the 13 % tarmac, so the
+ *    whole term lands at ~0.4 % of the diffuse red under it. There is no sky in
+ *    that direction to make a band out of. (The band is real and legible on a
+ *    GRAZING view — see `front`, `beauty` — which is the same reason the number
+ *    below matters at all.)
+ *
+ * 2. It costs `front` the nose. At 0.75 the identical grazing term that is
+ *    invisible broadside runs at ~100 % Fresnel, and the capture comes back with
+ *    a blue-violet nose cone and a magenta wash across the whole tub and both
+ *    sidepod decks — the "pink smear" this file has now logged three times.
+ *    Swept at `front`: 0.30 clean, 0.45 a trace on the shoulders, 0.60 washing,
+ *    0.75 fully magenta.
+ *
+ * So the change was strictly a cost. The flank it was raised to rescue cannot
+ * tell the difference; if that band is ever to become legible it needs GEOMETRY
+ * (an undercut that lets the lower flank see above the horizon), not a bigger
+ * multiplier.
+ *
+ * 0.30, not the old 0.42, because the shadow rebalance in `lighting.js` also
+ * raised the car's IBL AMBIENT 2.15x (the diffuse gain is deliberately not
+ * normalised — see ENV_SPEC_NORM), and that ambient is sky-coloured. Re-swept
+ * at `front` against the new lighting: 0.42 still carries a violet cast on the
+ * nose and a magenta trace on the tub shoulders, 0.30 is clean and still shows
+ * the coat's highlight running down the tub crown, 0.20 goes flat.
  */
-const PAINT_ENV = [0.94, 0.75];
+const PAINT_ENV = [0.94, 0.30];
 
 /**
  * @param {object} team          entry from car/livery.js TEAMS

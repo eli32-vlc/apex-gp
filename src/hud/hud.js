@@ -608,7 +608,7 @@ export class HUD {
 
   // ── bottom cluster ────────────────────────────────────────────────────────
 
-  _cluster(tel, race, playerIndex, dt) {
+  _cluster(tel, race, playerIndex, dt, flag = 'green') {
     const c = this.ctx;
     const barW = LAYOUT.barW, barH = LAYOUT.barH;
     const barX = Math.round((this.uw - barW) / 2);
@@ -686,9 +686,13 @@ export class HUD {
     const rX = barX + 404;
     const rW = barW - (rX - barX) - 24;
     // DRS is disabled the moment the race is not green, so the pill must go dark
-    // under a yellow / SC / VSC even while the entitlement is still latched —
-    // an armed DRS pill under a safety car is a rules error on screen.
-    const racing = (race.flag ?? 'green') === 'green';
+    // under a yellow / SC / VSC even while the entitlement is still latched — an
+    // armed DRS pill under a safety car is a rules error on screen. It reads the
+    // RESOLVED flag passed in from `render()`, not `race.flag`: `frame.flag`
+    // overrides the session's own, the slot and the wash already honour it, and
+    // three pieces of the same overlay disagreeing about the flag is worse than
+    // any of them being wrong alone.
+    const racing = flag === 'green';
     const drsActive = !!tel.drs && racing;
     const drsAvail = !!tel.drsAvailable && racing;
     this._drsGlow = approach(this._drsGlow, drsActive ? 1 : 0, 12, dt);
@@ -1001,10 +1005,17 @@ export class HUD {
       this._text(temp, tx + 34, ty + 33, {
         size: 21, weight: 700, font: F_NUM, baseline: 'alphabetic', colour: C.text,
       });
+      // The degree mark is DRAWN, not set. At 13 px a condensed grotesque's `°`
+      // renders as a 2 px blob sitting near the x-height, which at 1080p is
+      // indistinguishable from a full stop — `85°` read as `85.`. A stroked ring
+      // at cap height is font-independent and unambiguous at any size.
       const degW = this._measure(temp, { size: 21, weight: 700, font: F_NUM });
-      this._text('°', tx + 35 + degW, ty + 33, {
-        size: 13, weight: 600, font: F_NUM, baseline: 'alphabetic', colour: C.faint,
-      });
+      const dcx = this._snap(tx + 37.5 + degW), dcy = this._snap(ty + 33 - 12.6);
+      c.beginPath();
+      c.arc(dcx, dcy, 2.4, 0, Math.PI * 2);
+      c.strokeStyle = hexA(C.slate, 0.72);
+      c.lineWidth = Math.max(this._dev(1), 1.3);
+      c.stroke();
     }
   }
 
@@ -1254,7 +1265,8 @@ export class HUD {
     };
     /** Circuit distance -> nearest index in the decimated point list. */
     const idxOf = (s) => {
-      const target = circuit.wrapS(s);
+      const L = circuit.length || 1;
+      const target = circuit.wrapS ? circuit.wrapS(s) : ((s % L) + L) % L;
       let lo = 0, hi = n - 1;
       while (lo < hi) {
         const m = (lo + hi) >> 1;
@@ -1439,11 +1451,15 @@ export class HUD {
 
     this._pumpEvents(race, dt);
 
+    // ONE resolved flag for the whole frame — the cluster, the slot and the wash
+    // must never disagree about what the race is doing.
+    const flag = frame.flag ?? race.flag ?? 'green';
+
     this._tower(L.inset, L.inset, race, playerIndex, dt);
     this._timing(this.uw - L.inset - L.timingW, L.inset, race, frame, dt);
     this._minimap(L.inset, this.uh - L.inset - L.mini, L.mini, frame.cars, playerIndex, race);
     this._tyres(this.uw - L.inset - L.tyreW, this.uh - L.inset - L.tyreH, tel, race);
-    this._cluster(tel, race, playerIndex, dt);
+    this._cluster(tel, race, playerIndex, dt, flag);
     this._slot(frame, race, dt);
 
     // Countdown / phase overlay.
@@ -1456,7 +1472,6 @@ export class HUD {
     }
 
     // Flag wash.
-    const flag = frame.flag ?? race.flag ?? 'green';
     if (flag && flag !== 'green') {
       const col = flag === 'yellow' || flag === 'double' ? C.yellow : flag === 'red' ? C.red : C.amber;
       const g = c.createLinearGradient(0, 0, 0, this.uh);

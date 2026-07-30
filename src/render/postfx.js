@@ -287,9 +287,23 @@ const RESOLVE_FRAG = /* glsl */ `
 // 5. Depth of field — thin-lens CoC, half-res golden-angle bokeh
 // ---------------------------------------------------------------------------
 
-const COC_FRAG = /* glsl */ `
-  uniform sampler2D tDiffuse;
-  uniform vec2  uTexel;       // full-res texel
+/**
+ * The circle-of-confusion model, shared by the CoC prepass and the composite.
+ *
+ * FAR-FIELD DEFOCUS IS ALWAYS ON; the thin lens is not.
+ *
+ * With the aperture shut (the onboard modes) a grandstand roof 400 m out and a
+ * city skyline behind it resolved as crisply as a wing endplate 6 m away, so
+ * aerial haze was carrying the whole depth cue on its own. uFarCoC gives the
+ * deep field a little defocus, ramped over uFarStart..uFarEnd, which is what a
+ * long-ish lens focused on the car actually does — and it costs nothing in the
+ * near field, where the CoC stays zero.
+ *
+ * uNearGuard is the cockpit fix: the halo hoop sits ~0.3 m from the lens, so
+ * with the focal plane at the rig's subject distance it was the softest thing
+ * in frame. Anything nearer than the guard is defined to be in focus.
+ */
+const COC_GLSL = /* glsl */ `
   uniform float uFocus;       // metres
   uniform float uFocal;       // metres
   uniform float uFStop;
@@ -299,33 +313,27 @@ const COC_FRAG = /* glsl */ `
   uniform float uFarStart;    // metres
   uniform float uFarEnd;      // metres
   uniform float uNearGuard;   // metres; nothing closer than this ever defocuses
-  varying vec2 vUv;
-  ${DEPTH_GLSL}
 
-  /**
-   * FAR-FIELD DEFOCUS IS ALWAYS ON; the thin lens is not.
-   *
-   * With the aperture shut (the onboard modes) a grandstand roof 400 m out and a
-   * city skyline behind it resolved as crisply as a wing endplate 6 m away, so
-   * aerial haze was carrying the whole depth cue on its own. uFarCoC gives the
-   * deep field a couple of pixels of defocus, ramped over uFarStart..uFarEnd,
-   * which is what a long-ish lens focused on the car actually does — and it costs
-   * nothing in the near field, where the CoC stays zero.
-   *
-   * uNearGuard is the cockpit fix: the halo hoop sits ~0.3 m from the lens, so
-   * with the focal plane at the rig's subject distance it was the softest thing
-   * in frame. Anything nearer than the guard is defined to be in focus.
-   */
-  float coc( float z ) {
+  float coc( float z, float pxPerUnit ) {
     if ( z < uNearGuard ) return 0.0;
     // Signed circle of confusion in pixels; negative = in front of focus.
     float s = uFocus;
     float c = ( uFocal * uFocal * ( z - s ) ) / ( z * uFStop * max( s - uFocal, 1e-4 ) );
-    float px = uThinLens * clamp( c / 0.024 * ( 1.0 / uTexel.y ) * 0.5, -uMaxCoC, uMaxCoC );
+    float px = uThinLens * clamp( c / 0.024 * pxPerUnit * 0.5, -uMaxCoC, uMaxCoC );
     float far = uFarCoC * smoothstep( uFarStart, uFarEnd, z );
     // Only ever deepens the FAR side; a near-field (negative) CoC is untouched.
     return ( px >= 0.0 ) ? min( max( px, far ), uMaxCoC ) : px;
   }
+`;
+
+const COC_FRAG = /* glsl */ `
+  uniform sampler2D tDiffuse;
+  uniform vec2  uTexel;       // full-res texel
+  varying vec2 vUv;
+  ${DEPTH_GLSL}
+  ${COC_GLSL}
+
+  float coc( float z ) { return coc( z, 1.0 / uTexel.y ); }
 
   void main() {
     // Downsample 2x2 while taking the most extreme CoC, which dilates the near
@@ -391,13 +399,32 @@ const DOF_COMPOSITE_FRAG = /* glsl */ `
   uniform sampler2D tDiffuse;   // full res sharp
   uniform sampler2D tBokeh;     // half res blurred (a = coc)
   uniform vec2  uTexel;
-  uniform float uMaxCoC;
   varying vec2 vUv;
+  ${DEPTH_GLSL}
+  ${COC_GLSL}
 
+  /**
+   * THE BLEND MASK IS THE PIXEL'S *OWN* CoC, NOT THE ONE IT SAMPLED.
+   *
+   * tBokeh is half res, so a bilinear fetch of its alpha mixes the CoC of a
+   * defocused background into every pixel within one half-res texel of it. Those
+   * pixels are in focus and were being cross-faded to the blurred buffer anyway
+   * — which is where the "pale circular blobs sitting on the tarmac, the same
+   * size everywhere regardless of depth" came from: a bokeh disc from a far
+   * pixel, upsampled onto sharp road. Recomputing the CoC at full res from the
+   * depth buffer costs one fetch and one polynomial and pins the mask to the
+   * geometry.
+   *
+   * The near field is the documented exception: an out-of-focus FOREGROUND must
+   * spill forward over things that are themselves sharp, so a negative sampled
+   * CoC still opens the mask.
+   */
   void main() {
     vec3 sharp = texture( tDiffuse, vUv ).rgb;
     vec4 blur = texture( tBokeh, vUv );
-    float radius = abs( blur.a ) * uMaxCoC;
+    float own = coc( linearDepth( vUv ), 1.0 / uTexel.y );
+    float sampled = blur.a * uMaxCoC;
+    float radius = ( sampled < -0.5 ) ? max( abs( sampled ), abs( own ) ) : abs( own );
     float m = smoothstep( 1.0, 3.0, radius );
     gl_FragColor = vec4( mix( sharp, blur.rgb, m ), 1.0 );
   }
@@ -540,6 +567,12 @@ const MOTION_BLUR_FRAG = /* glsl */ `
    * sweeping in front of it must still smear onto it, so only the near field
    * qualifies. At chase speed everything else within uEgoNear metres — barriers,
    * kerbs, tarmac — is doing 50-250 px/frame and scores zero.
+   *
+   * IT DELIBERATELY DOES NOT PROTECT THE WHEELS. Measured on 'chase', the tyre
+   * carries 64 px/frame of its own rotational velocity (the spin group is a
+   * separate node, so uPrevModelMatrix picks the spin up), so it fails the
+   * "slow" test and keeps its blur: the sidewall smears into a spun ring while
+   * the bodywork it is bolted to stays pin sharp. That contrast is the point.
    */
   float egoAt( vec2 uv, float z ) {
     float px = length( texture( tVelocity, uv ).xy * uResolution );
@@ -551,13 +584,31 @@ const MOTION_BLUR_FRAG = /* glsl */ `
   void main() {
     vec3 centre = texture( tDiffuse, vUv ).rgb;
     float zC = linearDepth( vUv );
-    float maxC = maxPxAt( zC );
 
-    // The subject is sharp by construction, whatever the camera spring is doing.
+    /*
+     * THE SUBJECT IS SHARP BY CONSTRUCTION.
+     *
+     * Everything below the early-out is graded by ego rather than gated on it,
+     * because the silhouette needs a soft handover: a hard test alone leaves a
+     * one-texel rim of full-strength smear all the way round the car.
+     *
+     * Three separate things were smearing a car whose own screen velocity is
+     * 0.5 px/frame, and the ego term has to kill all three:
+     *   1. the uRadialCentre zoom. It is a pure screen-space effect and knows
+     *      nothing about the velocity buffer, so it put 2.3 px on the diffuser.
+     *   2. the neighbour-max tile. The car sits in 32 px tiles that also hold
+     *      170 px/frame of tarmac, so vn handed every car pixel 27 px of the
+     *      ground's motion and the gather walked +/-13 px of it.
+     *   3. the McGuire centre weight, 1 / max(lenC, 1). With (1) inflating
+     *      lenC to 2.3 the centre tap's weight fell to 0.44 while each of the
+     *      12 near taps scored ~3 — i.e. the pixel was outvoted 36:0.44 by
+     *      samples 1 px away, which is a box blur by another name.
+     */
     float egoC = egoAt( vUv, zC );
     if ( egoC > 0.995 ) { gl_FragColor = vec4( centre, 1.0 ); return; }
+    float maxC = maxPxAt( zC ) * ( 1.0 - 0.96 * egoC );
 
-    vec2 rad = radialAt( vUv, zC );
+    vec2 rad = radialAt( vUv, zC ) * ( 1.0 - egoC );
     vec2 vn = clampVel( texture( tNeighbour, vUv ).xy * uScale, maxC ) + rad;
     float lenN = length( vn * uResolution );
 
@@ -1069,10 +1120,22 @@ export class PostFX {
       // `farField` runs even when the thin lens is off — see COC_FRAG. `coc` is
       // in full-res pixels at/after `end` metres; `nearGuard` forces anything
       // closer than that many metres to be in focus (the cockpit halo).
+      // THE FAR FIELD HAS TWO SETTINGS, AND WHICH ONE RUNS IS DECIDED BY THE
+      // THIN LENS. `dof.enabled` is true only for the photographic shots — the
+      // broadcast tower, the hero orbit, the wheel and front-wing details — and
+      // there a 2.6 px deep defocus starting at 55 m is exactly right: it is
+      // what turns a foreground catch fence into a grey veil.
+      //
+      // On the onboard cameras the same numbers were the "whole deep field is
+      // mush" finding: 2.6 px from 55 m left a 150 m grandstand crowd as colour
+      // noise with no individual figures. A chase cam is a short lens at a
+      // working f-stop and F1 24's background is essentially sharp, so the
+      // gameplay far field is 1.5 px and does not start until 120 m — enough to
+      // separate the skyline from the barriers, not enough to erase either.
       dof: {
         enabled: false, focus: 12, aperture: 0.0006, maxblur: 0.006, bokehScale: 1,
         nearGuard: 0.65,
-        farField: { enabled: true, coc: 2.6, start: 55, end: 420 },
+        farField: { enabled: true, coc: 1.5, start: 120, end: 460, heroCoc: 2.6, heroStart: 55 },
       },
       // THE SMEAR CEILING IS A FRACTION OF FRAME HEIGHT, GRADED BY DEPTH.
       //
@@ -1088,16 +1151,29 @@ export class PostFX {
       //     separately from the geometry term; see radialAt()).
       //   shutterTrim    postfx-side calibration on the shutter angle `engine.js`
       //     authors per camera mode (0.42 onboard -> 0.50 exposed).
+      //   egoVel/egoNear  the ego-subject test (see egoAt()): a pixel inside
+      //     egoNear metres whose OWN screen velocity is under egoVel px/frame is
+      //     the thing the camera is locked to and is exempted. Measured on
+      //     'chase': car bodywork 0.5-1.0 px, tyre 64 px, kerb 56, near tarmac
+      //     173. 4 px sits an order of magnitude clear of both sides.
       motionBlur: {
         enabled: true, strength: 0, maxStrength: 0.050,
-        shutter: 0.50, shutterTrim: 1.19,
+        // 0.30 (engine.js, onboard) x 1.00 = a 108-degree shutter. The trim was
+        // 1.19, i.e. 128 degrees, and every extra degree of it landed on the
+        // MID field: the near ground is pinned at its ceiling either way
+        // (173 px of raw velocity against a 30 px cap), so trimming the shutter
+        // hands back the barriers and the grandstand and costs nothing where
+        // the speed cue actually lives.
+        shutter: 0.50, shutterTrim: 1.00,
         // farFactor 0.18 still put ~9 px on a barrier 100 m away and ~6 px of
-        // radial zoom on a cumulus at 40 km; the deep field is where a frame
-        // gets read as "soft" rather than "fast", so it is 0.10 now and the
-        // grade reaches its far value at 90 m instead of 40.
-        maxPixelsFrac: 0.033, nearFactor: 1.0, farFactor: 0.10,
-        gradeNear: 4.0, gradeFar: 90.0,
-        radialMaxFrac: 0.012, radialFarFactor: 0.22,
+        // radial zoom on a cumulus at 40 km. The deep field is where a frame
+        // gets read as "soft" rather than "fast": at 333 km/h a 200 m object
+        // subtends sub-pixel motion over a 1/60 s shutter, so anything the
+        // grade leaves out there is pure loss. 0.05 past 60 m is 1.5 px.
+        maxPixelsFrac: 0.033, nearFactor: 1.0, farFactor: 0.05,
+        gradeNear: 4.0, gradeFar: 60.0,
+        radialMaxFrac: 0.012, radialFarFactor: 0.10,
+        egoVel: 4.0, egoNear: 14.0,
         maxPixels: 8,   // legacy absolute hint; see setShutter()
       },
       taa: { enabled: true, blend: 0.90, jitter: 1.0, clampScale: 1.25 },
@@ -1269,7 +1345,13 @@ export class PostFX {
     });
     this.dofCompMat = mat(DOF_COMPOSITE_FRAG, {
       tDiffuse: { value: null }, tBokeh: { value: this.bokehRT.texture },
+      tDepth: { value: this.depthTexture },
+      uNear: { value: 0.25 }, uFar: { value: 6000 },
       uTexel: { value: new THREE.Vector2(1 / w, 1 / h) }, uMaxCoC: { value: 16 },
+      uFocus: { value: 12 }, uFocal: { value: 0.045 }, uFStop: { value: 2.8 },
+      uThinLens: { value: 0 }, uFarCoC: { value: 1.5 },
+      uFarStart: { value: 120 }, uFarEnd: { value: 460 },
+      uNearGuard: { value: 0.65 },
     });
 
     this.tileMat = mat(TILE_MAX_FRAG, {
@@ -1294,6 +1376,13 @@ export class PostFX {
       uRadialMaxFrac: { value: 0.020 }, uRadialFarFactor: { value: 0.32 },
       uRadial: { value: 0 }, uRadialCentre: { value: new THREE.Vector2(0.5, 0.5) },
       uJitter: { value: 0 },
+      // THESE TWO WERE DECLARED IN THE SHADER AND NEVER DECLARED HERE, so the
+      // whole ego-subject branch ran with uEgoVel = uEgoNear = 0 and `egoAt`
+      // returned a hard zero for every pixel in the frame. The chase-locked car
+      // has been fully exposed to the tile dilation ever since the branch was
+      // written. A missing uniform is silent in three.js — it simply never gets
+      // uploaded — which is why the code read as correct and the frame did not.
+      uEgoVel: { value: 4.0 }, uEgoNear: { value: 14.0 },
     });
 
     this.bloomPreMat = mat(BLOOM_PREFILTER_FRAG, {
@@ -1451,6 +1540,8 @@ export class PostFX {
     m.uRadialMaxFrac.value = mb.radialMaxFrac ?? 0.020;
     m.uRadialFarFactor.value = mb.radialFarFactor ?? 0.32;
     m.uRadial.value = mb.enabled ? mb.strength : 0;
+    m.uEgoVel.value = Math.max(0.5, mb.egoVel ?? 4.0);
+    m.uEgoNear.value = Math.max(1.0, mb.egoNear ?? 14.0);
 
     // TAA.
     this.resolveMat.uniforms.uBlend.value =
@@ -1492,16 +1583,31 @@ export class PostFX {
     const ff = s.farField ?? {};
     const thin = !!(s.enabled && this._enabled.dof);
     const farOn = ff.enabled !== false && this._enabled.dof;
-    const farCoC = farOn ? Math.max(0, ff.coc ?? 2.6) : 0;
+    // The thin lens is engaged only by the photographic shots, so it doubles as
+    // the "this is a long lens wide open" flag the far field needs; the onboard
+    // cameras get the shallower gameplay pair. See the note on `settings.dof`.
+    const farCoC = farOn ? Math.max(0, (thin ? (ff.heroCoc ?? ff.coc) : ff.coc) ?? 1.5) : 0;
+    const farStart = (thin ? (ff.heroStart ?? ff.start) : ff.start) ?? 120;
 
     u.uFocus.value = Math.max(0.2, s.focus);
     u.uFocal.value = 0.012 / Math.tan(fov * 0.5);
     u.uFStop.value = THREE.MathUtils.clamp(0.0038 / Math.max(s.aperture, 1e-5), 1.0, 22);
     u.uThinLens.value = thin ? 1 : 0;
     u.uFarCoC.value = farCoC;
-    u.uFarStart.value = ff.start ?? 55;
-    u.uFarEnd.value = Math.max((ff.start ?? 55) + 1, ff.end ?? 420);
+    u.uFarStart.value = farStart;
+    u.uFarEnd.value = Math.max(farStart + 1, ff.end ?? 460);
     u.uNearGuard.value = Math.max(0, s.nearGuard ?? 0.65);
+
+    // The composite recomputes the CoC at full res, so it needs the same lens.
+    const d = this.dofCompMat.uniforms;
+    d.uFocus.value = u.uFocus.value;
+    d.uFocal.value = u.uFocal.value;
+    d.uFStop.value = u.uFStop.value;
+    d.uThinLens.value = u.uThinLens.value;
+    d.uFarCoC.value = farCoC;
+    d.uFarStart.value = farStart;
+    d.uFarEnd.value = u.uFarEnd.value;
+    d.uNearGuard.value = u.uNearGuard.value;
 
     // With the aperture shut the only thing in the buffer is the far-field term,
     // so the CoC range must shrink to it or the whole pass quantises to nothing.
@@ -1732,7 +1838,8 @@ export class PostFX {
     }
 
     const nearFar = (m) => { m.uniforms.uNear.value = cam.near; m.uniforms.uFar.value = cam.far; };
-    nearFar(this.resolveMat); nearFar(this.cocMat); nearFar(this.motionMat); nearFar(this.compositeMat);
+    nearFar(this.resolveMat); nearFar(this.cocMat); nearFar(this.motionMat);
+    nearFar(this.compositeMat); nearFar(this.dofCompMat);
 
     // --- 1. geometry prepass ------------------------------------------------
     this._renderGBuffer();

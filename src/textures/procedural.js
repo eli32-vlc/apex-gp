@@ -95,20 +95,6 @@ function fbmAt(p, x, y) {
   return sum * p.inv;
 }
 
-const _worPlan = new Map();
-/** Hoisted Worley feature points — same table `rng.js` would have built. */
-function worleyPlan(cells, seed) {
-  const k = cells * 1000003 + seed;
-  let pts = _worPlan.get(k);
-  if (!pts) {
-    const r = makeRng(seed);
-    pts = new Float32Array(cells * cells * 2);
-    for (let i = 0; i < pts.length; i++) pts[i] = r();
-    _worPlan.set(k, pts);
-  }
-  return pts;
-}
-
 // ---------------------------------------------------------------------------
 // Chip fields — Worley with a per-cell RADIUS and TONE
 // ---------------------------------------------------------------------------
@@ -169,23 +155,6 @@ function chipAt(pts, cells, x, y, out) {
 const _chipA = new Float32Array(2);
 const _chipB = new Float32Array(2);
 
-function worleyAt(pts, cells, x, y) {
-  const cx = Math.floor(x * cells), cy = Math.floor(y * cells);
-  let best = 1e9;
-  for (let dy = -1; dy <= 1; dy++) {
-    for (let dx = -1; dx <= 1; dx++) {
-      const gx = ((cx + dx) % cells + cells) % cells;
-      const gy = ((cy + dy) % cells + cells) % cells;
-      const i = (gy * cells + gx) * 2;
-      const px = (cx + dx + pts[i]) / cells;
-      const py = (cy + dy + pts[i + 1]) / cells;
-      const d = (px - x) * (px - x) + (py - y) * (py - y);
-      if (d < best) best = d;
-    }
-  }
-  return Math.min(1, Math.sqrt(best) * cells);
-}
-
 /** Called once by the engine after the renderer exists. */
 export function setTextureAnisotropy(a) {
   _anisotropy = a;
@@ -225,6 +194,14 @@ function dataTexture(bytes, size, colorSpace) {
 /** sRGB byte from a 0..1 linear-ish authoring value (we author perceptually). */
 const b = (v) => clamp(Math.round(v * 255), 0, 255);
 
+/** sRGB byte -> linear 0..1, the exact transfer the GPU applies on an sRGB texture. */
+const _srgbLut = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const c = i / 255;
+  _srgbLut[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+const srgbToLinear = (byte) => _srgbLut[byte];
+
 /**
  * Bakes one surface. `fn(u, v, out)` fills `out`:
  *   out.r/g/b  albedo 0..1 (perceptual/sRGB)
@@ -238,6 +215,7 @@ function bakeSurface(size, normalStrength, worldSize, fn) {
   const orm = new Uint8Array(size * size * 4);
   const height = new Float32Array(size * size);
   const out = { r: 0.5, g: 0.5, b: 0.5, h: 0.5, ao: 1, rough: 0.8, metal: 0 };
+  let mr = 0, mg = 0, mb = 0;
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
@@ -248,8 +226,15 @@ function bakeSurface(size, normalStrength, worldSize, fn) {
       albedo[i] = b(out.r); albedo[i + 1] = b(out.g); albedo[i + 2] = b(out.b); albedo[i + 3] = 255;
       orm[i] = b(out.ao); orm[i + 1] = b(out.rough); orm[i + 2] = b(out.metal); orm[i + 3] = 255;
       height[y * size + x] = out.h;
+      // Accumulate the LINEAR mean: the albedo texture is tagged sRGB, so the
+      // sampler hands the shader a decoded value and a stochastic-tiling blend
+      // has to re-centre around the mean in that same space.
+      mr += srgbToLinear(albedo[i]);
+      mg += srgbToLinear(albedo[i + 1]);
+      mb += srgbToLinear(albedo[i + 2]);
     }
   }
+  const inv = 1 / (size * size);
   return {
     map: dataTexture(albedo, size, THREE.SRGBColorSpace),
     normalMap: normalFromHeight(height, size, normalStrength),
@@ -257,6 +242,10 @@ function bakeSurface(size, normalStrength, worldSize, fn) {
     size,
     worldSize,
     normalScale: new THREE.Vector2(1, 1),
+    // Tile-average albedo, in the SAME (sRGB byte / 255) space the texture is
+    // stored in. A variance-preserving stochastic-tiling blend needs the mean
+    // it is re-centring around; measuring it here is exact and free.
+    meanColor: new THREE.Vector3(mr * inv, mg * inv, mb * inv),
     get aoMap() { return this.ormMap; },
     get roughnessMap() { return this.ormMap; },
     get metalnessMap() { return this.ormMap; },
@@ -322,6 +311,7 @@ export function cloneMaps(m) {
     size: m.size,
     worldSize: m.worldSize,
     normalScale: m.normalScale.clone(),
+    meanColor: (m.meanColor ?? new THREE.Vector3(0.5, 0.5, 0.5)).clone(),
     get aoMap() { return this.ormMap; },
     get roughnessMap() { return this.ormMap; },
     get metalnessMap() { return this.ormMap; },
@@ -337,22 +327,37 @@ export function cloneMaps(m) {
 /**
  * Race-surface asphalt. 4 m of world per tile.
  *
- * THREE THINGS ARE CALIBRATED HERE, NOT ART-DIRECTED — leave them alone unless
+ * FOUR THINGS ARE CALIBRATED HERE, NOT ART-DIRECTED — leave them alone unless
  * you have measured a real surface course.
  *
  * 1. AGGREGATE SIZE. `cells` counts chippings across the 4 m tile, so the chip
  *    pitch is `4 / (143 * coarse)`. The race surface asks for `coarse: 2.1`,
- *    which lands on 300 cells = 13 mm — an SMA 0/11 surface course. At the old
- *    48 cells a chip was 4 cm across: gravel, not asphalt, and countable from
- *    three metres away.
- * 2. AGGREGATE CONTRAST. A chip is a few percent lighter than the bitumen it
- *    is bedded in, not twice as light. Most of the read belongs to the normal
- *    map, so `agg` carries 0.055 of albedo and 0.62 of height.
- * 3. NORMAL STRENGTH (the `bakeSurface` argument). `normalFromHeight`'s Sobel
+ *    which lands on 300 cells = 13 mm — an SMA 0/11 surface course — with a
+ *    second, finer 8 mm layer at 485 cells. At the old 48 cells a chip was 4 cm
+ *    across: gravel, not asphalt, and countable from three metres away.
+ * 2. AGGREGATE CONTRAST IS BIMODAL, NOT A RAMP. Round 3 gave every chip the
+ *    same albedo `+0.055` over the bitumen, which is what a mip filter erases
+ *    first: three metres from the lens the tarmac had literally zero visible
+ *    structure and at TV range the only thing left was the Worley cell grid
+ *    beating against the texel grid — a diamond crosshatch. A surface course is
+ *    a GRADED MIX of dark basalt and light quartzite bedded in near-black
+ *    bitumen, so the per-chip albedo is drawn from a two-lobe distribution
+ *    (`chipTone`) spanning 0.07..0.29. That salt-and-pepper is most of what a
+ *    camera records, and unlike relief it survives minification: mip level n
+ *    averages a random subset of chips, so the variance falls as 1/N instead of
+ *    collapsing to a constant.
+ * 3. NO LOW-FREQUENCY CONTENT LIVES IN THE TILE. Anything below ~1/4 of the
+ *    tile is a 4 m blob that repeats, and a repeating blob is exactly what reads
+ *    as a tiling seam down a straight. Macro tone, patches, tar seams and the
+ *    racing line are all laid on in WORLD space by `track/circuit.js`; this
+ *    function bakes material, not story. `chipAt` (per-cell radius AND tone)
+ *    replaces `worleyAt` for the same reason — one feature point per cell at a
+ *    fixed radius is a spectral spike at the cell frequency.
+ * 4. NORMAL STRENGTH (the `bakeSurface` argument). `normalFromHeight`'s Sobel
  *    returns `8 * dh/dtexel` in height units, so a PHYSICAL slope needs
  *    `strength = H * size / (8 * worldSize)` where H is the metres of relief the
  *    0..1 height field spans. Surface texture depth here is ~4 mm, giving 0.128
- *    at 1024 px; 0.34 is a deliberate 2.6x exaggeration so the chips still read
+ *    at 1024 px; 0.30 is a deliberate 2.3x exaggeration so the chips still read
  *    under a flat sky. The old 1.6 was 12x physical, which is why every chip
  *    shaded like a boulder and the mid-distance boiled.
  *
@@ -362,31 +367,72 @@ export function cloneMaps(m) {
  */
 export function asphalt(o = {}) {
   const { size = 1024, wear = 0.45, coarse = 1 } = o;
-  const cells = Math.max(8, Math.round(143 * coarse));
-  const wStone = worleyPlan(cells, 11), wFine = worleyPlan(cells, 23);
-  const pGrit = fbmPlan({ freq: 160, octaves: 3, seed: 41 });
-  const pPatch = fbmPlan({ freq: 1, octaves: 3, seed: 5 });
-  const pLay = fbmPlan({ freq: 30, octaves: 2, seed: 67 });
+  const cells = Math.max(8, Math.round(143 * coarse));            // 13 mm
+  const cellsF = Math.max(10, Math.round(cells * 1.618));         // 8 mm, incommensurate
+  const pCoarse = chipPlan(cells, 11), pFine = chipPlan(cellsF, 29);
+  const pGrit = fbmPlan({ freq: 190, octaves: 3, seed: 41 });
+  const pLay = fbmPlan({ freq: 26, octaves: 2, seed: 67 });
+  const pBind = fbmPlan({ freq: 46, octaves: 3, seed: 91 });
+
+  // Two-lobe aggregate albedo. 44 % dark basalt / gabbro, 56 % light quartzite
+  // and granite — the split a graded 0/11 mix actually comes out of the plant.
+  const chipTone = (tn) => (tn < 0.44
+    ? 0.070 + tn * 0.150            // 0.070..0.136  basalt
+    : 0.150 + (tn - 0.44) * 0.250); // 0.150..0.290  quartzite
+
   return cached(o.key ?? `asphalt:${size}:${wear}:${coarse}`, () =>
-    bakeSurface(size, 0.34 * (size / 1024), 4, (u, v, t) => {
-      const stone = 1 - worleyAt(wStone, cells, u, v);
-      const fine = 1 - worleyAt(wFine, cells, (u * 2) % 1, (v * 2) % 1);
+    bakeSurface(size, 0.30 * (size / 1024), 4, (u, v, t) => {
+      chipAt(pCoarse, cells, u, v, _chipA);
+      const dC = _chipA[0], toneC = _chipA[1];
+      chipAt(pFine, cellsF, u, v, _chipB);
+      const dF = _chipB[0], toneF = _chipB[1];
+
       const grit = fbmAt(pGrit, u, v);
-      // Gentle large-scale value drift. At freq 3 this was a 1.3 m blob that
-      // tiled into a damp-looking mosaic; at freq 1 it is a 4 m tone gradient.
-      const patch = fbmAt(pPatch, u, v);
+      // Bitumen-rich vs stone-rich pockets — 9 cm scale, well above the chip
+      // pitch and well below the tile, so it adds body without adding a repeat.
+      const bind = fbmAt(pBind, u, v);
       // The screed leaves faint streaks ALONG the laying direction, which on the
       // race surface is the direction of travel (v in the circuit's road UV).
       const lay = fbmAt(pLay, u, v * 0.09);
 
-      const agg = clamp(stone * 0.72 + fine * 0.38, 0, 1);
-      let l = 0.092 + agg * 0.055 + grit * 0.032 + patch * 0.030 + (lay - 0.5) * 0.014;
-      l = lerp(l, l * 1.12, wear * smoothstep(0.42, 0.90, patch)); // sun-bleached drift
-      t.r = l * 1.02; t.g = l; t.b = l * 1.06;
+      // Chips are flat-topped with a hard shoulder, not cones: the roller irons
+      // the surface course, and the top face of a chip is a polished plane.
+      const topC = smoothstep(0.94, 0.42, dC);
+      const topF = smoothstep(0.97, 0.52, dF) * (1 - topC * 0.85);
 
-      t.h = agg * 0.62 + grit * 0.22 + patch * 0.10 + (lay - 0.5) * 0.06;
-      t.ao = 1 - (1 - stone) * 0.35;
-      t.rough = clamp(0.94 - agg * 0.16 - wear * 0.05 * patch, 0.55, 1);
+      // Mastic: near-black, glossy where it is bitumen-rich, dusty where it is
+      // filler-rich.
+      const matrix = 0.058 + bind * 0.030 + grit * 0.020;
+
+      let l = matrix;
+      let h = 0.06 + grit * 0.10 + bind * 0.08;
+      l = lerp(l, chipTone(toneF), topF);
+      h = lerp(h, 0.40 + toneF * 0.14, topF);
+      l = lerp(l, chipTone(toneC), topC);
+      h = lerp(h, 0.66 + toneC * 0.26, topC);
+
+      // Oxidised, sun-bleached wear lifts the exposed chip faces only — the
+      // voids stay black, which is why an old surface reads LIGHTER and
+      // GRAINIER at once instead of just paler.
+      l *= 1 + wear * 0.30 * Math.max(topC, topF);
+      l += (lay - 0.5) * 0.012;
+
+      // Quartzite runs warm, basalt runs cold-blue. Tie the hue to the value so
+      // the salt-and-pepper carries a little chroma too.
+      const warm = clamp((l - 0.075) * 4.2, 0, 1);
+      t.r = l * (0.980 + warm * 0.050);
+      t.g = l;
+      t.b = l * (1.090 - warm * 0.090);
+
+      t.h = clamp(h + (lay - 0.5) * 0.05, 0, 1);
+      // Voids between the chips are self-shadowing pits.
+      t.ao = 1 - (1 - Math.max(topC, topF * 0.7)) * 0.34;
+      // Polished chip faces are the only smooth thing on a dry track; the
+      // per-chip spread is what makes the surface sparkle instead of sheening.
+      t.rough = clamp(
+        0.985 - topC * (0.14 + toneC * 0.20) - topF * 0.10 - wear * 0.05 * topC,
+        0.52, 1,
+      );
       t.metal = 0;
     })
   );

@@ -377,7 +377,23 @@ export class Lighting {
     this._envDirty = true;
     this._envAge = 1e9;
     this.envRefreshInterval = opts.envRefreshInterval ?? 3.0;
-    this.environmentIntensity = opts.environmentIntensity ?? 1.0;
+    // THE SKY'S SHARE OF THE ILLUMINANCE. See the `sunBoost` block below: this
+    // number and that one are ONE decision, and round 4 moved only half of it.
+    //
+    // TWO FIELDS, ONE OWNER EACH. `baseEnvironmentIntensity` is the CALIBRATION
+    // — it pairs with `sunBoost` and nothing outside this file may write it.
+    // `environmentIntensity` is the LIVE value and `weather.js` scales it per
+    // preset. They were the same field, and `weather.setState()` (which the
+    // engine calls at boot, before the first frame) passed its preset's
+    // `envScale` — a RATIO, 1.00 for dry — straight into `setEnvironmentIntensity`
+    // as an absolute. Result: whatever this file calibrated was overwritten with
+    // 1.0 during init, every time, and the shadow rebalance below silently did
+    // not happen. Measured after the fix landed and before this one: `sunBoost`
+    // read back as 3.7 (applied) while `environmentIntensity` read back as 1.0
+    // (discarded) — half a change is worse than none, because it moves the key
+    // down without moving the sky up.
+    this.baseEnvironmentIntensity = opts.environmentIntensity ?? 2.15;
+    this.environmentIntensity = this.baseEnvironmentIntensity;
 
     // -- exposure ----------------------------------------------------------
     //
@@ -438,7 +454,37 @@ export class Lighting {
     // it actually sits. It also pulls the sky off the ceiling (peak cloud
     // 205 -> 166) because the meter closes down to pay for the key, so this is
     // a net REDUCTION in clipping risk, not an increase.
-    this.sunBoost = opts.sunBoost ?? 4.6;
+    //
+    // ROUND 4 INTEGRATION — 4.6 DID NOT LAND ON 3:1, IT LANDED ON 8.7:1.
+    //
+    // The intent above is right and the arithmetic behind it was never checked
+    // against the OTHER two round-4 changes that moved the same ratio in the
+    // same direction: the hemisphere fill was halved (0.11 -> 0.055 by day) and
+    // `_buildEnvGround` put a 13 %-albedo floor into the PMREM, which pulls the
+    // wide diffuse mip an up-facing normal reads DOWN as well. Three cuts to the
+    // sky, one boost to the sun, each argued on its own page. Measured live at
+    // `grid` after all three: direct 9.86, ambient 1.13 — 8.7:1, i.e. a 3.1-stop
+    // shadow, not the 2 stops this block set out to buy.
+    //
+    // What that looks like in the capture: the main grandstand's shadow across
+    // the run-off, the grass and the outside of the track photographs at sRGB 7
+    // against sunlit tarmac at 60. Not "a dark shadow" — a black hole with the
+    // crowd, the sponsor boards and the grass inside it. Isolated by A/B:
+    // `aoPass.enabled = false` moves it 7 -> 6, `fill.intensity * 4` moves it
+    // 7 -> 9, `environmentIntensity = 3` moves it 7 -> 50. It is the sky term
+    // and nothing else.
+    //
+    // Swept as a PAIR (the sunlit level has to stay put, or every other shot
+    // re-exposes), sunlit / shadowed tarmac in the graded `grid` frame:
+    //     env 1.00  sun 4.6    69 ->  8    8.6:1 sRGB   <- shipped in round 4
+    //     env 1.80  sun 3.4    81 -> 31    2.6:1
+    //     env 2.00  sun 3.8    83 -> 32    2.6:1
+    //     env 2.15  sun 3.7    -- chosen --
+    //     env 2.40  sun 4.2    87 -> 38    2.3:1
+    // 2.15 / 3.7 puts direct:ambient at 3.8:1 — 1.9 stops, the number the block
+    // above always meant — and leaves the key carrying two thirds of the
+    // illuminance, so a cast shadow still has plenty to bite on.
+    this.sunBoost = opts.sunBoost ?? 3.7;
 
     // -- aerial perspective -------------------------------------------------
     // 1.55 put ~75% haze on a 2 km hill at a low sun, which erased the sky's
@@ -960,6 +1006,17 @@ export class Lighting {
   setEnvironmentIntensity(v) {
     this.environmentIntensity = v;
     this.scene.environmentIntensity = v;
+  }
+
+  /**
+   * Weather's handle on the sky's share of the illuminance: a RATIO against the
+   * calibrated baseline, which is what `weather.js`'s per-preset `envScale`
+   * numbers (0.96 dry-ish .. 1.22 storm) have always meant. Use this rather
+   * than `setEnvironmentIntensity`, which takes an absolute and will therefore
+   * throw the sun/sky calibration away.
+   */
+  setEnvironmentScale(k) {
+    this.setEnvironmentIntensity(this.baseEnvironmentIntensity * k);
   }
 
   dispose() {

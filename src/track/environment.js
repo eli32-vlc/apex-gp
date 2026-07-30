@@ -89,6 +89,7 @@ const _v = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _v3 = new THREE.Vector3();
 const _qb = new THREE.Quaternion();
+const _q2 = new THREE.Quaternion();
 const _fa = new THREE.Vector3();
 const _fb = new THREE.Vector3();
 const _m = new THREE.Matrix4();
@@ -578,11 +579,104 @@ function boardTextures(key, opts = {}) {
       }
     }
 
+    /**
+     * PER-PANEL GROUND COLOUR — the MODE, not the mean.
+     *
+     * The mean of a sponsor panel is not its colour. A mid-value ground with
+     * large near-white type on it averages LIGHTER than the ground, which is
+     * precisely how a hoarding mips itself into a blank white slab and why the
+     * previous pass's far-field twin came out as a row of PASTELS (it measured
+     * the washed mean and then tried to reconstruct chroma from it, which is
+     * information that is no longer there). The MODE is the ground, because the
+     * ground is most of the panel's area, and it needs no reconstruction.
+     */
+    const dom = [];
+    for (let i = 0; i < bounds.length; i++) {
+      const [x0, x1] = bounds[i];
+      const sx = Math.max(0, Math.round(x0) + 2);
+      const sw = Math.max(1, Math.round(x1 - x0) - 4);
+      const d = ctx.getImageData(sx, 2, sw, height - 4).data;
+      const hist = new Map();
+      for (let p = 0; p < d.length; p += 4) {
+        const q = ((d[p] >> 3) << 10) | ((d[p + 1] >> 3) << 5) | (d[p + 2] >> 3);
+        hist.set(q, (hist.get(q) || 0) + 1);
+      }
+      let best = 0, bestN = -1, second = 0, secondN = -1;
+      for (const [q, v] of hist) {
+        if (v > bestN) { second = best; secondN = bestN; bestN = v; best = q; }
+        else if (v > secondN) { secondN = v; second = q; }
+      }
+      const meanOf = (bucket) => {
+        let r = 0, g = 0, b = 0, nn = 0;
+        for (let p = 0; p < d.length; p += 4) {
+          const q = ((d[p] >> 3) << 10) | ((d[p + 1] >> 3) << 5) | (d[p + 2] >> 3);
+          if (q !== bucket) continue;
+          r += d[p]; g += d[p + 1]; b += d[p + 2]; nn++;
+        }
+        return nn ? [r / nn, g / nn, b / nn] : [128, 128, 128];
+      };
+      let c0 = meanOf(best);
+      // A WHITE-GROUND BOARD IS STILL A BOARD. Some layouts are dark type on a
+      // white field; converging those on their ground gives the "big empty white
+      // slab right of centre" the review logged. When the ground is near-white,
+      // pull it toward the panel's SECOND colour — which is its type — because a
+      // white board with a big red wordmark on it does not photograph as paper.
+      const lum = (0.2126 * c0[0] + 0.7152 * c0[1] + 0.0722 * c0[2]) / 255;
+      if (lum > 0.74) {
+        const c1 = meanOf(second);
+        const t = clamp((lum - 0.74) / 0.20, 0, 1) * 0.55;
+        c0 = [lerp(c0[0], c1[0], t), lerp(c0[1], c1[1], t), lerp(c0[2], c1[2], t)];
+      }
+      dom.push(`rgb(${Math.round(c0[0])},${Math.round(c0[1])},${Math.round(c0[2])})`);
+    }
+
     const map = new THREE.CanvasTexture(cv);
     map.colorSpace = THREE.SRGBColorSpace;
     map.wrapS = THREE.RepeatWrapping;
     map.wrapT = THREE.ClampToEdgeWrapping;
     map.anisotropy = 16;
+
+    /**
+     * EXPLICIT MIP CHAIN. Box-filtering a sponsor panel is a one-way trip to its
+     * mean, and the mean is wrong (above). So the chain is authored: levels 0–2
+     * are the honest downsample, and from there each level is cross-faded into
+     * the flat ground colour, reaching it by level 5. A hoarding therefore goes
+     * type -> soft type on colour -> a solid saturated band, and can never
+     * average toward white at any distance or any anisotropy.
+     */
+    const levels = Math.floor(Math.log2(Math.max(W, height))) + 1;
+    const mips = [cv];
+    let src = cv;
+    for (let l = 1; l < levels; l++) {
+      const lw = Math.max(1, Math.floor(W / 2 ** l));
+      const lh = Math.max(1, Math.floor(height / 2 ** l));
+      const outc = document.createElement('canvas');
+      outc.width = lw; outc.height = lh;
+      const oc = outc.getContext('2d');
+      oc.imageSmoothingEnabled = true;
+      oc.imageSmoothingQuality = 'high';
+      // Halve the PREVIOUS LEVEL, not a parallel pure chain. One chain instead
+      // of three is the difference between 12 MB and 35 MB of retained canvas
+      // per atlas, and five atlases of the latter is enough to lose the WebGL
+      // context on a 1600x900 capture.
+      oc.drawImage(src, 0, 0, lw, lh);
+      const a = clamp((l - 2) / 2.2, 0, 1);
+      if (a > 0) {
+        // The ground colours are drawn as rectangles at this level's own scale,
+        // so no full-size flat twin ever exists.
+        oc.globalAlpha = a;
+        for (let i = 0; i < bounds.length; i++) {
+          const x0 = (bounds[i][0] / W) * lw, x1 = (bounds[i][1] / W) * lw;
+          oc.fillStyle = dom[i];
+          oc.fillRect(Math.floor(x0), 0, Math.ceil(x1 - x0) + 1, lh);
+        }
+        oc.globalAlpha = 1;
+      }
+      mips.push(outc);
+      src = outc;
+    }
+    map.mipmaps = mips;
+    map.generateMipmaps = false;
     map.needsUpdate = true;
 
     // --- the far-field twin -------------------------------------------------
@@ -590,22 +684,9 @@ function boardTextures(key, opts = {}) {
     const tv = document.createElement('canvas');
     tv.width = TW; tv.height = 4;
     const tctx = tv.getContext('2d');
-    const col = new THREE.Color();
-    const hsl = { h: 0, s: 0, l: 0 };
     for (let i = 0; i < bounds.length; i++) {
       const [x0, x1] = bounds[i];
-      const sx = Math.max(0, Math.round(x0) + 2);
-      const sw = Math.max(1, Math.round(x1 - x0) - 4);
-      const d = ctx.getImageData(sx, 2, sw, height - 4).data;
-      let r = 0, g = 0, b = 0;
-      for (let p = 0; p < d.length; p += 4) { r += d[p]; g += d[p + 1]; b += d[p + 2]; }
-      const npx = d.length / 4;
-      col.setRGB(r / npx / 255, g / npx / 255, b / npx / 255, THREE.SRGBColorSpace);
-      col.getHSL(hsl);
-      // Type drags the mean toward white; put the chroma back and cap the value
-      // so no board can ever be the brightest thing in an establishing shot.
-      col.setHSL(hsl.h, Math.min(0.62, hsl.s * 1.55 + 0.05), Math.min(0.62, hsl.l * 0.90));
-      tctx.fillStyle = `#${col.getHexString(THREE.SRGBColorSpace)}`;
+      tctx.fillStyle = dom[i];
       tctx.fillRect(Math.round((x0 / W) * TW), 0, Math.ceil(((x1 - x0) / W) * TW) + 1, 4);
     }
     const tint = new THREE.CanvasTexture(tv);
@@ -617,7 +698,7 @@ function boardTextures(key, opts = {}) {
     tint.magFilter = THREE.LinearFilter;
     tint.needsUpdate = true;
 
-    return { map, tint, texels: W };
+    return { map, tint, texels: W, panelTexels: W / panels };
   });
 }
 
@@ -635,15 +716,27 @@ function boardMaterial(matKey, texKey, opts, extra = {}) {
     });
     m.onBeforeCompile = (shader) => {
       shader.uniforms.uBoardTint = { value: b.tint };
-      shader.uniforms.uBoardTexels = { value: b.texels };
+      shader.uniforms.uBoardPanels = { value: opts.panels ?? 8 };
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform sampler2D uBoardTint;\nuniform float uBoardTexels;')
+        .replace('#include <common>', '#include <common>\nuniform sampler2D uBoardTint;\nuniform float uBoardPanels;')
         .replace('#include <map_fragment>', /* glsl */`
           #include <map_fragment>
           {
-            // Texels of the board covered by one screen pixel, along u.
-            float apexDens = length( vec2( dFdx( vMapUv.x ), dFdy( vMapUv.x ) ) ) * uBoardTexels;
-            float apexFar = smoothstep( 2.5, 9.0, apexDens );
+            /**
+             * THE LOD QUANTITY IS SCREEN PIXELS PER PANEL, not texels per pixel.
+             *
+             * The previous ramp (2.5 -> 9.0 texels/px on an 11 520-texel strip)
+             * put a board fully flat at 3 cm per pixel, i.e. from about 80 m --
+             * and half flat at 20 m. That is what turned the pit-wall boards in
+             * the grid frame and the whole ribbon in wide into pastel bands. A
+             * 768 texel panel at 9 texels/px is still 85 screen pixels wide: the
+             * wordmark is perfectly legible there and must not be touched.
+             * Measured against the rendered frames, a sponsor panel reads down
+             * to ~45 px and is gone by ~20 px, so that is the ramp.
+             */
+            float apexPx = 1.0 / max( 1e-6,
+              length( vec2( dFdx( vMapUv.x ), dFdy( vMapUv.x ) ) ) * uBoardPanels );
+            float apexFar = 1.0 - smoothstep( 20.0, 62.0, apexPx );
             vec4 apexTint = texture2D( uBoardTint, vec2( vMapUv.x, 0.5 ) );
             diffuseColor.rgb = mix( diffuseColor.rgb, apexTint.rgb, apexFar );
           }`);
@@ -1678,7 +1771,7 @@ const SKIN_TONES = [0xc59a74, 0x9a6a45, 0xe0b491, 0x74492c, 0xb07f55];
  * 3 walking, 4 arms-folded/leaning, 5 kneeling at the wheel. Each is one extra
  * ~430-triangle instanced draw, and every placement site now picks from a set.
  */
-const FIGURE_POSES = 6;
+const FIGURE_POSES = 9;
 function figureGeometry(pose) {
   return assets.geometry(`env/figure-${pose}`, () => {
     const k = new Kit(1.1);
@@ -1719,9 +1812,29 @@ function figureGeometry(pose) {
       // 5 — kneeling at the wheel: one knee down, torso upright, hands forward.
       { ankle: [0.075, 0.10], knee: [0.30, -0.16], hip: [0.60, 0.10], sh: [1.16, 0.02],
         elbow: [0.96, 0.24], wrist: [0.86, 0.50], foot: 0.035, split: [0.0, -0.30] },
+      /**
+       * 6–8 exist because the review counted TWO silhouettes copy-pasted down
+       * the whole pit lane. `armY` offsets each arm's elbow and wrist
+       * independently, which is what makes an ASYMMETRIC pose possible at all —
+       * every chain above drives both arms off one pair of joints, so a figure
+       * could only ever be bilaterally symmetric.
+       */
+      // 6 — stood with hands on hips, feet apart, weight back.
+      { ankle: [0.075, 0.02], knee: [0.49, -0.02], hip: [0.92, -0.04], sh: [1.50, 0.04],
+        elbow: [1.20, -0.14], wrist: [0.99, 0.02], foot: 0.035, lean: 0.05,
+        armSplit: [-0.05, -0.05] },
+      // 7 — talking on the radio: one arm up to the ear, the other hanging.
+      { ankle: [0.075, 0.02], knee: [0.49, 0.03], hip: [0.92, 0.00], sh: [1.50, -0.02],
+        elbow: [1.19, 0.06], wrist: [0.95, 0.10], foot: 0.035,
+        armY: [0, 0.38], armSplit: [0.02, -0.14] },
+      // 8 — carrying: torso pitched forward, both arms low and out in front.
+      { ankle: [0.075, -0.12], knee: [0.47, -0.02], hip: [0.88, 0.06], sh: [1.42, 0.20],
+        elbow: [1.14, 0.36], wrist: [0.99, 0.52], foot: 0.035,
+        split: [0.16, -0.14] },
     ][pose];
     const split = J.split ?? [0, 0];
     const armSplit = J.armSplit ?? [0, 0];
+    const armY = J.armY ?? [0, 0];
     for (let li = 0; li < 2; li++) {
       const sx = li ? 1 : -1;
       const lx = sx * 0.115;
@@ -1749,8 +1862,9 @@ function figureGeometry(pose) {
       const sx = ai ? 1 : -1;
       const ax = sx * 0.225;
       const dz = armSplit[ai];
-      const elb = [J.elbow[0], J.elbow[1] + dz];
-      const wri = [J.wrist[0], J.wrist[1] + dz * 1.25];
+      const dy = armY[ai];
+      const elb = [J.elbow[0] + dy * 0.55, J.elbow[1] + dz];
+      const wri = [J.wrist[0] + dy, J.wrist[1] + dz * 1.25];
       limb(ax, J.sh, elb, 0.054, 0.047, 0xe6e6e6, MKIT);
       limb(ax, elb, wri, 0.047, 0.042, 0xdadada, MKIT);
       const gy = wri[0] + (wri[0] - elb[0]) * 0.20;
@@ -2313,6 +2427,27 @@ varying vec4 vBlend;`)
   float gv = smoothstep( 0.22, 0.72, vBlend.x );
   vec3 gcol = texture2D( uGravelMap, vMapUv * ${K} ).rgb;
   gcol *= 0.90 + 0.34 * texture2D( uGravelMap, vMapUv * 0.29 ).g;
+  /**
+   * THE GRAVEL TRAP HAS TO SURVIVE ITS OWN MIP CHAIN.
+   *
+   * At 1.5 m worldSize the aggregate is gone by ~40 m and the trap renders as
+   * the flat untextured beige band the world critic logged against wide. The
+   * cure is structure at a wavelength the mip chain cannot reach: 25 m tonal
+   * blotches (wet/dry, raked/unraked) and drag ruts. Both are the same texture
+   * sampled at a tiny uv scale, so they are MAGNIFIED, never minified, and read
+   * identically at 10 m and at 300 m.
+   *
+   * Ruts run OUTWARD from the track, i.e. along lateral, i.e. along u — hence
+   * the 30:1 anisotropic scale.
+   */
+  float gBlotch = texture2D( uGravelMap, vMapUv * vec2( 0.155, 0.135 ) ).r;
+  float gRut = texture2D( uGravelMap, vMapUv * vec2( 0.14, 2.10 ) ).g;
+  float gDrag = texture2D( uGravelMap, vMapUv * vec2( 0.10, 5.30 ) ).b;
+  gcol *= 0.70 + 0.62 * gBlotch;
+  gcol *= 0.74 + 0.54 * gRut;
+  // Ploughed ruts: where a car has been through, the rake has turned the wet
+  // sub-layer up and it is a good two stops darker than the raked surface.
+  gcol *= mix( 1.0, 0.58, smoothstep( 0.62, 0.90, gDrag ) );
   diffuseColor.rgb = mix( diffuseColor.rgb, gcol, gv );
   float pv = vBlend.y * ( 1.0 - gv ) * 0.88;
   vec3 paint = mix( uPaintA, uPaintB, vBlend.z );
@@ -2668,9 +2803,33 @@ varying vec4 vBlend;`)
             float apexBolt = abs( fract( vMapUv.x * 1.25 ) - 0.5 ) * 2.0;
             float apexRow = abs( fract( vMapUv.y * 0.539 - 0.30 ) - 0.5 ) * 2.0;
             diffuseColor.rgb *= mix( 1.0, 0.74,
-              smoothstep( 0.86, 1.0, apexBolt ) * smoothstep( 0.80, 1.0, apexRow ) );`);
+              smoothstep( 0.86, 1.0, apexBolt ) * smoothstep( 0.80, 1.0, apexRow ) );
+            /**
+             * DIRT AND AGE. The review's last minor: "one flat grey tone, no
+             * dents, no dirt streaks, no colour variation". A galvanised W-beam
+             * run is anything but uniform — rain sheets off the beam onto the
+             * footing, so the bottom 300 mm is permanently soiled, and every
+             * panel weathers at its own rate because they are replaced piecemeal
+             * after contact. Both are cheap here: vMapUv.y is metres * 3.2 from
+             * the ground and vMapUv.x is metres * 1.6 along the run, so a
+             * per-panel hash and a height ramp are two lines.
+             */
+            float apexPnl = floor( vMapUv.x / 6.4 );
+            float apexAge = fract( sin( apexPnl * 12.9898 ) * 43758.5453 );
+            diffuseColor.rgb *= 0.88 + 0.20 * apexAge;
+            float apexSoil = 1.0 - smoothstep( 0.35, 1.35, vMapUv.y );
+            float apexStreak = 0.55 + 0.45 * fract( sin( floor( vMapUv.x * 3.1 ) * 78.233 ) * 43758.5453 );
+            diffuseColor.rgb = mix( diffuseColor.rgb,
+              diffuseColor.rgb * vec3( 0.62, 0.58, 0.52 ), apexSoil * 0.80 * apexStreak );
+            // Rust bleed off the through-bolts on the older panels.
+            // Rare and low-key: at 0.72/0.42 this read as an orange dashed line
+            // down the whole run in the wide frame, because a bolt line repeats
+            // every 0.8 m and a quarter of the panels qualified.
+            float apexRust = smoothstep( 0.90, 1.0, apexAge )
+              * smoothstep( 0.72, 1.0, apexBolt ) * ( 1.0 - smoothstep( 1.4, 2.8, vMapUv.y ) );
+            diffuseColor.rgb = mix( diffuseColor.rgb, vec3( 0.26, 0.16, 0.10 ), apexRust * 0.26 );`);
       };
-      m.customProgramCacheKey = () => 'apex-armco-joints';
+      m.customProgramCacheKey = () => 'apex-armco-joints-weather';
       return m;
     });
     // ADVERTISING BAND. HOARD_H metres tall, panels of HOARD_H * 4 metres, so
@@ -2692,6 +2851,31 @@ varying vec4 vBlend;`)
         ctx.fillRect(0, h * 0.46, w, 9);                                        // mid rail
         ctx.fillStyle = 'rgba(48,54,60,0.35)';
         ctx.fillRect(16, 0, 4, h);
+        /**
+         * From an elevated shot OUTSIDE a corner this sheet is a continuous
+         * band across the bottom third of frame, and a single flat grey is
+         * exactly the "bare grey concrete band" logged against `wide`. A real
+         * backing sheet is a bolted composite: panel joints, weather staining
+         * down every stiffener and rust bleed off the fixings.
+         */
+        const r = makeRng(hashSeed('hoard-back', 5));
+        ctx.fillStyle = 'rgba(30,34,39,0.55)';
+        ctx.fillRect(0, 0, 2, h);                                               // panel joint
+        for (let i = 0; i < 26; i++) {                                          // weather streaks
+          const x = r() * w;
+          ctx.fillStyle = `rgba(${44 + r() * 40 | 0},${48 + r() * 38 | 0},${52 + r() * 36 | 0},${0.06 + r() * 0.16})`;
+          ctx.fillRect(x, r() * h * 0.5, 1 + r() * 3, h * (0.4 + r() * 0.6));
+        }
+        for (let i = 0; i < 7; i++) {                                           // rust off the fixings
+          const y = 8 + r() * (h - 30);
+          const g2 = ctx.createLinearGradient(0, y, 0, y + 26);
+          g2.addColorStop(0, 'rgba(122,74,42,0.42)');
+          g2.addColorStop(1, 'rgba(122,74,42,0)');
+          ctx.fillStyle = g2;
+          ctx.fillRect(7 + r() * 12, y, 5, 26);
+        }
+        ctx.fillStyle = 'rgba(255,255,255,0.10)';
+        ctx.fillRect(0, h * 0.46 - 3, w, 3);                                    // rail highlight
       }, { wrapT: THREE.RepeatWrapping });
       // uv.x spans 1.0 per HOARD_REPEAT (38.4 m); a stiffener every 1.2 m.
       t.repeat.set(HOARD_REPEAT / 1.2, 1);
@@ -2906,8 +3090,14 @@ varying vec4 vBlend;`)
             if (sArc % FENCE_POST_SPACING < c.step) posts.push({ p: row.p, sm: c.samples[row.i], side });
             // Armco line posts on a 2 m pitch — one InstancedMesh, and the only
             // thing in the run that gives the ribbon a rhythm at ground level.
+            // `gate` marks the marshal opening every ~34 m: a real run is broken
+            // by access gates on heavier end posts, and the review's last minor
+            // is precisely that the run had no break and no variation in it.
             if (row.type !== WALL && sArc % 2.0 < c.step) {
-              rails.push({ p: row.p, sm: c.samples[row.i], side });
+              rails.push({
+                p: row.p, sm: c.samples[row.i], side, k: row.i,
+                gate: (row.i * c.step) % 34 < c.step,
+              });
             }
             /**
              * TECPRO PITCH. `sArc % 1.04 < c.step` looked like a 1.04 m pitch
@@ -2978,19 +3168,45 @@ varying vec4 vBlend;`)
     const mat = assets.material('env/railpost', () => new THREE.MeshStandardMaterial({
       color: 0x9aa0a6, vertexColors: true, roughness: 0.72, metalness: 0.85, envMapIntensity: 0.55,
     }));
-    const inst = new THREE.InstancedMesh(geo, mat, Math.max(1, list.length));
-    inst.castShadow = true; inst.receiveShadow = true;
-    for (let i = 0; i < list.length; i++) {
-      const o = list[i];
-      this._faceTrack(o.sm, o.side, _q);
-      _v.copy(o.p).addScaledVector(o.sm.right, o.side * 0.155);
-      _m.compose(_v, _q, _one);
-      inst.setMatrixAt(i, _m);
-    }
-    inst.count = list.length;
-    inst.instanceMatrix.needsUpdate = true;
-    inst.name = 'BarrierPosts';
-    return inst;
+    // Marshal-opening end post: a doubled-up section with a hinge stile and a
+    // yellow/black hazard collar, standing 0.4 m proud of the line posts.
+    const gateGeo = assets.geometry('env/railgate', () => new Kit(0.8)
+      .box(0.190, 1.62, 0.110, { y: 0.81, colour: 0x767c82 })
+      .box(0.075, 1.54, 0.110, { y: 0.79, z: -0.095, colour: 0x5a6066 })
+      .box(0.150, 0.260, 0.130, { y: 0.74, z: 0.090, colour: 0x9299a0 })
+      .box(0.205, 0.170, 0.145, { y: 1.34, colour: 0xd8b02a })
+      .box(0.205, 0.085, 0.150, { y: 1.42, colour: 0x24262a })
+      .box(0.100, 0.100, 0.520, { y: 1.02, z: 0.300, colour: 0x878d93 })    // hinge arm
+      .build());
+    const group = new THREE.Group();
+    group.name = 'BarrierPosts';
+    const line = list.filter((o) => !o.gate);
+    const gates = list.filter((o) => o.gate);
+    const rng = makeRng(hashSeed('railpost'));
+    const emit = (src, g, name) => {
+      if (!src.length) return;
+      const inst = new THREE.InstancedMesh(g, mat, src.length);
+      inst.castShadow = true; inst.receiveShadow = true;
+      for (let i = 0; i < src.length; i++) {
+        const o = src[i];
+        this._faceTrack(o.sm, o.side, _q);
+        // POST SPACING IS NOT A MODULO. The run was laid on an exact 2.000 m
+        // pitch with an identical post at every station, which is what the
+        // review saw. A real run is set out by eye off a tape: the pitch walks
+        // by a few percent and every post is a degree or two out of plumb.
+        _qb.copy(_q).multiply(_q2.setFromAxisAngle(UP, (rng() - 0.5) * 0.06));
+        _v.copy(o.p).addScaledVector(o.sm.right, o.side * (0.155 + (rng() - 0.5) * 0.035))
+          .addScaledVector(o.sm.tangent, (rng() - 0.5) * 0.14);
+        _m.compose(_v, _qb, _one);
+        inst.setMatrixAt(i, _m);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      inst.name = name;
+      group.add(inst);
+    };
+    emit(line, geo, 'BarrierPosts');
+    emit(gates, gateGeo, 'BarrierGates');
+    return group;
   }
 
   /**
@@ -3104,11 +3320,15 @@ varying vec4 vBlend;`)
       // bleached by its own amount. Colour runs in blocks of ~6 m, which is how
       // a real installation is delivered and stacked.
       // A polyethylene element that has stood in the sun for three seasons is
-      // nothing like the colour it was moulded in. These were still reading as
-      // the most saturated objects in an otherwise desaturated frame, so take
-      // another 22 % of chroma out and let each block bleach by its own amount.
-      _col.setHex(Math.floor(o.k / 6) % 2 ? 0x94494a : 0x3c5480);
-      _col.offsetHSL(0, -0.06 * rng(), (rng() - 0.5) * 0.07);
+      // nothing like the colour it was moulded in — but the previous pass took
+      // TWO bites out of the chroma and landed on 0x94494a / 0x3c5480, which is
+      // a muddy brick and a slate. That is the "bare grey concrete band" the
+      // world critic logged against `wide`: from outside a corner the TecPro run
+      // is the only colour in the foreground and it had none left. Back to a
+      // credible weathered red/blue, still a long way off the moulding colour,
+      // with per-block bleaching doing the desaturation instead of a constant.
+      _col.setHex(Math.floor(o.k / 6) % 2 ? 0xba3f42 : 0x2b5ba6);
+      _col.offsetHSL(0, -0.16 * rng(), (rng() - 0.5) * 0.09);
       tecCol[i * 3] = _col.r; tecCol[i * 3 + 1] = _col.g; tecCol[i * 3 + 2] = _col.b;
     }
     geo.setAttribute('aTec', new THREE.InstancedBufferAttribute(tecCol, 3));
@@ -3127,7 +3347,14 @@ varying vec4 vBlend;`)
 
     const geo = assets.geometry('env/tyrestack', () => {
       const k = new Kit(1.2);
-      for (let i = 0; i < 4; i++) k.cyl(0.36, 0.24, 12, { y: 0.13 + i * 0.25, colour: i % 2 ? 0x2c2c2e : 0x232326 });
+      // ALTERNATING RADIUS. Four equal cylinders butted together silhouette as
+      // one smooth drum, which is exactly what the staged bundles read as in the
+      // first wide capture. A real stack scallops, because a tyre is fattest at
+      // the shoulder and waisted at the bead.
+      for (let i = 0; i < 4; i++) {
+        k.cyl(0.365, 0.155, 12, { y: 0.09 + i * 0.25, colour: i % 2 ? 0x2c2c2e : 0x232326 });
+        k.cyl(0.315, 0.105, 12, { y: 0.215 + i * 0.25, colour: 0x18191c });
+      }
       return k.build();
     });
     const mat = assets.material('env/tyrewall', () => new THREE.MeshStandardMaterial({
@@ -3139,7 +3366,12 @@ varying vec4 vBlend;`)
       color: 0xffffff, vertexColors: true, roughness: 0.7, metalness: 0.0, envMapIntensity: 0.8,
     }));
 
-    const stacks = [], belts = [];
+    const stacks = [], belts = [], beltCols = [];
+    const beltRng = makeRng(hashSeed('tyrebelt'));
+    // Real tyre-wall facings are colour-coded conveyor belt, laid in runs — the
+    // blue and red the world critic remembers from r2 (they were TecPro then,
+    // but this is where that colour actually belongs on a circuit).
+    const BELT = [0xd8dbd6, 0x2f63b0, 0xc23a3c, 0xd8dbd6, 0x2f63b0];
     for (const side of [-1, 1]) {
       for (let i = 0; i < n; i++) {
         const ix = this._ci(i, side);
@@ -3165,6 +3397,9 @@ varying vec4 vBlend;`)
           _v.copy(p).addScaledVector(sm.right, -side * 0.44).addScaledVector(sm.tangent, along);
           _m.compose(_v, _q, _one);
           belts.push(_m.clone());
+          _col.setHex(BELT[Math.floor(i / 5) % BELT.length], THREE.SRGBColorSpace);
+          _col.offsetHSL(0, -0.10 * beltRng(), (beltRng() - 0.5) * 0.06);
+          beltCols.push(_col.r, _col.g, _col.b);
         }
       }
     }
@@ -3182,6 +3417,95 @@ varying vec4 vBlend;`)
       inst.castShadow = inst.receiveShadow = true;
       belts.forEach((m, i) => inst.setMatrixAt(i, m));
       inst.instanceMatrix.needsUpdate = true;
+      // `instanceColor`, not a custom attribute: the belt geometry's only vertex
+      // colour is the near-white belt itself, so a straight multiply is exactly
+      // the tint and needs no shader patch.
+      inst.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(beltCols), 3);
+      inst.instanceColor.needsUpdate = true;
+      group.add(inst);
+    }
+    group.add(this._stagedTyres(geo, mat));
+    return group;
+  }
+
+  /**
+   * STAGED TYRE BUNDLES — the foreground furniture the `wide` frame lost.
+   *
+   * Every circuit keeps spare bundles racked up behind the barrier next to a
+   * marshal opening: three or four stacks, belted, colour-coded, sitting on the
+   * verge with the service road behind them. They matter here because an
+   * elevated shot from OUTSIDE a corner sees the back of the barrier and
+   * nothing else — the tyre wall proper is on the racing side, hidden behind
+   * its own advertising band — and that is exactly the "flat beige strip and a
+   * bare grey concrete band" the review logged. This puts the colour, the human
+   * scale and the barrier rhythm back where the camera can actually see it.
+   */
+  _stagedTyres(geo, mat) {
+    const c = this.circuit;
+    const group = new THREE.Group();
+    group.name = 'StagedTyres';
+    const rng = makeRng(hashSeed('staged-tyres'));
+    // A staged bundle is BANDED, not billboarded: the colour is a strap wrapped
+    // round the stack, so it reads as a bundle of tyres from every angle. The
+    // first version put the tyre-wall's flat facing panel out here and it read
+    // as a poster propped up in the grass.
+    const bandGeo = assets.geometry('env/tyreband', () => new Kit(1.0)
+      .cyl(0.378, 0.145, 12, { y: 0.585, colour: 0xffffff })
+      .build());
+    const bandMat = assets.material('env/tyrebandMat', () => new THREE.MeshStandardMaterial({
+      color: 0xffffff, vertexColors: true, roughness: 0.78, metalness: 0.0, envMapIntensity: 0.55,
+    }));
+    const BELT = [0x2a568f, 0x9e3335, 0xb9bcb8, 0xb3872a];
+    const stacks = [], belts = [], cols = [];
+    const PITCH = 88;                                     // metres between clumps
+    for (const side of [-1, 1]) {
+      for (let s = 0; s < c.length; s += PITCH) {
+        const sj = c.wrapS(s + (side > 0 ? PITCH * 0.5 : 0) + (rng() - 0.5) * 22);
+        const i = c.sampleIndex(sj);
+        const ix = this._ci(i, side);
+        if (this.corr.skip[ix] || this.corr.type[ix] === WALL) continue;
+        const sm = c.samples[i];
+        const q = this._faceTrack(sm, side, new THREE.Quaternion());
+        const cell = Math.floor(rng() * BELT.length);
+        const rows = 2, per = 3 + Math.floor(rng() * 3);
+        for (let r = 0; r < rows; r++) {
+          for (let k = 0; k < per; k++) {
+            const lat = side * (this.corr.barrier[ix] + 1.05 + r * 0.78);
+            const along = (k - (per - 1) / 2) * 0.78 + (rng() - 0.5) * 0.06;
+            _v.copy(sm.position).addScaledVector(sm.right, lat)
+              .addScaledVector(sm.tangent, along + r * 0.34);
+            _v.y = this._vergeY(i, side, lat);
+            _qb.copy(q).multiply(_q.setFromAxisAngle(UP, (rng() - 0.5) * 0.10));
+            _m.compose(_v, _qb, _one);
+            stacks.push(_m.clone());
+            // The strap sits at whatever height it was thrown on at, not on one
+            // dead-level line across the clump.
+            _v.y += (rng() - 0.5) * 0.30;
+            _m.compose(_v, _qb, _one);
+            belts.push(_m.clone());
+            _col.setHex(BELT[(cell + k + r) % BELT.length], THREE.SRGBColorSpace);
+            _col.offsetHSL(0, -0.14 * rng(), (rng() - 0.5) * 0.07);
+            cols.push(_col.r, _col.g, _col.b);
+          }
+        }
+      }
+    }
+    if (stacks.length) {
+      const inst = new THREE.InstancedMesh(geo, mat, stacks.length);
+      inst.castShadow = inst.receiveShadow = true;
+      inst.name = 'StagedTyreStacks';
+      stacks.forEach((m, i) => inst.setMatrixAt(i, m));
+      inst.instanceMatrix.needsUpdate = true;
+      group.add(inst);
+    }
+    if (belts.length) {
+      const inst = new THREE.InstancedMesh(bandGeo, bandMat, belts.length);
+      inst.castShadow = inst.receiveShadow = true;
+      inst.name = 'StagedTyreBands';
+      belts.forEach((m, i) => inst.setMatrixAt(i, m));
+      inst.instanceMatrix.needsUpdate = true;
+      inst.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cols), 3);
+      inst.instanceColor.needsUpdate = true;
       group.add(inst);
     }
     return group;
@@ -3321,15 +3645,23 @@ varying vec4 vBlend;`)
       const m = new THREE.MeshStandardMaterial({
         ...mapsToMaterial(concreteMaps),
         vertexColors: true,
-        color: 0xffffff, roughness: 1, metalness: 0, envMapIntensity: 0.75,
+        color: 0xffffff, roughness: 1, metalness: 0, envMapIntensity: 1.05,
         emissive: 0xffffff, emissiveIntensity: 1.0,
       });
       m.onBeforeCompile = (shader) => {
         shader.fragmentShader = shader.fragmentShader
+          // 0.115 was calibrated against the pre-`49acf27` key light. That commit
+          // took the sun to 16.0 and pulled the ambient down to match, which left
+          // the main-straight stand — the single biggest object in the `grid`
+          // frame — rendering as a black slab with confetti in it (measured: the
+          // concrete columns came back at sRGB 8–20 against a 140 apron). The
+          // bounce is now 0.30 of the surface's own albedo, which puts a shaded
+          // riser at ~0.17 scene-referred: two and a half stops under the sunlit
+          // apron, and still three stops under the 1.25 bloom threshold.
           .replace('#include <emissivemap_fragment>', /* glsl */`
             #include <emissivemap_fragment>
-            totalEmissiveRadiance = diffuseColor.rgb * vec3( 0.115, 0.116, 0.121 )
-                                  + vec3( 0.0085, 0.0090, 0.0102 );`);
+            totalEmissiveRadiance = diffuseColor.rgb * vec3( 0.380, 0.384, 0.401 )
+                                  + vec3( 0.0230, 0.0242, 0.0272 );`);
       };
       m.customProgramCacheKey = () => 'apex-stand-bounce';
       return m;
@@ -4143,15 +4475,30 @@ varying vec4 vBlend;`)
         this._person(_v3, this._faceTrack(smj, -1, new THREE.Quaternion()),
           rngG() < 0.30 ? kit : _col.set(team.primary).getHex(), pose, (rngG() - 0.5) * 2.4, 1, fill);
       };
+      /**
+       * EVERY BOX WAS THE SAME BOX. The old block placed five crew at five fixed
+       * offsets with five fixed poses, twenty times down the lane — which is
+       * literally the review's "two silhouettes copy-pasted across the whole pit
+       * lane, all facing the same way". Poses are now drawn from a weighted bag
+       * per figure, the offsets carry a metre of scatter, and the headcount
+       * itself varies, so no two boxes silhouette alike.
+       */
+      const BAG = [1, 1, 5, 5, 0, 4, 6, 7, 8, 3];
+      const pick = () => BAG[Math.floor(rngG() * BAG.length)];
       // Crew inside the bay carry the strip-light fill (see `aFill`).
-      for (let j = 0; j < 3; j++) place((j - 1) * 3.4 + (rngG() - 0.5) * 2, outer - 3.0 - rngG() * 3.4, rngG() < 0.5 ? 0 : 1, 0.19);
-      place(-2.6, inner - 3.2, 1);
-      place(2.6, inner - 3.2, 1);
-      place(-2.6, inner - 6.6, 1);
-      place(2.6, inner - 6.6, 1);
-      place(0.4, inner - 8.6, 2);
-      place(-7.0, outer + 4.2, 0);
-      place(7.4, outer + 5.4, 0);
+      for (let j = 0; j < 3; j++) {
+        place((j - 1) * 3.4 + (rngG() - 0.5) * 2, outer - 3.0 - rngG() * 3.4,
+          [0, 4, 6, 8, 3][Math.floor(rngG() * 5)], 0.19);
+      }
+      // Gun/wheel crew around the box: two axles, a jack man, plus loose bodies.
+      for (const dS of [-2.6, 2.6, -2.6, 2.6]) {
+        place(dS + (rngG() - 0.5) * 1.5,
+          (rngG() < 0.5 ? inner - 3.2 : inner - 6.6) + (rngG() - 0.5) * 1.4, pick());
+      }
+      place(0.4 + (rngG() - 0.5) * 1.6, inner - 8.6 + (rngG() - 0.5) * 1.2, rngG() < 0.55 ? 2 : 7);
+      place(-7.0 + (rngG() - 0.5) * 2.4, outer + 4.2 + (rngG() - 0.5) * 2.0, pick());
+      place(7.4 + (rngG() - 0.5) * 2.4, outer + 5.4 + (rngG() - 0.5) * 2.0, pick());
+      if (rngG() < 0.6) place((rngG() - 0.5) * 12, outer + 2.0 + rngG() * 3.0, pick());
     }
     garages.instanceMatrix.needsUpdate = true;
     interiors.instanceMatrix.needsUpdate = true;
@@ -4243,11 +4590,79 @@ varying vec4 vBlend;`)
     const kitMat = assets.material('env/pitkit', () => new THREE.MeshStandardMaterial({
       color: 0xffffff, vertexColors: true, roughness: 0.88, metalness: 0.05, envMapIntensity: 0.65,
     }));
+    // Tyre blankets: `aMask` marks the blanket band, `aBlanket` is the compound
+    // colour for that set — the same split the TecPro run uses, and for the same
+    // reason (instanceColor would dye the carcass and the rack too).
+    const blanketMat = assets.material('env/pitblanket', () => {
+      const m = new THREE.MeshStandardMaterial({
+        color: 0xffffff, vertexColors: true, roughness: 0.85, metalness: 0.02, envMapIntensity: 0.6,
+      });
+      m.onBeforeCompile = (shader) => {
+        shader.vertexShader = shader.vertexShader
+          .replace('#include <common>', '#include <common>\nattribute vec3 aBlanket;\nattribute float aMask;')
+          .replace('#include <color_vertex>',
+            '#include <color_vertex>\nvColor.xyz *= mix( vec3( 1.0 ), aBlanket, aMask );');
+      };
+      m.customProgramCacheKey = () => 'apex-pit-blanket';
+      return m;
+    });
 
-    const stackM = [], trolleyM = [];
+    /**
+     * PIT-BOX FURNITURE. The review: "no equipment, no tyre sets, no wheel guns"
+     * — the boxes were painted markings on bare tarmac. A box that is about to
+     * take a car has the four sets stood on end behind it in their blankets, a
+     * gun laid at each corner and the jack trolley on the garage side.
+     */
+    const blanketGeo = assets.geometry('env/tyreblanket', () => {
+      const k = new Kit(0.8);
+      // Four tyres on end, leant against each other, in coloured blankets.
+      for (let i = 0; i < 4; i++) {
+        k.cyl(0.36, 0.30, 12, {
+          x: (i - 1.5) * 0.34, y: 0.37, z: 0.02 * i,
+          rx: Math.PI / 2, rz: 0.05 * (i % 2 ? 1 : -1),
+          colour: i % 2 ? 0x2b2d31 : 0x232529,
+        });
+        k.cyl(0.365, 0.10, 12, {
+          x: (i - 1.5) * 0.34, y: 0.37, z: 0.02 * i,
+          rx: Math.PI / 2, rz: 0.05 * (i % 2 ? 1 : -1),
+          colour: 0xd8dbdf, mask: 1,
+        });
+      }
+      k.box(1.62, 0.07, 0.42, { y: 0.045, colour: 0x8d9298 });      // the rack
+      return k.build();
+    });
+    const gunGeo = assets.geometry('env/wheelgun', () => new Kit(0.8)
+      .box(0.16, 0.17, 0.42, { y: 0.10, colour: 0xcf4a1e })
+      .cyl(0.045, 0.30, 8, { y: 0.10, z: 0.32, rx: Math.PI / 2, colour: 0x6e747a })
+      .box(0.09, 0.10, 0.10, { y: 0.05, z: -0.24, colour: 0x2a2d31 })
+      .cyl(0.02, 1.10, 6, { y: 0.02, z: -0.80, rx: Math.PI / 2, colour: 0x1c1e21 })
+      .build());
+
+    const stackM = [], trolleyM = [], blanketM = [], gunM = [];
     const rng = this.rng;
     for (let i = 0; i < nBoxes; i++) {
       const s = boxS(i);
+      // Tyre sets stood behind the box, guns laid at the wheel positions.
+      for (let j = 0; j < 3; j++) {
+        const smj = c.sampleAt(s + (j - 1) * 2.3 + (rng() - 0.5) * 0.5);
+        const lat = inner - 7.7 - rng() * 0.5;
+        _v.copy(smj.position).addScaledVector(smj.right, lat);
+        _v.y = pitY(smj, lat) + 0.02;
+        this._alongTrack(smj, _q);
+        _q.multiply(_qb.setFromAxisAngle(UP, (rng() - 0.5) * 0.26));
+        _m.compose(_v, _q, _one);
+        blanketM.push(_m.clone());
+      }
+      for (const [dS, dL] of [[-1.7, -1.5], [-1.7, 1.5], [1.9, -1.5], [1.9, 1.5]]) {
+        const smj = c.sampleAt(s + dS + (rng() - 0.5) * 0.6);
+        const lat = inner - 4.8 + dL + (rng() - 0.5) * 0.5;
+        _v.copy(smj.position).addScaledVector(smj.right, lat);
+        _v.y = pitY(smj, lat) + 0.02;
+        this._alongTrack(smj, _q);
+        _q.multiply(_qb.setFromAxisAngle(UP, (rng() - 0.5) * 1.9));
+        _m.compose(_v, _q, _one);
+        gunM.push(_m.clone());
+      }
       for (let j = 0; j < 6; j++) {
         // Four sets on the apron, two more inside the bay behind the car.
         const inBay = j >= 4;
@@ -4279,6 +4694,24 @@ varying vec4 vBlend;`)
     trolleyM.forEach((m, i) => trolleys.setMatrixAt(i, m));
     trolleys.instanceMatrix.needsUpdate = true;
     group.add(stacks, trolleys);
+    // Blanket colour is per SET, so a box reads as four sets of one compound.
+    const blankets = new THREE.InstancedMesh(blanketGeo, blanketMat, blanketM.length);
+    blankets.castShadow = blankets.receiveShadow = true;
+    const bc = new Float32Array(blanketM.length * 3);
+    const bRng = makeRng(hashSeed('pit-blankets'));
+    const COMPOUND = [0xc0392b, 0xd8c33a, 0xdadde0];
+    blanketM.forEach((m, i) => {
+      blankets.setMatrixAt(i, m);
+      _col.setHex(COMPOUND[Math.floor(bRng() * COMPOUND.length)], THREE.SRGBColorSpace);
+      bc[i * 3] = _col.r; bc[i * 3 + 1] = _col.g; bc[i * 3 + 2] = _col.b;
+    });
+    blankets.instanceMatrix.needsUpdate = true;
+    blankets.geometry.setAttribute('aBlanket', new THREE.InstancedBufferAttribute(bc, 3));
+    const guns = new THREE.InstancedMesh(gunGeo, kitMat, gunM.length);
+    guns.castShadow = guns.receiveShadow = true;
+    gunM.forEach((m, i) => guns.setMatrixAt(i, m));
+    guns.instanceMatrix.needsUpdate = true;
+    group.add(blankets, guns);
     return group;
   }
 
@@ -4623,7 +5056,8 @@ varying vec4 vBlend;`)
       for (let j = 0; j < 3; j++) {
         const off = new THREE.Vector3((j - 1) * 1.25 + (rngM() - 0.5) * 0.6, 0, 0.95 + rngM() * 0.5)
           .applyQuaternion(q).add(_v);
-        this._person(off, q, j === 1 ? 0xd9531e : 0xe8681f, j === 2 ? 2 : 0, (rngM() - 0.5) * 1.6);
+        this._person(off, q, j === 1 ? 0xd9531e : 0xe8681f,
+          [2, 0, 4, 6, 7][j === 2 ? 0 : 1 + Math.floor(rngM() * 4)], (rngM() - 0.5) * 1.6);
       }
     }
     const inst = new THREE.InstancedMesh(postGeo, mat, mats.length);
@@ -5000,10 +5434,19 @@ varying vec4 vBlend;`)
         const roll = rng();
         const foot = roll < 0.14;
         const beyond = !foot && roll > 0.90;
+        // SEAM CARDS. The review measured the grass/tarmac boundary as "a single
+        // hard pixel line with no grass overhang". The apron edge is a real
+        // straight line — it is sawn concrete — so the cure is not to bend it but
+        // to break its SILHOUETTE: a band of short blades straddling it, half on
+        // the asphalt, so the eye reads an overgrown edge instead of a drawn one.
+        const seam = !foot && !beyond && roll > 0.72;
         let lat, tall;
         if (foot) {
           lat = side * (barrier - 0.55 - rng() * 0.9);
           tall = true;
+        } else if (seam) {
+          lat = side * (inner + (rng() - 0.58) * 0.80);
+          tall = false;
         } else if (beyond) {
           lat = side * (vergeOuter + Math.pow(rng(), 1.7) * 20);
           tall = rng() < 0.35;
@@ -5018,7 +5461,7 @@ varying vec4 vBlend;`)
         _v.addScaledVector(sm.tangent, (rng() - 0.5) * c.step * 2.4);
         _v.y = (beyond ? this.terrainHeightAt(_v.x, _v.z) : this._vergeY(i, side, lat)) - 0.045;
         _q.setFromAxisAngle(UP, rng() * Math.PI * 2);
-        const sc = (tall ? 0.95 : 0.66) + rng() * (tall ? 0.75 : 0.78);
+        const sc = (tall ? 0.95 : (seam ? 0.52 : 0.66)) + rng() * (tall ? 0.75 : 0.78);
         _m.compose(_v, _q, _v2.set(sc, sc * (tall ? 1.30 : 0.82) * (0.78 + rng() * 0.50), sc));
         mats.push(_m.clone());
         // Window into the blade atlas: ~1/6 of it, mirrored half the time.

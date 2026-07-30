@@ -94,7 +94,8 @@ import { assets } from '../core/assets.js';
  *  cloud*        the sky's cumulus/stratus deck
  *  skyDim        multiplier on sky.uIntensity — a thick deck is a dark sky
  *  sunScale      multiplier on the key light
- *  envScale      scene.environmentIntensity
+ *  envScale      MULTIPLIER on lighting.baseEnvironmentIntensity (the IBL's
+ *                share of the illuminance) — a ratio, never an absolute
  *  fogScale      multiplier on lighting.aerialStrength — SEE THE NOTE BELOW
  *  mist          0..1 ground mist banks + how ground-hugging the haze is
  *  ev            exposure trim in stops (fed through sky.exposureCompensation)
@@ -2133,7 +2134,12 @@ export class Weather {
       // Same formula lighting.syncToSky() uses, scaled — lighting reads the
       // ratio back as `_weatherScale`, so the night floodlights survive.
       lighting.sun.intensity = (0.35 + 3.6 * sunI) * p.sunScale;
-      lighting.setEnvironmentIntensity(p.envScale);
+      // `envScale` is a RATIO (1.00 dry, 1.22 storm), not an absolute. It used
+      // to go through `setEnvironmentIntensity`, which takes an absolute — so
+      // `setState('dry')` at boot overwrote `lighting`'s calibrated sky/sun
+      // split with a flat 1.0 and the shadows went black. See the two-field note
+      // on `baseEnvironmentIntensity` in lighting.js.
+      lighting.setEnvironmentScale(p.envScale);
       /**
        * EXPOSURE TRIM, in stops.
        *

@@ -98,10 +98,18 @@ const RW_HALF_SPAN = 0.520;
  * which is the read. `DRS_HINGE`, the endplate outline, the swan necks and the
  * louvre bank were all moved with it — they are one assembly, and moving the
  * plane alone is what turns a two-element wing back into a biplane.
+ *
+ * RAISED A FURTHER 20 mm AND LENGTHENED 38 mm this round, because in the `tv`
+ * profile the plane still sat level with the airbox crown rather than over it and
+ * the chord read short against a 1.04 m span. At 0.812 / 0.368 the trailing edge
+ * closes at (y 0.914, z 2.454) and the flap's at y 1.027 — 32 mm proud of the
+ * airbox — with the aspect ratio down from 3.2:1 to 2.8:1, which is where a real
+ * rear wing sits. `DRS_HINGE`, the endplate top edge, the actuator fairing and the
+ * swan necks all moved with it; they are one assembly.
  */
-const RW_MAIN_Y = 0.792;
+const RW_MAIN_Y = 0.812;
 /** Main-plane root chord. Paired with RW_MAIN_Y; see DRS_HINGE. */
-const RW_CHORD = 0.330;
+const RW_CHORD = 0.368;
 
 /**
  * Geometry budget per detail level. `high` is the player's car (~55 k tris),
@@ -159,6 +167,50 @@ function bodySection(count, o) {
 
 const STATION_KEYS = ['z', 'x', 'hw', 'yTop', 'yBot', 'nTop', 'nBot', 'waist', 'openHW', 'openDepth'];
 
+/**
+ * SEAL A LOFT'S END CAPS — every capped loft on this car was an OPEN TUBE.
+ *
+ * `core/assets.js#loft({caps:true})` fan-caps the first and last rings, but both
+ * fans are wound the wrong way round. Take the first ring, which is
+ * counter-clockwise in (x, y) with the rows running +Z: a cap triangle is
+ * `(centre, p_c, p_c+1)`, whose normal is `(p_c - centre) x (p_c+1 - p_c)`. At
+ * the top of the ring that is `(0,+hh,0) x (-1,0,0)` = **+Z** — i.e. the front
+ * cap faces BACKWARDS, into the body. The last ring is capped with the opposite
+ * sign and comes out facing -Z, into the body from the other end. Both are
+ * therefore back-face culled from outside, and every `caps: true` part on the
+ * car — nose tip, floor leading edge, wing tips, blade ends, the underbody
+ * closeout — has been a tube open at both ends.
+ *
+ * MEASURED, before the fix (`tools/_chray.mjs --shot front --px 799,515`): a ray
+ * down the nose centreline passed through the tip's end face at z -3.180, then
+ * through the underbody closeout's front face at z -1.646, and terminated on
+ * `body:carbonMatte` at car-local (0.005, 0.051, +0.010) with normal (0, 1, 0) —
+ * **the top surface of the floor**, a sky-facing satin panel, seen from a head-on
+ * camera through the front of the car. That is the "pale light-grey block under
+ * the nose tip" that has been logged in three consecutive rounds. It was never a
+ * material assignment: it was the inside of the car.
+ *
+ * `loft` is owned by `core/assets.js`, so the flip is applied here on the way
+ * out. Only the last `2 * cols` triangles are caps; the side-wall winding (which
+ * is correct, and verified in-frame: the nose top deck rays back n = +Y) is left
+ * alone. Call BEFORE `computeVertexNormals`.
+ */
+function sealCaps(g, cols) {
+  const idx = g.getIndex();
+  if (!idx) return g;
+  const a = idx.array;
+  for (let i = a.length - cols * 6; i < a.length; i += 3) {
+    const t = a[i + 1]; a[i + 1] = a[i + 2]; a[i + 2] = t;
+  }
+  idx.needsUpdate = true;
+  return g;
+}
+
+/** `loft` with both end caps wound outward. See `sealCaps`. */
+function loftSolid(sections, o = {}) {
+  return sealCaps(loft(sections, { ...o, caps: true }), sections[0].length);
+}
+
 /** Linearly interpolate a station list at an arbitrary z (used for shutlines). */
 function stationAt(list, z) {
   let i = 0;
@@ -200,7 +252,13 @@ function shutline(stations, z, ring, { halfLen = 0.008, grow = 0.004 } = {}) {
 function bodyUV(g) {
   const uv = g.getAttribute('uv');
   const pos = g.getAttribute('position');
-  for (let i = 0; i < uv.count; i++) uv.setXY(i, bodyU(pos.getZ(i)), uv.getX(i));
+  // CLAMPED. The nose tip is at z = -3.180 but `livery.BODY_Z0` is -3.00, so
+  // `bodyU` goes NEGATIVE over the front 180 mm and the livery texture (wrapping)
+  // sampled u ~0.97 there — the tail of the car — painting a stray band of the
+  // rear livery across the blunt tip face that `sealCaps` has just made visible.
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, THREE.MathUtils.clamp(bodyU(pos.getZ(i)), 0.0004, 0.9996), uv.getX(i));
+  }
   uv.needsUpdate = true;
   return g;
 }
@@ -213,7 +271,7 @@ function bodyUV(g) {
 function bodyLoft(stations, ring, { caps = true, reverse = false, tile = null } = {}) {
   const sections = stations.map((s) => bodySection(ring, s));
   if (reverse) sections.reverse();
-  const g = loft(sections, { closed: true, caps });
+  const g = caps ? loftSolid(sections, { closed: true }) : loft(sections, { closed: true, caps: false });
   g.computeVertexNormals();
   if (tile) loftUV(g, sections, tile[0], tile[1]);
   return g;
@@ -347,7 +405,7 @@ function buildWingGeometry(stations, o = {}) {
       return new THREE.Vector3(st.x - uy * sr, st.y + uy * cr, st.zLE + uz);
     });
   });
-  const g = loft(sections, { closed: true, caps: true });
+  const g = loftSolid(sections, { closed: true });
   g.computeVertexNormals();
   loftUV(g, sections, tile[0], tile[1]);
   return g;
@@ -404,7 +462,7 @@ function bladeGeometry(path, thickness, tile = WEAVE.carbonMatte) {
       new THREE.Vector3(p.x + nx * half, p.y0, p.z + nz * half),
     ];
   });
-  const g = loft(sections, { closed: true, caps: true });
+  const g = loftSolid(sections, { closed: true });
   g.computeVertexNormals();
   loftUV(g, sections, tile[0], tile[1]);
   return g;
@@ -419,7 +477,7 @@ function verticalLoft(rows, tile = WEAVE.carbonMatte) {
   const sections = rows.map((row) =>
     row.ring.map((p) => new THREE.Vector3(p.x, row.y, p.z))
   );
-  const g = loft(sections, { closed: true, caps: true });
+  const g = loftSolid(sections, { closed: true });
   g.computeVertexNormals();
   loftUV(g, sections, tile[0], tile[1]);
   return g;
@@ -563,11 +621,14 @@ function buildNoseChamfer(D) {
     const path = [];
     for (let k = 0; k <= steps; k++) {
       const t = k / steps;
-      const z = -3.166 + t * 1.286;
+      const z = -3.178 + t * 1.298;
       const st = stationAt(NOSE, z);
       const y = (st.yTop + st.yBot) * 0.5;
-      // Fade both ends so the rib does not terminate in a step.
-      const fade = Math.sin(Math.min(1, t / 0.06) * Math.PI * 0.5)
+      // Fade the REAR end only. The forward end used to fade in from zero over the
+      // first 77 mm, which is exactly the length of the blunt tip — so the one
+      // place the chamfer has to read, head-on, was the one place the rib was not
+      // there. It now starts at 78% depth on the tip's own end face.
+      const fade = Math.sin(Math.min(1, 0.55 + t / 0.05) * Math.PI * 0.5)
         * Math.sin(Math.min(1, (1 - t) / 0.22) * Math.PI * 0.5);
       path.push({
         x: side * (st.hw + 0.003), z,
@@ -868,7 +929,7 @@ function buildFloor(D) {
     }
     return pts;
   });
-  const g = loft(sections, { closed: true, caps: true });
+  const g = loftSolid(sections, { closed: true });
   // Flat part: project UVs from XZ, in metres, so the weave does not smear.
   const uv = g.getAttribute('uv');
   const pos = g.getAttribute('position');
@@ -1001,7 +1062,7 @@ function buildRearEnd(D) {
   ];
   for (const s of stations) rows.push(bodySection(D.extras ? 16 : 10, { ...s, nTop: 3.0, nBot: 3.0 }));
   {
-    const g = loft(rows, { closed: true, caps: true });
+    const g = loftSolid(rows, { closed: true });
     g.computeVertexNormals();
     parts.push(loftUV(g, rows, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1]));
   }
@@ -1310,10 +1371,10 @@ function buildRearWing(D) {
   // the wing's top edge and it is in every trackside and chase frame. Without it
   // the main plane is a bare extrusion from tip to tip.
   matte.push(bodyLoft([
-    { z: 2.152, hw: 0.024, yBot: 0.792, yTop: 0.828, nTop: 2.8, nBot: 2.8 },
-    { z: 2.240, hw: 0.050, yBot: 0.812, yTop: 0.880, nTop: 3.6, nBot: 3.4 },
-    { z: 2.340, hw: 0.048, yBot: 0.838, yTop: 0.902, nTop: 3.6, nBot: 3.4 },
-    { z: 2.418, hw: 0.022, yBot: 0.866, yTop: 0.904, nTop: 2.8, nBot: 2.8 },
+    { z: 2.166, hw: 0.024, yBot: 0.812, yTop: 0.848, nTop: 2.8, nBot: 2.8 },
+    { z: 2.256, hw: 0.050, yBot: 0.832, yTop: 0.902, nTop: 3.6, nBot: 3.4 },
+    { z: 2.360, hw: 0.048, yBot: 0.860, yTop: 0.926, nTop: 3.6, nBot: 3.4 },
+    { z: 2.442, hw: 0.022, yBot: 0.890, yTop: 0.930, nTop: 2.8, nBot: 2.8 },
   ], D.extras ? 14 : 8, { tile: WEAVE.carbonMatte }));
 
   // BEAM WING — two elements, in two spans, either side of the crash structure.
@@ -1350,9 +1411,9 @@ function buildRearWing(D) {
   // ~25 mm over the DRS flap's trailing edge (0.968), so the plate reads as a
   // wrapper for the wing rather than a signboard beside it.
   const outline = [
-    [2.010, 0.300], [2.330, 0.318], [2.520, 0.352], [2.556, 0.500],
-    [2.560, 0.646], [2.556, 0.796], [2.540, 0.926], [2.500, 1.010],
-    [2.360, 1.030], [2.160, 0.994], [2.040, 0.866], [2.006, 0.640],
+    [2.010, 0.300], [2.330, 0.318], [2.520, 0.352], [2.560, 0.500],
+    [2.566, 0.646], [2.562, 0.812], [2.546, 0.950], [2.506, 1.036],
+    [2.360, 1.056], [2.160, 1.018], [2.040, 0.880], [2.006, 0.646],
     [1.998, 0.470],
   ];
   for (const side of [-1, 1]) {
@@ -1388,7 +1449,7 @@ function buildRearWing(D) {
       for (let i = 0; i < 6; i++) {
         const l = new THREE.BoxGeometry(0.030, 0.014, 0.120);
         l.rotateX(0.42);
-        l.translate(side * (hs + 0.028), 0.700 + i * 0.058, 2.474 - i * 0.012);
+        l.translate(side * (hs + 0.028), 0.716 + i * 0.058, 2.478 - i * 0.012);
         matte.push(matteUV(l));
       }
       // Lower vertical strake on the inboard face, under the beam wing.
@@ -1404,7 +1465,7 @@ function buildRearWing(D) {
   // Swan-neck pylons: they hang the main plane from above, off the crash structure.
   for (const side of [-1, 1]) {
     const p = plateGeometry([
-      [2.250, 0.470], [2.330, 0.470], [2.250, 0.732], [2.150, 0.822], [2.120, 0.814], [2.190, 0.692],
+      [2.250, 0.470], [2.330, 0.470], [2.250, 0.752], [2.150, 0.842], [2.120, 0.834], [2.190, 0.712],
     ], 0.026, { curveSegments: 2 });
     p.translate(side * 0.098, 0, 0);
     matte.push(matteUV(p));
@@ -1578,7 +1639,7 @@ function buildCockpit(D) {
     rimSections.push(pts);
   }
   {
-    const g = loft(rimSections, { closed: true, caps: true });
+    const g = loftSolid(rimSections, { closed: true });
     g.computeVertexNormals();
     carbon.push(loftUV(g, rimSections, WEAVE.carbonMatte[0], WEAVE.carbonMatte[1]));
   }
@@ -1595,7 +1656,7 @@ function buildCockpit(D) {
     }));
   }
   {
-    const g = loft(trough, { closed: true, caps: true });
+    const g = loftSolid(trough, { closed: true });
     g.computeVertexNormals();
     parts.push(g);
   }
@@ -1620,7 +1681,7 @@ function buildCockpit(D) {
     }));
   }
   {
-    const g = loft(hr, { closed: true, caps: true });
+    const g = loftSolid(hr, { closed: true });
     g.computeVertexNormals();
     parts.push(g);
   }
@@ -1639,7 +1700,7 @@ function buildCockpit(D) {
           nTop: 3.0, nBot: 3.4,
         }));
       }
-      const g = loft(pad, { closed: true, caps: true });
+      const g = loftSolid(pad, { closed: true });
       g.computeVertexNormals();
       parts.push(g);
     }
@@ -2247,7 +2308,7 @@ export function buildChassisGeometry(detail = 'high') {
 }
 
 /** DRS flap hinge position, in car-local space. See RW_MAIN_Y. */
-const DRS_HINGE = new THREE.Vector3(0, 0.888, 2.372);
+const DRS_HINGE = new THREE.Vector3(0, 0.911, 2.398);
 
 export class CarModel {
   /**

@@ -224,13 +224,30 @@ function asphaltDetailTexture() {
     });
   }
 
-  // G — resurfaced patches: soft-edged slabs at shallow angles.
+  // G — resurfaced patches: soft-edged slabs at shallow angles, plus a family
+  // of small dug-out repairs. 16 big slabs alone put roughly one patch per 140
+  // square metres, which from an establishing shot is one event per half a
+  // kilometre of road — nothing to look at. A used circuit carries both scales.
   try { g.filter = `blur(${Math.round(m(0.14))}px)`; } catch { /* older canvas */ }
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 20; i++) {
     const x = rng() * S, y = rng() * S;
     const w = rng.range(m(7), m(24)), h = rng.range(m(4), m(12));
     const rot = rng.range(-0.5, 0.5);
-    const a = rng.range(0.35, 0.85);
+    const a = rng.range(0.45, 0.95);
+    wrap(() => {
+      g.save();
+      g.translate(x, y); g.rotate(rot);
+      g.fillStyle = `rgba(0,255,0,${a})`;
+      g.fillRect(-w / 2, -h / 2, w, h);
+      g.restore();
+    });
+  }
+  try { g.filter = `blur(${Math.round(m(0.05))}px)`; } catch { /* older canvas */ }
+  for (let i = 0; i < 34; i++) {
+    const x = rng() * S, y = rng() * S;
+    const w = rng.range(m(0.8), m(3.4)), h = rng.range(m(0.6), m(2.6));
+    const rot = rng.range(-0.6, 0.6);
+    const a = rng.range(0.55, 1.0);
     wrap(() => {
       g.save();
       g.translate(x, y); g.rotate(rot);
@@ -245,12 +262,21 @@ function asphaltDetailTexture() {
   // propagates along the stress field, not at random. The old walk turned up to
   // 48 deg per SEGMENT (~20-45 deg per metre) and drew 5-8 cm-wide loops and
   // figure-eights, which is what made the tarmac look doodled on in biro.
-  // Cap the turn at 5 deg/m, run the cracks long and straight, and keep them at
-  // the real 40-90 mm sealant width.
+  // Cap the turn at 5 deg/m and run the cracks long and straight.
+  //
+  // WIDTH IS THE SEALANT BAND, NOT THE CRACK. A 40-90 mm line is 2-4 px on this
+  // tile and about a fifth of a pixel from an establishing camera: it mips into
+  // nothing, which is why r3's tarmac had no seam network left at wide and tv
+  // range at all. Overband crack sealing lays a 100-200 mm band of bitumen over
+  // the fracture and that is what you actually see from a helicopter. Each run
+  // is drawn twice — a wide, weak weathering halo that survives to any mip, and
+  // the sharp band inside it — and branches off the trunk the way a reflective
+  // crack network really propagates.
   g.lineCap = 'round';
   g.lineJoin = 'round';
   const MAX_TURN_PER_M = (5 * Math.PI) / 180;
-  for (let i = 0; i < 15; i++) {
+  const runs = [];
+  for (let i = 0; i < 22; i++) {
     let x = rng() * S, y = rng() * S;
     // Cracks reflect off the paving grid, so start them near an axis.
     let dir = (rng() < 0.55 ? 0 : Math.PI / 2) + rng.range(-0.5, 0.5) + (rng() < 0.5 ? 0 : Math.PI);
@@ -262,19 +288,33 @@ function asphaltDetailTexture() {
       x += Math.cos(dir) * m(lenM); y += Math.sin(dir) * m(lenM);
       path.push([x, y]);
     }
-    const lw = rng.range(m(0.040), m(0.090));
-    const a = rng.range(0.50, 0.92);
-    wrap(() => {
-      g.strokeStyle = `rgba(255,0,0,${a})`;
-      g.lineWidth = lw;
-      g.beginPath();
-      g.moveTo(path[0][0], path[0][1]);
-      // Straight segments with rounded joints — a quadratic through the
-      // midpoints rounds a 5 deg kink into a curve and reads as a snake.
-      for (let k = 1; k < path.length; k++) g.lineTo(path[k][0], path[k][1]);
-      g.stroke();
-    });
+    runs.push({ path, lw: rng.range(m(0.10), m(0.20)), a: rng.range(0.55, 0.95) });
+    // Branches: a reflective crack forks at a shallow angle off the trunk.
+    if (rng() < 0.75) {
+      const j = rng.int(1, path.length - 1);
+      let bx = path[j][0], by = path[j][1];
+      let bdir = Math.atan2(path[j][1] - path[j - 1][1], path[j][0] - path[j - 1][0])
+        + rng.range(0.5, 1.1) * (rng() < 0.5 ? -1 : 1);
+      const bp = [[bx, by]];
+      for (let k = 0, n2 = rng.int(2, 5); k < n2; k++) {
+        const lenM = rng.range(1.4, 3.6);
+        bdir += rng.range(-1, 1) * MAX_TURN_PER_M * lenM * 1.6;
+        bx += Math.cos(bdir) * m(lenM); by += Math.sin(bdir) * m(lenM);
+        bp.push([bx, by]);
+      }
+      runs.push({ path: bp, lw: rng.range(m(0.06), m(0.13)), a: rng.range(0.40, 0.80) });
+    }
   }
+  const stroke = (r, widthScale, alphaScale) => wrap(() => {
+    g.strokeStyle = `rgba(255,0,0,${Math.min(1, r.a * alphaScale)})`;
+    g.lineWidth = r.lw * widthScale;
+    g.beginPath();
+    g.moveTo(r.path[0][0], r.path[0][1]);
+    for (let k = 1; k < r.path.length; k++) g.lineTo(r.path[k][0], r.path[k][1]);
+    g.stroke();
+  });
+  for (const r of runs) stroke(r, 2.9, 0.26);   // weathering halo
+  for (const r of runs) stroke(r, 1.0, 1.0);    // sealant band
 
   const tex = new THREE.CanvasTexture(cv);
   tex.colorSpace = THREE.NoColorSpace;
@@ -817,7 +857,14 @@ export class Circuit {
       mat.onBeforeCompile = (shader) => {
         shader.uniforms.uDetail = { value: detail };
         shader.uniforms.uDetailScale = { value: 1 / DETAIL_WORLD_SIZE };
-        shader.uniforms.uTint = { value: new THREE.Color(1.07, 1.0, 0.93) };
+        // Hue drift now lives in the macro block (`age`), so the global tint is
+        // only a nudge; anything stronger here fights it.
+        shader.uniforms.uTint = { value: new THREE.Color(0.965, 1.0, 1.045) };
+        // Tile-average albedo in LINEAR space — the centre the hex-tiling blend
+        // restores variance around. `procedural.js` measures it at bake time.
+        shader.uniforms.uMeanAlbedo = {
+          value: (maps.meanColor ?? new THREE.Vector3(0.02, 0.02, 0.02)).clone(),
+        };
         // Arc-length window of the resurfaced section, metres (see _buildRoad).
         shader.uniforms.uRepave = { value: new THREE.Vector2(this._repaveA ?? 0, this._repaveB ?? 0) };
 
@@ -839,14 +886,19 @@ export class Circuit {
             uniform sampler2D uDetail;
             uniform float uDetailScale;
             uniform vec3 uTint;
+            uniform vec3 uMeanAlbedo;
             uniform vec2 uRepave;
             varying vec4 vWear;
             varying vec3 vWorld;
             vec3 apexNrmTexel = vec3( 0.5, 0.5, 1.0 );
             float apexRough = 1.0;
+            float apexAO = 1.0;
 
-            vec2 apexRot( vec2 p, float c, float s ) { return vec2( p.x * c - p.y * s, p.x * s + p.y * c ); }
             float apexHash( vec2 p ) { return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+            vec2 apexHash2( vec2 p ) {
+              return fract( sin( vec2( dot( p, vec2( 127.1, 311.7 ) ),
+                                       dot( p, vec2( 269.5, 183.3 ) ) ) ) * 43758.5453 );
+            }
             float apexNoise( vec2 p ) {
               vec2 i = floor( p ), f = fract( p );
               f = f * f * ( 3.0 - 2.0 * f );
@@ -854,22 +906,42 @@ export class Circuit {
               float c = apexHash( i + vec2( 0.0, 1.0 ) ), d = apexHash( i + vec2( 1.0, 1.0 ) );
               return mix( mix( a, b, f.x ), mix( c, d, f.x ), f.y );
             }
+            float apexFbm( vec2 p ) {
+              return apexNoise( p ) * 0.55 + apexNoise( p * 2.17 + 4.7 ) * 0.28
+                   + apexNoise( p * 4.73 + 11.3 ) * 0.17;
+            }
+
+            // ---- HEX STOCHASTIC TILING ------------------------------------
+            // Three triangular-lattice taps of the SAME tile, each at its own
+            // random offset and axis flip, blended by sharpened barycentric
+            // weights. That is what removes the 4 m repeat outright, instead of
+            // hiding it under a second rotated copy (which only turns one
+            // periodicity into a longer one, and cost the aggregate half its
+            // contrast on the way).
+            //
+            // The flips are +-1 per axis, never a free rotation: a sign flip
+            // leaves the derivative MAGNITUDE untouched, so the anisotropic
+            // filter footprint is identical for all three taps and there is no
+            // mip discontinuity at a cell boundary.
+            void apexHex( vec2 st, out vec2 c1, out vec2 c2, out vec2 c3, out vec3 w ) {
+              vec2 sk = st * mat2( 1.0, 0.0, -0.57735027, 1.15470054 );
+              vec2 base = floor( sk );
+              vec3 t3 = vec3( fract( sk ), 0.0 );
+              t3.z = 1.0 - t3.x - t3.y;
+              if ( t3.z > 0.0 ) {
+                w  = vec3( t3.z, t3.y, t3.x );
+                c1 = base; c2 = base + vec2( 0.0, 1.0 ); c3 = base + vec2( 1.0, 0.0 );
+              } else {
+                w  = vec3( -t3.z, 1.0 - t3.y, 1.0 - t3.x );
+                c1 = base + vec2( 1.0 ); c2 = base + vec2( 1.0, 0.0 ); c3 = base + vec2( 0.0, 1.0 );
+              }
+            }
             void main() {
           `)
           // Two rotated, differently scaled samples of the same asphalt tile,
           // cross-faded by world-space noise. Kills the 4 m periodicity that
           // otherwise reads as a chequerboard down a straight.
           .replace('#include <map_fragment>', /* glsl */`
-            // AGGREGATE SCALE. uvB used to be uv * 0.3413, which stretches one
-            // 4 m tile over 11.7 m and hands back 4 cm chippings — the single
-            // reason the aggregate was countable from three metres. Scale the
-            // second sample FINER than the first (never coarser) so the rotated
-            // cross-fade still kills the 4 m periodicity without magnifying it.
-            const float RC = 0.6743, RS = 0.7384;               // cos/sin(47.6 deg)
-            vec2 uvA = vMapUv;
-            vec2 uvB = apexRot( vMapUv, RC, RS ) * 1.3707 + vec2( 7.31, 2.17 );
-            float blend = smoothstep( 0.34, 0.66, apexNoise( vWorld.xz * 0.0725 ) );
-
             // Road-frame metres. The ribbon is UV'd as (lateral/4, s/4) and the
             // maps are at repeat = 1, so this is exact.
             float latM = vMapUv.x * 4.0;
@@ -877,38 +949,123 @@ export class Circuit {
             float footLat = max( fwidth( latM ), 1e-5 );
             float footS   = max( fwidth( sM ),   1e-5 );
 
-            vec4 sampledDiffuseColor = mix( texture2D( map, uvA ), texture2D( map, uvB ), blend );
-            vec3 nA = texture2D( normalMap, uvA ).xyz;
-            vec3 nB = texture2D( normalMap, uvB ).xyz;
-            nB.xy = apexRot( nB.xy - 0.5, RC, -RS ) + 0.5;
-            apexNrmTexel = mix( nA, nB, blend );
-            vec2 ormRG = mix( texture2D( roughnessMap, uvA ).rg, texture2D( roughnessMap, uvB ).rg, blend );
+            // ---- AGGREGATE, HEX-TILED --------------------------------------
+            // One hex cell is ~1.8 tiles = 7 m, so the crossfades are macro
+            // scale and the aggregate inside each cell is never blurred against
+            // itself. Explicit gradients: adjacent pixels can land in different
+            // cells, and the implicit derivative across that boundary is a
+            // whole tile wide, which would blur one texel-thin line to the
+            // coarsest mip along every cell edge.
+            //
+            // THE AGGREGATE IS A NARROW-BAND SIGNAL AND IT MUST NOT BE SAMPLED
+            // AT ITS OWN FREQUENCY. A jittered cell grid still has a spectral
+            // peak at the cell pitch (13 mm here). A broadcast lens at 70 m
+            // puts one pixel's MINOR footprint at ~16 mm, so the mip the GPU
+            // picks has texels the same size as a chipping, and the two beat
+            // into a stationary diamond lattice about a metre across — the
+            // "periodic crosshatch weave" the whole surface was failing on. No
+            // amount of anisotropy fixes it; the sampling rate is the problem.
+            // Bias the LOD up as the effective (anisotropy-clamped) footprint
+            // approaches the chip pitch, so the aggregate is always filtered to
+            // below Nyquist and hands over to the world-space macro layers
+            // instead of aliasing. Under ~8 mm/pixel — which is everything
+            // inside about 12 m of a chase camera — the bias is exactly 1.
+            vec2 apexDwx = dFdx( vWorld.xz ), apexDwy = dFdy( vWorld.xz );
+            float apexFmin = min( length( apexDwx ), length( apexDwy ) );
+            float apexFmax = max( length( apexDwx ), length( apexDwy ) );
+            float apexEff = max( apexFmin, apexFmax * 0.125 );
+            float apexLod = 1.0 + smoothstep( 0.0065, 0.026, apexEff ) * 1.75;
+
+            vec2 apexDx = dFdx( vMapUv ) * apexLod, apexDy = dFdy( vMapUv ) * apexLod;
+            vec2 hc1, hc2, hc3; vec3 hw;
+            apexHex( vMapUv * 0.55, hc1, hc2, hc3, hw );
+            hw = hw * hw * hw;  hw *= hw;                       // sharpen (^6)
+            hw /= ( hw.x + hw.y + hw.z );
+
+            vec2 ho1 = apexHash2( hc1 ), ho2 = apexHash2( hc2 + 7.3 ), ho3 = apexHash2( hc3 + 19.1 );
+            vec2 hf1 = step( vec2( 0.5 ), apexHash2( hc1 + 41.7 ) ) * 2.0 - 1.0;
+            vec2 hf2 = step( vec2( 0.5 ), apexHash2( hc2 + 63.9 ) ) * 2.0 - 1.0;
+            vec2 hf3 = step( vec2( 0.5 ), apexHash2( hc3 + 88.1 ) ) * 2.0 - 1.0;
+            vec2 hu1 = vMapUv * hf1 + ho1 * 37.0;
+            vec2 hu2 = vMapUv * hf2 + ho2 * 37.0;
+            vec2 hu3 = vMapUv * hf3 + ho3 * 37.0;
+
+            vec3 ta = textureGrad( map, hu1, apexDx * hf1, apexDy * hf1 ).rgb;
+            vec3 tb = textureGrad( map, hu2, apexDx * hf2, apexDy * hf2 ).rgb;
+            vec3 tc = textureGrad( map, hu3, apexDx * hf3, apexDy * hf3 ).rgb;
+            // Variance-preserving blend. A plain weighted sum of three taps has
+            // 1/sqrt(3) of the contrast of one tap wherever they meet, which is
+            // exactly the "flat featureless wash" a naive crossfade produces.
+            float hgain = inversesqrt( dot( hw, hw ) );
+            vec4 sampledDiffuseColor = vec4(
+              max( ( ta * hw.x + tb * hw.y + tc * hw.z - uMeanAlbedo ) * hgain + uMeanAlbedo, 0.0 ), 1.0 );
+
+            vec3 na = textureGrad( normalMap, hu1, apexDx * hf1, apexDy * hf1 ).xyz;
+            vec3 nb = textureGrad( normalMap, hu2, apexDx * hf2, apexDy * hf2 ).xyz;
+            vec3 nc = textureGrad( normalMap, hu3, apexDx * hf3, apexDy * hf3 ).xyz;
+            na.xy = ( na.xy - 0.5 ) * hf1;  nb.xy = ( nb.xy - 0.5 ) * hf2;  nc.xy = ( nc.xy - 0.5 ) * hf3;
+            apexNrmTexel = vec3(
+              ( na.xy * hw.x + nb.xy * hw.y + nc.xy * hw.z ) * hgain + 0.5,
+              na.z * hw.x + nb.z * hw.y + nc.z * hw.z );
+            // ORM is low contrast and never carries a recognisable feature, so
+            // one tap is enough; taking it from the dominant cell keeps it
+            // registered with the aggregate that actually won the albedo blend.
+            vec2 ormRG = textureGrad( roughnessMap, hu1, apexDx * hf1, apexDy * hf1 ).rg;
+            apexAO = ormRG.r;
             apexRough = ormRG.g;
 
             vec4 det = texture2D( uDetail, vWorld.xz * uDetailScale );
             vec4 det2 = texture2D( uDetail, vWorld.xz * uDetailScale * 0.379 + vec2( 0.37, 0.81 ) );
 
-            // Macro tone: two octaves of very low frequency plus the mask's own
-            // blue channel, so no two hundred metres of track look alike. Kept
-            // deliberately shallow — at +-20 % this read as damp patches.
-            float macro = apexNoise( vWorld.xz * 0.0132 ) * 0.55 + apexNoise( vWorld.xz * 0.0041 ) * 0.45;
-            sampledDiffuseColor.rgb *= 0.88 + macro * 0.24;
-            sampledDiffuseColor.rgb *= 0.94 + det.b * 0.13 + det2.b * 0.07;
+            // ---- MACRO TONE, WORLD SPACE -----------------------------------
+            // The tile carries NO low-frequency content by construction (see
+            // procedural.js), so every metre-and-up variation has to be laid on
+            // here, from sources that do not repeat. Four incommensurate octaves
+            // from 120 m down to 1.4 m plus the 48 m mask's own blue channel at
+            // two scales. Round 3 ran this at +-12 % and the result was a flat
+            // wash; a photograph of a race surface runs about +-25 %.
+            float macro = apexNoise( vWorld.xz * 0.0083 ) * 0.40
+                        + apexNoise( vWorld.xz * 0.0261 + 13.1 ) * 0.29
+                        + apexNoise( vWorld.xz * 0.0930 + 47.9 ) * 0.19
+                        + apexNoise( vWorld.xz * 0.7100 + 91.3 ) * 0.12;
+            sampledDiffuseColor.rgb *= 0.585 + macro * 0.44;
+            sampledDiffuseColor.rgb *= 0.88 + det.b * 0.17 + det2.b * 0.10;
+            // Age drifts the hue as well as the value: fresh binder is blue-black,
+            // an oxidised, bleached surface is neutral grey. TARMAC IS NEVER
+            // BROWN — the sun at 15:20 is already warm and the grade lifts red
+            // again, so anything warm authored here lands as wet sand.
+            float age = clamp( macro * 0.75 + det2.b * 0.5, 0.0, 1.0 );
+            sampledDiffuseColor.rgb *= mix( vec3( 0.93, 0.98, 1.11 ), vec3( 1.02, 1.00, 0.98 ), age );
 
-            // Local repairs: lighter, coarser, slightly matter.
+            // Local repairs. A fresh patch is DARKER than the oxidised surface
+            // around it and an old one is lighter, so the sign has to vary or
+            // every repair on the circuit reads as the same grey rectangle.
             float patchAmt = max( det.g, det2.g * 0.6 );
-            sampledDiffuseColor.rgb *= mix( 1.0, 1.14, patchAmt );
-            apexRough = mix( apexRough, 1.0, patchAmt * 0.30 );
+            float patchAge = step( 0.5, apexNoise( vWorld.xz * 0.019 + 27.0 ) );
+            sampledDiffuseColor.rgb *= mix( 1.0, mix( 0.82, 1.22, patchAge ), patchAmt );
+            apexRough = mix( apexRough, 1.0, patchAmt * 0.34 );
 
             // ---- PAVING JOINTS ---------------------------------------------
             // A racing surface is laid in 3.75 m screed passes, so it carries
-            // longitudinal cold joints exactly parallel to the direction of
+            // longitudinal cold joints roughly parallel to the direction of
             // travel, plus a transverse construction joint wherever the paving
             // train stopped. Both are analytic in road-frame metres, and both
             // use a coverage term (line width over pixel footprint) so a joint
             // fades out with distance instead of aliasing into a dashed line.
-            float dLong = abs( fract( latM / 3.75 + 0.5 ) - 0.5 ) * 3.75;
-            float covLong = clamp( ( 0.012 - dLong ) / footLat + 0.5, 0.0, 1.0 );
+            //
+            // A JOINT IS NOT A RULED LINE. Round 3 drew them at an exact 3.75 m
+            // pitch with no lateral wander and 0.56 of the surrounding value,
+            // and two of them ran dead straight clean across the frame — read,
+            // correctly, as texture tile seams. A screed wanders a hand's width
+            // over a hundred metres, the pass width varies, and most of the
+            // joint length is invisible.
+            float laneF = ( latM + 1.35 ) / 3.75;
+            float laneI = floor( laneF + 0.5 );
+            float wander = ( apexHash( vec2( laneI, 5.0 ) ) - 0.5 ) * 1.10
+                         + ( apexNoise( vec2( sM * 0.017, laneI * 3.3 ) ) - 0.5 ) * 0.75;
+            float dLong = abs( latM + 1.35 - laneI * 3.75 - wander );
+            float covLong = clamp( ( 0.011 - dLong ) / footLat + 0.5, 0.0, 1.0 )
+                          * smoothstep( 0.30, 0.66, apexNoise( vec2( sM * 0.0125, laneI * 7.1 ) ) );
 
             float segT = floor( sM / 57.0 );
             float jitT = ( apexHash( vec2( segT, 17.0 ) ) - 0.5 ) * 22.0;
@@ -925,8 +1082,8 @@ export class Circuit {
             sampledDiffuseColor.rgb *= mix( 1.0, 0.90, inRep );
             apexRough = mix( apexRough, apexRough - 0.05, inRep );
 
-            float joint = max( max( covLong, covTrans * 0.92 ), covRep );
-            sampledDiffuseColor.rgb *= mix( 1.0, 0.56, joint );
+            float joint = max( max( covLong * 0.62, covTrans * 0.92 ), covRep );
+            sampledDiffuseColor.rgb *= mix( 1.0, 0.68, joint );
             apexRough = mix( apexRough, 0.80, joint * 0.7 );
 
             // ---- EDGE LINE, ANALYTIC LOD -----------------------------------
@@ -947,21 +1104,83 @@ export class Circuit {
             // angles a track spends its screen area at, a 0.42 lobe hands the
             // sealant the whole sky and each snake blows out to a bright white
             // ribbon on dark tarmac. Sealant is smooth ASPHALT, not glass.
-            float tar = clamp( det.r * 1.15, 0.0, 1.0 );
-            sampledDiffuseColor.rgb = mix( sampledDiffuseColor.rgb, vec3( 0.034, 0.032, 0.033 ), tar * 0.72 );
+            // A 150 mm sealant band is a fifth of a pixel from an establishing
+            // camera, so the mip chain averages it away to nothing and the whole
+            // crack network vanishes exactly where it is doing the most work —
+            // a wide shot of a race track is mostly tarmac and it cannot be
+            // blank. Once the footprint is wider than the band, det.r IS the
+            // coverage fraction, so scaling it back up recovers the average
+            // darkening the crack should be contributing to that pixel; the
+            // line goes soft with distance instead of disappearing.
+            float tarGain = 1.25 + smoothstep( 0.05, 0.55, apexEff ) * 2.6;
+            float tar = clamp( max( det.r, det2.r * 0.55 ) * tarGain, 0.0, 1.0 );
+            sampledDiffuseColor.rgb = mix( sampledDiffuseColor.rgb, vec3( 0.034, 0.032, 0.033 ), tar * 0.78 );
             apexRough = mix( apexRough, 0.72, tar * 0.8 );
             apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), tar * 0.7 );
 
-            // Laid-in rubber fills the voids: darker, smoother, glossier. Same
-            // ceiling argument as the tar above — the racing line is a sheen, not
-            // a reflection.
-            float rub = vWear.x;
+            // ---- LAID-IN RUBBER --------------------------------------------
+            // Fills the voids: darker, smoother, glossier, and — because it is
+            // deposited by tyres and not sprayed — with a mottled edge. The
+            // vertex attribute is a smooth 2.4 m gaussian about the racing line;
+            // breaking it with two world-space octaves is what stops it reading
+            // as an airbrushed stripe.
+            float rub = clamp( vWear.x * ( 0.62 + 0.76 * apexFbm( vWorld.xz * 0.085 ) ), 0.0, 1.0 );
+            sampledDiffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.80, 0.81, 0.85 ), rub );
             apexRough = mix( apexRough, 0.66, rub * 0.85 );
             apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), rub * 0.55 );
-            // Marbles and dust off-line go the other way. This is where the
-            // on-line/off-line contrast now lives, since the albedo term that used
-            // to carry it read as paint.
-            apexRough = mix( apexRough, 1.0, vWear.y * 0.80 );
+
+            // ---- MARBLES AND THE DIRTY SHOULDER ----------------------------
+            // Shed rubber and dust sweep to the outside of the racing surface and
+            // stop AT the white line. Both used to be baked into vertex colour
+            // off ramps 0.4 m wide — narrower than the 0.42 m column pitch — so
+            // Gouraud interpolation turned them into a razor-straight tonal STEP
+            // running diagonally across the road. vWear.w is signed metres
+            // outboard of the track limit and is exactly linear in lateral, so
+            // evaluating the bands here instead is both smooth and free.
+            float outM = vWear.w;
+            float marb = smoothstep( -3.2, -1.1, outM ) * smoothstep( 0.10, -0.40, outM )
+                       * ( 1.0 - vWear.x * 0.85 );
+            marb *= 0.45 + 0.55 * apexFbm( vWorld.xz * 0.26 );
+            sampledDiffuseColor.rgb *= vec3( 1.0 ) + marb * vec3( 0.20, 0.16, 0.07 );
+            apexRough = mix( apexRough, 1.0, marb * 0.85 );
+            // Outside the line is DIRTY asphalt — dust, marbles and clippings, a
+            // couple of stops down and desaturated.
+            float sho = smoothstep( -0.05, 0.95, outM );
+            sampledDiffuseColor.rgb *= mix( 1.0, 0.90, sho );
+
+            // ---- LOCK-UP STREAKS -------------------------------------------
+            // Every braking zone on the calendar is written on in black. Three
+            // candidate streaks per 9 m of a braking zone, scattered about the
+            // racing line, each present only ~55 % of the time; the width is
+            // grown by the pixel footprint so a 12 cm streak dissolves into the
+            // surface at range instead of aliasing into a dashed line.
+            float skid = 0.0;
+            float brake = vWear.y;
+            if ( brake > 0.02 ) {
+              float lineLat = vWear.z * 8.0;
+              for ( int k = 0; k < 3; k ++ ) {
+                float fk = float( k );
+                float sc = sM / 9.0 - fk * 0.37;
+                float cell = floor( sc );
+                vec2 hid = vec2( cell, fk * 31.0 + 5.0 );
+                if ( apexHash( hid ) > 0.45 ) {
+                  float h2 = apexHash( hid + 19.0 );
+                  float h3 = apexHash( hid + 47.0 );
+                  float lat0 = lineLat + ( h2 - 0.5 ) * 5.6;
+                  float wob = ( apexNoise( vec2( sM * 0.5, cell ) ) - 0.5 ) * 0.12;
+                  float wdt = mix( 0.075, 0.150, h3 );
+                  float d = abs( latM - lat0 - wob );
+                  float f = fract( sc );
+                  float along = smoothstep( 0.0, 0.07, f ) * smoothstep( 0.66, 0.34, f );
+                  skid = max( skid, smoothstep( wdt + footLat, wdt * 0.3, d )
+                                  * along * ( 0.5 + 0.5 * h3 ) );
+                }
+              }
+              skid *= smoothstep( 0.02, 0.30, brake );
+            }
+            sampledDiffuseColor.rgb *= mix( 1.0, 0.44, skid );
+            apexRough = mix( apexRough, 0.68, skid * 0.85 );
+            apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), skid * 0.5 );
 
             // SPECULAR ANTI-ALIASING, DRY. weather.js does this in the wet
             // branch and documents why; the dry surface needs it for the same
@@ -985,6 +1204,29 @@ export class Circuit {
             vec3 mapN = apexNrmTexel * 2.0 - 1.0;
             mapN.xy *= normalScale;
             normal = normalize( tbn * mapN );
+          `)
+          // THE AO CHANNEL WAS THE DIAMOND CROSSHATCH.
+          //
+          // `aoMap` is the same ORM texture as `roughnessMap`, but three samples
+          // it in its own chunk with a PLAIN `texture2D( aoMap, vAoMapUv )` — no
+          // LOD bias, no stochastic tiling, none of the care the albedo and the
+          // normal get here. The AO channel is the deepest-contrast thing in the
+          // whole tile (it goes to 0.66 in the voids between chippings) and it is
+          // periodic at the 13 mm chip pitch, so from a broadcast tower it beat
+          // against the pixel grid into a regular diamond lattice about a metre
+          // across, painted over the tarmac, the racing line and everything else
+          // on the road. It survived a flat albedo, a flat normal, a constant
+          // roughness and `receiveShadow = false`, which is how it went three
+          // rounds being blamed on the aggregate.
+          //
+          // Route it through the same hex-tiled, LOD-biased tap as the rest.
+          .replace('#include <aomap_fragment>', /* glsl */`
+            float ambientOcclusion = ( apexAO - 1.0 ) * aoMapIntensity + 1.0;
+            reflectedLight.indirectDiffuse *= ambientOcclusion;
+            #if defined( USE_ENVMAP ) && defined( STANDARD )
+              float dotNV = saturate( dot( geometryNormal, geometryViewDir ) );
+              reflectedLight.indirectSpecular *= computeSpecularOcclusion( dotNV, ambientOcclusion, material.roughness );
+            #endif
           `);
       };
       mat.customProgramCacheKey = () => 'apex-track-asphalt';
@@ -1065,46 +1307,33 @@ export class Circuit {
         const fan = smoothstep(5.2, 1.2, dRacing) * bk;
         const onSurface = smoothstep(w + 0.7, w - 0.6, al);
         const rub = clamp(core * 0.82 + fan * 0.85 + launch * 0.55, 0, 1) * onSurface;
-        // Marbles: shed rubber sweeps to the outside of the racing surface —
-        // but it stops AT the white line. Letting it run on into the verge is
-        // what put a bright band along the outboard edge.
-        const dust = clamp(
-          smoothstep(w * 0.55, w * 0.98, al) * smoothstep(w + 0.10, w - 0.30, al) * (1 - core * 0.9),
-          0, 1);
-        // 0 on the racing surface, 1 out on the verge.
-        const shoulder = smoothstep(w - 0.05, w + 0.85, al);
 
         // TRACK-WEAR CONTRAST IS A NARROW BAND, NOT A PAINT JOB.
         //
-        // `dust` and `shoulder` are both functions of |lat| while `core` follows
-        // the racing line, so their product is a pair of longitudinal bands whose
-        // inner edge snakes across the road wherever the line does. At the old
-        // gains (1.24 x 1.18 x 1.10 = 1.6x brighter than the racing surface) those
-        // bands stopped reading as a dusty, marbled outside line and started
-        // reading as WHITE PAINTED SQUIGGLES drawn over the corner — the single
-        // most artificial thing in the chase, cockpit, tv and front frames.
+        // Only the rubber band is carried in vertex colour, and only because it
+        // is 2.4-5.2 m wide — six to twelve columns, which Gouraud can actually
+        // interpolate. `dust` (marbles) and `shoulder` used to live here too, on
+        // ramps 0.4 m wide against a 0.42 m column pitch: one vertex resolved
+        // the whole transition, so what should have been a soft dusty strip came
+        // out as a razor-straight tonal STEP running diagonally across the road
+        // just inboard of the white line. Both now come off `vWear.w` in the
+        // fragment shader, where the ramp is exact at any distance.
         //
-        // A photograph of an off-line strip is maybe 8-12% lighter than the
-        // rubbered-in line and a lot DULLER; the contrast belongs in roughness
-        // (see `vWear.y` in the shader), not in albedo. Keep the sign of every
-        // term, cut the gains to what a camera actually records.
-        //
-        // The verge outside the white line is DIRTY asphalt — dust, marbles and
-        // grass clippings, a couple of stops down and desaturated. It used to be
-        // brightened 13 % and tinted warm, and because it is a single vertex
-        // column that ramp peaked exactly on the outer edge: a 1-2 px olive line
-        // down the whole side of the frame.
-        let shade = 1.0;
-        shade *= lerp(1, 0.58, rub);
-        shade *= lerp(1, 1.10, dust);
-        shade *= lerp(1, 0.90, shoulder);
-        col[ci++] = clamp(shade * (1 + dust * 0.035), 0, 2);
-        col[ci++] = clamp(shade * (1 + dust * 0.008 + shoulder * 0.010), 0, 2);
-        col[ci++] = clamp(shade * (1 - dust * 0.045) * (1 + rub * 0.04), 0, 2);
-        // .w = signed metres outboard of the track limit, so the fragment
-        // shader can draw the edge line analytically when the real painted quad
-        // has shrunk below a pixel (see the road shader's EDGE LINE block).
-        wear[wi++] = rub; wear[wi++] = dust; wear[wi++] = shoulder; wear[wi++] = al - w;
+        // A photograph of an off-line strip is maybe 8-12 % lighter than the
+        // rubbered-in line and a lot DULLER, so most of that contrast is
+        // roughness, not albedo.
+        const shade = lerp(1, 0.66, rub);
+        col[ci++] = shade;
+        col[ci++] = shade;
+        col[ci++] = shade * (1 + rub * 0.04);
+        // aWear: x = rubber build-up, y = braking-zone intensity (lock-up
+        // streaks), z = the racing line's own lateral offset / 8 (so the streaks
+        // can be scattered about it), w = signed metres outboard of the track
+        // limit — used for the analytic edge line AND the marble band.
+        wear[wi++] = rub;
+        wear[wi++] = bk * onSurface;
+        wear[wi++] = sm.racing / 8;
+        wear[wi++] = al - w;
       }
     }
     for (let r = 0; r < rows - 1; r++) {

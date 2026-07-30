@@ -44,6 +44,7 @@ import * as THREE from 'three';
 import { assets, mergeGeometries, loft } from '../core/assets.js';
 import { clamp, lerp, smoothstep, makeRng, hashSeed } from '../core/rng.js';
 import { COMPOUND_COLOURS } from '../textures/procedural.js';
+import { setEnvGain } from './materials.js';
 
 export const TYRE_RADIUS = 0.360;          // 720 mm outer diameter
 export const TYRE_HALF_WIDTH_FRONT = 0.1525;  // 305 section
@@ -1708,7 +1709,7 @@ export class WheelSet {
       m.anisotropy = 0.72;
       m.side = THREE.DoubleSide;      // see buildRimFlangeGeometry
       // A metal has no diffuse term at all, so the reflection IS the material.
-      m.userData.envGain.set(1.0, 1.35);
+      setEnvGain(m, 1.0, 1.35);
       this._flangeMat = m;
     }
     return this._flangeMat;
@@ -1722,7 +1723,7 @@ export class WheelSet {
       m.roughness = 0.30;
       m.metalness = 1.0;
       m.anisotropy = 0.55;
-      m.userData.envGain.set(1.0, 1.30);
+      setEnvGain(m, 1.0, 1.30);
       this._nutMat = m;
     }
     return this._nutMat;
@@ -1828,7 +1829,7 @@ export class WheelSet {
       // quarter of the hemisphere, so the ambient term is cut hard while the
       // REFLECTION runs at the bodywork's own value — the well should darken the
       // fill, not delete the sky off a lacquered surface.
-      m.userData.envGain.set(0.55, 0.78);
+      setEnvGain(m, 0.55, 0.78);
       m.vertexColors = false;
       WheelSet._chainCompile(m, 'apex-wheelcover', (shader) => {
         shader.vertexShader = 'varying float vCoverR;\n' + shader.vertexShader.replace(
@@ -1878,7 +1879,7 @@ export class WheelSet {
       m.normalScale = new THREE.Vector2(0.55, 0.55);
       m.clearcoat = 0.65;
       m.clearcoatRoughness = 0.24;
-      m.userData.envGain.set(0.90, 0.72);
+      setEnvGain(m, 0.90, 0.72);
       this._linkMat = m;
     }
     return this._linkMat;
@@ -1904,7 +1905,7 @@ export class WheelSet {
     m.color = new THREE.Color(0x585450);
     m.roughness = 0.72;
     m.metalness = 0.22;
-    m.userData.envGain.set(0.85, 1.30);
+    setEnvGain(m, 0.85, 1.30);
     // The ramp owns emissive outright; leave the built-in term at zero.
     m.emissive = new THREE.Color(0x000000);
     m.emissiveIntensity = 1.0;

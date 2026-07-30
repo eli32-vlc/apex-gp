@@ -784,33 +784,42 @@ const SURFACE_DUST = {
  * grounds ~5 mm of travel before the rear does — which is why the front skids
  * do most of the work and the rear pair only lights up on the big compressions.
  *
- * The two bite values are CALIBRATED, not guessed. Measured travel at each skid
- * over 5 s of each staged shot:
+ * The two bite values are CALIBRATED, not guessed — and the calibration is only
+ * valid against the suspension rates and aero map of the build it was taken on.
+ * RE-MEASURED against the current build with `tools/_fxlat.mjs` (150 frames per
+ * staged shot, per-skid bilinear travel in mm):
  *
- *   shot    speed        front skid p50/p90/max   rear skid p50/p90/max
- *   hud     57-105 m/s   19.2 / 22.0 / 26.8 mm    23.2 / 24.5 / 30.7 mm
- *   chase   49-64  m/s    9.6 / 12.4 / 15.8 mm    14.1 / 20.7 / 22.1 mm
- *   tv      49-67  m/s    9.4 / 12.8 / 15.7 mm    15.6 / 21.1 / 22.2 mm
+ *   shot    speed        front skid p10/p50/p90/max   rear skid p10/p50/p90/max
+ *   hud     93-106 m/s   17.1 / 18.9 / 21.7 / 26.8    22.3 / 23.1 / 24.8 / 30.4
+ *   chase   50-55  m/s    2.8 /  5.4 /  7.8 / 13.5     4.1 /  8.6 / 11.2 / 18.9
+ *   tv      48-51  m/s    2.6 /  5.3 /  7.4 / 11.0     4.8 /  9.1 / 11.9 / 18.0
  *
- * The bite pair is set so the DRS straight (front travel 19-22 mm) sits just
- * INSIDE the front skids' bite and mid-corner (9-13 mm at chase/tv) sits 6 mm
- * clear of it. That is the real behaviour and it is the opposite way round from
- * the intuition that a corner loads the floor: peak aero squat happens at peak
- * SPEED, so an F1 car sparks down the straights, over crests, under braking and
- * on kerbs, and goes dark through a 230 km/h corner where it is leaning on the
- * tyres rather than the floor.
+ * The previous pair (19.4 / 24.4 mm) was calibrated against an older chassis and
+ * is now ABOVE the travel the car actually runs: the rear skids sat 1.3 mm clear
+ * of the road at peak aero squat on the DRS straight and never fired at all,
+ * and the front pair straddled its own threshold at p50, so the hero car threw
+ * 0 sparks at `chase`/`tv` and a sub-visible trickle at `hud` — measured 7.2
+ * chips/frame spread over 25 m of road, of which the capture caught none. The
+ * previous author wrote "sparks that never appear are not a fixed defect, they
+ * are a deleted feature" one paragraph above the numbers that deleted them.
  *
- * The first pass at this review calibrated the bite to 20.6 mm, one millimetre
- * ABOVE the straight-line travel, which killed the effect outright: measured at
- * the `hud` capture frame the shower was 21 live chips spread over 20 m of road
- * and not one pixel of it survived into the PNG. Sparks that never appear are
- * not a fixed defect, they are a deleted feature.
+ * The pair below puts the DRS straight 1-4 mm INSIDE both bites (a saturated
+ * front drag, a modulated rear one) while mid-corner at chase/tv stays 3-4 mm
+ * CLEAR even at its 99th-percentile compression. That ordering is the real
+ * behaviour and it is the opposite way round from the intuition that a corner
+ * loads the floor: peak aero squat happens at peak SPEED, so an F1 car sparks
+ * down the straights, over crests, under braking and on kerbs, and goes dark
+ * through a 190 km/h corner where it is leaning on the tyres, not the floor.
+ *
+ * Margins are stated as a rule, not a coincidence, so the next person can check
+ * them in one command: bite must sit 1-2 mm under the straight-line p50 and at
+ * least 3 mm over the mid-corner p99.
  */
 const SKID = [
-  { z: -0.95, x: -0.30, wr: 0.186, tr: 0.3125, bite: 0.0194 },
-  { z: -0.95, x: 0.30, wr: 0.186, tr: 0.6875, bite: 0.0194 },
-  { z: 1.55, x: -0.30, wr: 0.881, tr: 0.3125, bite: 0.0244 },
-  { z: 1.55, x: 0.30, wr: 0.881, tr: 0.6875, bite: 0.0244 },
+  { z: -0.95, x: -0.30, wr: 0.186, tr: 0.3125, bite: 0.0176 },
+  { z: -0.95, x: 0.30, wr: 0.186, tr: 0.6875, bite: 0.0176 },
+  { z: 1.55, x: -0.30, wr: 0.881, tr: 0.3125, bite: 0.0222 },
+  { z: 1.55, x: 0.30, wr: 0.881, tr: 0.6875, bite: 0.0222 },
 ];
 /**
  * ROAD MICRO-PROFILE. The suspension model runs on a perfectly smooth road, so
@@ -1350,7 +1359,20 @@ export class Particles {
     _rgt.set(Math.cos(yaw), 0, -Math.sin(yaw));
 
     const circuit = v.circuit;
-    const hw = circuit ? circuit.halfWidth : 6.7;
+    // THE TRACK EDGE IS LOCAL, NOT GLOBAL. `circuit.halfWidth` is the WIDEST the
+    // circuit ever gets (7.6 m here); every corner carries its own `sample.width`
+    // (6.2-7.6 m) and circuit.js lays the kerb, the verge and the run-off against
+    // that local edge — `onTrack()` itself takes an `s`. Measuring against the
+    // global maximum therefore reported the car as 1.1 m from the edge while it
+    // was physically ON the kerb, which is why no kerb-side effect (sparks, kerb
+    // dust, kerb dirt colour) ever fired in a corner. Read the stored sample
+    // directly: `sampleAt` allocates, `samples[]` is a documented read-only view.
+    let hw = 6.7;
+    if (circuit) {
+      hw = circuit.halfWidth;
+      const smp = circuit.samples?.[circuit.sampleIndex(v.trackS ?? 0)];
+      if (smp && smp.width > 0) hw = smp.width;
+    }
     const lat = Math.abs(v.trackLateral ?? 0);
     const kerbBand = lat > hw - 0.2 && lat < hw + 1.5;
     let surface = 'track';
@@ -1413,10 +1435,31 @@ export class Particles {
         // parcels. Half the growth, three-quarters the birth size, two-thirds the
         // density and 1.5x the count keeps exactly the same amount of matter in
         // the air while changing the grain from "discs" to "dust".
+        // SCRUB SCALES THE FILM, IT DOES NOT SWITCH ON SMOKE. The `heat` gate
+        // above only opens at 8 degrees of slip angle, which is past the peak of
+        // the tyre curve — so a car balanced ON the limit (measured 5-6 degrees
+        // at `chase`/`tv`) produced exactly the same wake as one cruising the
+        // pit lane, and the mid-corner broadcast frame came back with the car
+        // moving through still air. A tyre working that hard is abrading rubber
+        // and lifting road film well before it is smoking, so the honest place
+        // for it is a scale on the film, not a second threshold: a bit more of
+        // it, lasting a bit longer, lifted a bit higher. It stays the same SMALL
+        // PARCEL either way, which is the invariant that keeps this emitter from
+        // regressing into the pale discs the review logged.
         if (speed > 30 && lod > 0.4) {
-          this.emitDust(_p, _v, speed * 0.0135 * lod * dt * 60, {
-            surface: 'track', density: 0.13, grow: 0.34, lifetime: 0.55,
-            size: 0.080, rise: 0.20,
+          const scrub = clamp((Math.abs(v.slipAngle[i]) - 0.045) * 6.5, 0, 1)
+                      + clamp(v.slipRatio[i] - 0.10, 0, 0.4);
+          // `size`, `grow` and `lifetime` are deliberately NOT on the scrub term.
+          // Those three are what set a puff's final radius, and the tuned trio
+          // (0.080 / 0.34 / 0.55) tops out at ~1.1 m across, which is the ceiling
+          // that keeps this reading as dust. An earlier cut of this scaled grow
+          // and lifetime too and would have taken a hard-working tyre back to a
+          // 2.3 m puff — the pale disc, re-derived from a different direction.
+          // Scrub buys COUNT, OPACITY and a little lift. Nothing else.
+          this.emitDust(_p, _v, speed * (0.0135 + 0.026 * scrub) * lod * dt * 60, {
+            surface: 'track', density: 0.13 + 0.13 * scrub,
+            grow: 0.34, lifetime: 0.55,
+            size: 0.080, rise: 0.20 + 0.30 * scrub,
           });
         }
       } else {
@@ -1491,11 +1534,30 @@ export class Particles {
     // persists for the 60-150 ms the titanium is dragging and then decays. So a
     // crest, a braking compression or a kerb produces a burst, and steady-state
     // aero squat produces the odd flicker as the road undulates under it.
-    if (kerbBand) st.kerb = Math.min(1, st.kerb + dt * 7);
-    else st.kerb = Math.max(0, st.kerb - dt * 9);
-    // Which side the kerb is on: +ve lateral is the driver's right, and car
-    // local +X is the car's right, so the signs agree.
-    const kerbSide = (v.trackLateral ?? 0) >= 0 ? 1 : -1;
+    // KERB PROUD IS A PLANK TEST, NOT A CAR TEST. What raises the road under a
+    // skid is the kerb being under THAT SKID, and a skid sits 0.30 m off the
+    // centreline while the wheel that puts the car on the kerb is at 0.80 m. The
+    // old form gated on the car's own `kerbBand` (centreline within 0.2 m of the
+    // edge) and then guessed at the geometry with a `sign(S.x) === kerbSide`
+    // side weight — and since `kerbBand` was measured against the GLOBAL
+    // halfWidth, the whole path was unreachable: a car would have had to put two
+    // wheels in the run-off before a kerb spark could fire. `skidOverKerb()`
+    // replaces both with the real question, per skid: how far is this skid onto
+    // the kerb? circuit.js laps the kerb's inner edge 0.10 m over the road
+    // ribbon, so the kerb top starts at `width - 0.10`, and a skid is fully
+    // proud once it is 0.30 m past that.
+    //
+    // `st.kerb` survives as the CAR-level smoothed gate for the things that are
+    // genuinely car-level — kerb dust and the wider launch fan — with a rise/decay
+    // that keeps a brushed kerb from strobing.
+    const kerbRamp = clamp((lat + 0.80 - (hw - 0.10)) / 0.70, 0, 1) * (lat < hw + 1.6 ? 1 : 0);
+    if (kerbRamp > st.kerb) st.kerb = Math.min(kerbRamp, st.kerb + dt * 7);
+    else st.kerb = Math.max(kerbRamp, st.kerb - dt * 9);
+    // Signed lateral of a skid: +ve lateral is the driver's right and car-local
+    // +X is the car's right, so the two sign conventions agree and the skid's own
+    // track offset is just `trackLateral + S.x`.
+    const carLat = v.trackLateral ?? 0;
+    const skidOverKerb = (sx) => clamp((Math.abs(carLat + sx) - (hw - 0.10)) / 0.30, 0, 1);
     const skidSpeed = clamp((speed - 14) / 26, 0, 1);
     // The road the plank is actually riding, sampled where the plank is. One
     // evaluation per car per frame — the two skid rows are 2.5 m apart, which is
@@ -1512,7 +1574,7 @@ export class Particles {
       // Collapse rate, m/s. First frame after a (re)stage has no history.
       const closing = st.skidReady ? (travel - prev) / Math.max(dt, 1e-4) : 0;
 
-      const onKerb = Math.sign(S.x) === kerbSide ? st.kerb : st.kerb * 0.25;
+      const onKerb = skidOverKerb(S.x);
       const intrusion = travel - S.bite + onKerb * KERB_PROUD + bump;
       // Depth sets how wide the shower is; the closing SPEED sets the flash at
       // the instant of impact, which is why a strike reads as a burst and a
@@ -1542,7 +1604,15 @@ export class Particles {
       // (~110 alive at a 0.5 s life, per skid) and a kerb strike flashes 14 in
       // one frame. The old 3.6 gave 21 alive across the whole car, which is
       // below the threshold of being visible at all at 1600x900.
-      this.emitSparks(_p, _v, strike * 6.5 * skidSpeed * lod * dt * 60, {
+      // 6.5 was tuned against a bite the car never actually reached, so it was
+      // only ever exercised on the impulse path (strike -> SKID_MAX). With the
+      // bite recalibrated the common case is a steady DRAG at strike 0.22-0.32,
+      // and 6.5 put ~12 chips/frame on the road: enough to see, not enough to
+      // read as a shower — the capture came out as a dozen separate orange
+      // dashes. 9.5 lands the DRS straight at ~18/frame, which is what the
+      // forced-emission reference (tools/_fxforce.mjs) showed reading as
+      // titanium on tarmac rather than as tracer fire.
+      this.emitSparks(_p, _v, strike * 9.5 * skidSpeed * lod * dt * 60, {
         floor: groundY + 0.010,
         tangent: _fwd,
         // A plank scrape throws chips ALONG the floor, not out to the side: a

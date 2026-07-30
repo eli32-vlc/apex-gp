@@ -6,7 +6,43 @@
  * module map and the public API of each subsystem.
  */
 
+import * as THREE from 'three';
 import { Engine } from './core/engine.js';
+
+// ── `onBeforeCompile` SINGLE-SLOT AUDIT (`?obcaudit=1`) ─────────────────────
+//
+// `Material.onBeforeCompile` is ONE slot. Thirteen modules in this tree inject
+// GLSL through it (livery, wheels, circuit, environment x13, weather, sky), and
+// a plain `mat.onBeforeCompile = fn` on a material somebody else already hooked
+// silently deletes the earlier injection — no error, no warning, just a shader
+// that quietly stops doing half its job. `weather.js` and `wheels.js` chain
+// correctly; this flag is how you PROVE the rest do, on the live scene, instead
+// of grepping and hoping.
+//
+// Install a property hook on the prototype BEFORE the engine builds anything,
+// so every assignment in the whole boot is seen. Reports every material that was
+// written more than once, with both writers' source heads.
+if (new URLSearchParams(location.search).get('obcaudit') === '1') {
+  const KEY = Symbol('apexOBC');
+  // three CALLS `material.onBeforeCompile(...)` unconditionally, so the getter
+  // must still hand back the no-op the prototype used to provide.
+  const NOOP = THREE.Material.prototype.onBeforeCompile;
+  Object.defineProperty(THREE.Material.prototype, 'onBeforeCompile', {
+    configurable: true,
+    get() { return this[KEY]?.fn ?? NOOP; },
+    set(fn) {
+      const rec = this[KEY];
+      if (rec && rec.fn && fn && !String(fn).includes(String(rec.fn).slice(0, 40))) {
+        const chained = String(fn).includes('prev') || String(fn).includes('chained');
+        (chained ? console.info : console.error)(
+          `[obcaudit] ${chained ? 'chained' : 'CLOBBERED'} on "${this.name || this.type}" (${this.uuid.slice(0, 8)})\n`
+          + `  first: ${String(rec.fn).replace(/\s+/g, ' ').slice(0, 110)}\n`
+          + `  then : ${String(fn).replace(/\s+/g, ' ').slice(0, 110)}`);
+      }
+      Object.defineProperty(this, KEY, { value: { fn }, configurable: true, writable: true });
+    },
+  });
+}
 
 const app = document.getElementById('app');
 
