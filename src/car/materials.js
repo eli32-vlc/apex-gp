@@ -48,6 +48,128 @@ function dataTex(bytes, size, colorSpace) {
   return t;
 }
 
+/** sRGB transfer function — authoring reflectance in LINEAR and encoding once. */
+function srgbEnc(x) {
+  const v = clamp(x, 0, 1);
+  return (v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055) * 255;
+}
+
+// ---------------------------------------------------------------------------
+// TOKSVIG MIPS — the fix for the weave aliasing, and it cannot be done with
+// `generateMipmaps`.
+// ---------------------------------------------------------------------------
+//
+// The 5 mm tow pitch is correct in world units and lands at ~2 screen pixels at
+// `chase`. Averaging the ALBEDO and the NORMAL down a mip chain is fine; what
+// breaks is that the ROUGHNESS is averaged too, so a minified texel keeps a
+// crown roughness of ~0.25 while the geometry it now covers contains a dozen
+// tows pointing in a dozen directions. A tight lobe over a surface whose normal
+// is really a wide cone is exactly an undersampled specular: it is what makes
+// the twill resolve as a round-dot halftone at `beauty` and what serrates every
+// diffuser strake and endplate edge at `chase`, because the weave's specular
+// contrast survives all the way to the silhouette.
+//
+// The standard answer (Toksvig 2004) is to fold the NORMAL-MAP VARIANCE into
+// the roughness as it is minified: box-average the normals as vectors, and
+// wherever the average is short — i.e. the normals disagreed — widen the lobe
+// by that much. `1 - |Navg|` is the disagreement, and adding it to r^2 in
+// quadrature is the same convolution a longer filter would have applied.
+//
+// Once roughness rolls off correctly the crown can go BACK to the sharp value
+// the review asked for, because it now only applies where the tow is actually
+// resolved. The anisotropy strength is rolled off by |Navg| for the same
+// reason: an averaged direction is not a direction.
+const TOKSVIG_K = 1.75;
+
+/** Box-halve an RGBA byte image. */
+function halveRGBA(src, w) {
+  const h = w >> 1;
+  const dst = new Uint8Array(h * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < h; x++) {
+      const o = (y * h + x) * 4;
+      for (let c = 0; c < 4; c++) {
+        const a = ((y * 2) * w + x * 2) * 4 + c, b = ((y * 2) * w + x * 2 + 1) * 4 + c;
+        const d = ((y * 2 + 1) * w + x * 2) * 4 + c, e = ((y * 2 + 1) * w + x * 2 + 1) * 4 + c;
+        dst[o + c] = (src[a] + src[b] + src[d] + src[e] + 2) >> 2;
+      }
+    }
+  }
+  return dst;
+}
+
+/**
+ * Build the mip chains for a weave's {normal, orm, aniso} together.
+ *
+ * @param {Uint8Array} nrm0  level-0 tangent normals, RGBA bytes
+ * @param {Uint8Array} orm0  level-0 ORM (G = roughness)
+ * @param {Uint8Array} ani0  level-0 anisotropy (B = strength)
+ * @param {number} size      level-0 side
+ * @returns {{normal:Array, orm:Array, aniso:Array}} mip level arrays, level 0 first
+ */
+function weaveMipChains(nrm0, orm0, ani0, size) {
+  const normal = [{ data: nrm0, width: size, height: size }];
+  const orm = [{ data: orm0, width: size, height: size }];
+  const aniso = [{ data: ani0, width: size, height: size }];
+
+  // Carry the normals as floats so the average is a genuine vector mean rather
+  // than a byte-quantised one; `len` is what the roughness fold consumes.
+  let w = size;
+  let nx = new Float32Array(size * size), ny = new Float32Array(size * size), nz = new Float32Array(size * size);
+  for (let i = 0; i < size * size; i++) {
+    nx[i] = nrm0[i * 4] / 127.5 - 1;
+    ny[i] = nrm0[i * 4 + 1] / 127.5 - 1;
+    nz[i] = nrm0[i * 4 + 2] / 127.5 - 1;
+  }
+  let ormL = orm0, aniL = ani0;
+
+  while (w > 1) {
+    const h = w >> 1;
+    const ox = new Float32Array(h * h), oy = new Float32Array(h * h), oz = new Float32Array(h * h);
+    const nrmB = new Uint8Array(h * h * 4);
+    const ormB = halveRGBA(ormL, w);
+    const aniB = halveRGBA(aniL, w);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < h; x++) {
+        const o = y * h + x;
+        const a = (y * 2) * w + x * 2, b = a + 1, c = a + w, d = c + 1;
+        let X = (nx[a] + nx[b] + nx[c] + nx[d]) * 0.25;
+        let Y = (ny[a] + ny[b] + ny[c] + ny[d]) * 0.25;
+        let Z = (nz[a] + nz[b] + nz[c] + nz[d]) * 0.25;
+        const len = Math.max(1e-4, Math.hypot(X, Y, Z));
+        ox[o] = X; oy[o] = Y; oz[o] = Z;
+        const inv = 1 / len;
+        nrmB[o * 4] = clamp(X * inv * 0.5 + 0.5, 0, 1) * 255;
+        nrmB[o * 4 + 1] = clamp(Y * inv * 0.5 + 0.5, 0, 1) * 255;
+        nrmB[o * 4 + 2] = clamp(Z * inv * 0.5 + 0.5, 0, 1) * 255;
+        nrmB[o * 4 + 3] = 255;
+
+        // Widen the lobe by the disagreement between the four normals.
+        const variance = clamp(1 - Math.min(1, len), 0, 1);
+        const r = ormB[o * 4 + 1] / 255;
+        ormB[o * 4 + 1] = clamp(Math.sqrt(Math.min(1, r * r + TOKSVIG_K * variance)), 0, 1) * 255;
+        // An averaged direction is not a direction.
+        aniB[o * 4 + 2] = aniB[o * 4 + 2] * Math.min(1, len);
+      }
+    }
+    normal.push({ data: nrmB, width: h, height: h });
+    orm.push({ data: ormB, width: h, height: h });
+    aniso.push({ data: aniB, width: h, height: h });
+    nx = ox; ny = oy; nz = oz;
+    ormL = ormB; aniL = aniB; w = h;
+  }
+  return { normal, orm, aniso };
+}
+
+/** A DataTexture whose mip chain was baked above, not generated by the driver. */
+function mippedTex(levels, size, colorSpace) {
+  const t = dataTex(levels[0].data, size, colorSpace);
+  t.mipmaps = levels;
+  t.generateMipmaps = false;
+  t.needsUpdate = true;
+  return t;
+}
+
 function normalFromHeight(h, size, strength) {
   const px = new Uint8Array(size * size * 4);
   const at = (x, y) => h[(((y % size) + size) % size) * size + (((x % size) + size) % size)];
@@ -122,16 +244,31 @@ function carbonWeaveMaps() {
         // the read is moved into the specular below (anisotropy + a wider crown /
         // interstice roughness split). The weave should VANISH in shade and BLAZE
         // in the highlight.
-        const l = 0.030 + bulge * 0.012 * dip + fil * 0.006 + grain * 0.003;
+        // ROUND 5 — THIS WAS AUTHORED IN THE WRONG SPACE, and it is the reason
+        // every carbon part on this car needed a huge reflection gain propping
+        // it up. `l` ran 0.030..0.048 and was written STRAIGHT into an
+        // `SRGBColorSpace` texture, so the renderer decoded it as
+        // (0.030/12.92 .. ) -> about 0.0023..0.0055 LINEAR reflectance. Cured
+        // pre-preg carbon measures 0.02..0.045 linear. The bucket was therefore
+        // an order of magnitude too dark, the diffuse term could not light it,
+        // and the only thing keeping the front wing visible was a specular gain
+        // of 1.83 physical pointed at a blue sky — which is precisely the cobalt
+        // finding. Author the reflectance in LINEAR and encode it once.
+        const l = 0.0205 + bulge * 0.0135 * dip + fil * 0.0055 + grain * 0.0035;
         const i = (y * SIZE + x) * 4;
         // Tint: epoxy over black filament is very slightly COOL, but 1.14 in blue
         // against 0.96 in red is a 19 % channel spread, and on a large flat panel
         // (front wing, endplates, floor edge) that silhouettes as navy plastic
         // rather than as carbon. 1.05 / 0.99 keeps the resin's cool cast at the
         // few-per-cent level a photograph shows.
-        albedo[i] = clamp(l * 0.99, 0, 1) * 255;
-        albedo[i + 1] = clamp(l * 1.00, 0, 1) * 255;
-        albedo[i + 2] = clamp(l * 1.05, 0, 1) * 255;
+        // NEAR-NEUTRAL, and warm rather than cool. A 5 % blue lift in the albedo
+        // survives every lighting change and stacks with a sky-coloured
+        // reflection; measured, that stack is what put the largest carbon area
+        // on the car at B-R +38.6. The resin's cool cast belongs in the
+        // specular, where `apexEnvGain.z` now controls it.
+        albedo[i] = srgbEnc(l * 1.010);
+        albedo[i + 1] = srgbEnc(l * 1.000);
+        albedo[i + 2] = srgbEnc(l * 0.985);
         albedo[i + 3] = 255;
 
         height[y * SIZE + x] = bulge * dip * 0.86 + fil * 0.06;
@@ -159,8 +296,18 @@ function carbonWeaveMaps() {
         // and it makes the sheen TRAVEL across a panel instead of flicking.
         const edge = 1 - bulge;
         const sheenBreak = (fbm(u, v, { freq: 1.7, octaves: 2, seed: 401 }) - 0.5) * 0.13;
-        orm[i] = clamp(0.42 + bulge * 0.58, 0, 1) * 255;
-        orm[i + 1] = clamp(0.28 + edge * 0.34 - fil * 0.06 + grain * 0.05 + sheenBreak, 0.12, 0.85) * 255;
+        // ROUND 5. Back to the 0.22-ish crown the review asked for, now that
+        // `weaveMipChains` widens the lobe as the tow stops being resolved:
+        // 0.23 + edge*0.40 is 0.23..0.63, the full shade-to-blaze swing, and
+        // minification opens it instead of shimmering it.
+        // AO floor 0.42 -> 0.56. This is a 5 mm tow crossing, not a crevice:
+        // 0.42 was occluding 58 % of the ambient over the whole interstice, and
+        // on a bucket that is almost entirely ambient-lit (an aero element in
+        // the nose's shadow) that alone took the front wing to a third of the
+        // luminance the geometry deserves. Real weave AO measures ~0.65 in the
+        // valley.
+        orm[i] = clamp(0.56 + bulge * 0.44, 0, 1) * 255;
+        orm[i + 1] = clamp(0.23 + edge * 0.40 - fil * 0.06 + grain * 0.05 + sheenBreak, 0.12, 0.88) * 255;
         orm[i + 2] = clamp(0.10 + bulge * 0.16, 0, 1) * 255;
         orm[i + 3] = 255;
 
@@ -175,11 +322,12 @@ function carbonWeaveMaps() {
       }
     }
 
+    const chains = weaveMipChains(normalFromHeight(height, SIZE, 2.2), orm, aniso, SIZE);
     return {
       map: dataTex(albedo, SIZE, THREE.SRGBColorSpace),
-      normalMap: normalTex(normalFromHeight(height, SIZE, 2.2), SIZE),
-      ormMap: dataTex(orm, SIZE, THREE.NoColorSpace),
-      anisotropyMap: dataTex(aniso, SIZE, THREE.NoColorSpace),
+      normalMap: mippedTex(chains.normal, SIZE, THREE.NoColorSpace),
+      ormMap: mippedTex(chains.orm, SIZE, THREE.NoColorSpace),
+      anisotropyMap: mippedTex(chains.aniso, SIZE, THREE.NoColorSpace),
       worldSize: 0.25,
     };
   });
@@ -434,7 +582,7 @@ const ENV_GROUND = { value: new THREE.Vector4(0.130, 0.124, 0.118, 0.40) };
 const ENV_SKY_CURVE = { value: new THREE.Vector3(0.45, 1.60, 0.90) };
 
 const APEX_ENV_GROUND = /* glsl */`
-uniform vec2 apexEnvGain;
+uniform vec3 apexEnvGain;
 uniform vec4 apexGround;
 uniform vec3 apexSkyCurve;
 
@@ -489,7 +637,22 @@ const ENV_PARS = APEX_ENV_GROUND + THREE.ShaderChunk.envmap_physical_pars_fragme
     'return PI * envMapColor.rgb * envMapIntensity * apexEnvGain.x;')
   .replace('return envMapColor.rgb * envMapIntensity;',
     'vec3 apexSkyAvg = textureCubeUV( envMap, vec3( 0.0, 1.0, 0.0 ), 1.0 ).rgb * envMapIntensity;\n'
-    + '\t\t\treturn apexGroundProbe( envMapColor.rgb * envMapIntensity, apexSkyAvg, reflectVec, roughness ) * apexEnvGain.y;');
+    + '\t\t\tvec3 apexRad = apexGroundProbe( envMapColor.rgb * envMapIntensity, apexSkyAvg, reflectVec, roughness );\n'
+    // SPECULAR DESATURATION (apexEnvGain.z), and it is the fix for cobalt carbon.
+    // A dark, near-black part under an open sky has NO diffuse colour of its own
+    // to compete with its own reflection, so whatever hue the probe carries is
+    // the hue of the part: measured on `beauty`, the front wing read
+    // 10/19/49 (B-R +39, sat 0.79) and setting this material's specular gain to
+    // zero took it to 1/1/13 — the cobalt was ENTIRELY the reflected sky, not
+    // the albedo and not the ambient (the diffuse gain measured pixel-neutral).
+    // Physically the missing term is that an epoxy resin coat over black
+    // filament is a broadband dielectric mirror sitting inside a wing box: it
+    // sees the underside of the nose, the tyres and the road far more than it
+    // sees zenith. Rather than fake that with an occlusion map that does not
+    // exist, roll the CHROMA of the reflection toward its own luminance by a
+    // per-material amount. Paint keeps its sky colour (z = 0) because a lacquered
+    // flank genuinely does mirror a blue sky; carbon does not.
+    + '\t\t\treturn mix( apexRad, vec3( dot( apexRad, vec3( 0.2126, 0.7152, 0.0722 ) ) ), apexEnvGain.z ) * apexEnvGain.y;');
 
 /**
  * THE REFLECTION IS NOT A LIGHTING KNOB, AND THIS IS WHAT KEEPS THEM APART.
@@ -522,10 +685,10 @@ const ENV_SPEC_NORM = 1 / 2.15;
  *
  * @param {THREE.Material} mat  a material that has been through `envResponse`
  */
-export function setEnvGain(mat, diffuse, specular) {
+export function setEnvGain(mat, diffuse, specular, desat) {
   const g = mat.userData && mat.userData.envGain;
-  if (!g || !g.isVector2) return mat;
-  g.set(diffuse, specular * ENV_SPEC_NORM);
+  if (!g || !g.isVector3) return mat;
+  g.set(diffuse, specular * ENV_SPEC_NORM, desat ?? g.z);
   return mat;
 }
 
@@ -542,9 +705,14 @@ export function setEnvGain(mat, diffuse, specular) {
  * its `envGain` decays to a plain `{x, y}`. Every clone below is therefore run
  * through `envResponse` again.
  */
-function envResponse(mat, diffuse, specular) {
-  const gain = new THREE.Vector2(diffuse, specular * ENV_SPEC_NORM);
+function envResponse(mat, diffuse, specular, desat = 0) {
+  const gain = new THREE.Vector3(diffuse, specular * ENV_SPEC_NORM, desat);
   mat.userData.envGain = gain;
+  // The two shared probe uniforms, published so a live sweep can reach them
+  // (tools/_r5.mjs). They are the SAME objects every patched material uses, so
+  // writing one retunes the horizon on the whole car.
+  mat.userData.apexGround = ENV_GROUND.value;
+  mat.userData.apexSkyCurve = ENV_SKY_CURVE.value;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.apexEnvGain = { value: gain };
     // ONE shared uniform object for every patched material on all twenty cars,
@@ -568,7 +736,7 @@ function envResponse(mat, diffuse, specular) {
   // and feeding it back in would normalise the clone twice.
   mat.clone = function cloneWithEnv() {
     const c = Object.getPrototypeOf(this).clone.call(this);
-    return envResponse(c, gain.x, specular);
+    return envResponse(c, gain.x, specular, gain.z);
   };
   return mat;
 }
@@ -636,8 +804,57 @@ function envResponse(mat, diffuse, specular) {
  * at `front` against the new lighting: 0.42 still carries a violet cast on the
  * nose and a magenta trace on the tub shoulders, 0.30 is clean and still shows
  * the coat's highlight running down the tub crown, 0.20 goes flat.
+ *
+ * EVERYTHING FROM 'ROUND 4 INTEGRATION' TO HERE IS WRONG, and it is kept only
+ * so the same mistake is not made a fourth time. Both sweeps it rests on were
+ * taken through a uniform that `capture()` overwrites — see below.
+ *
+ * ---------------------------------------------------------------------------
+ * ROUND 5 — THE NUMBER IN THIS FILE WAS NEVER THE NUMBER ON SCREEN.
+ * ---------------------------------------------------------------------------
+ *
+ * Two measurement bugs have been feeding each other for three rounds.
+ *
+ * 1. `setWetness()` wrote `paint.userData.envGain.set(PAINT_ENV[0], 0.30)` —
+ *    RAW, bypassing `ENV_SPEC_NORM`, where the constructor writes
+ *    `0.30 * (1/2.15)`. `capture()` runs the weather state on every staged shot
+ *    and `weather.setState` calls `setWetness`, so EVERY capture ever measured
+ *    ran at gain 0.30, i.e. 2.15x what this constant claims and 0.645 in
+ *    physical (environmentIntensity = 1) units. Both paths now go through
+ *    `setEnvGain`, so the constant below is what ships.
+ *
+ * 2. Round 4's sweep ("a gain of TWENTY is pixel-identical to a gain of ZERO")
+ *    poked `userData.envGain` and then called `capture()` — which runs
+ *    `setWetness` and overwrites it. Five variants, one frame. Re-run with the
+ *    override applied AFTER staging (tools/_r5.mjs), on `beauty`, patch
+ *    (900,520,140x40) on the sunlit tub shoulder:
+ *
+ *        physical gain   0.00      0.645(ship)   6.45
+ *        rgb             64/36/32  70/43/46      83/69/76
+ *        saturation      0.497     0.387         0.174
+ *
+ *    It is not inert. It is a live, monotone lever, and 0.30 was simply low.
  */
-const PAINT_ENV = [0.94, 0.30];
+const PAINT_ENV = [0.94, 0.80, 0.75];
+//                  ^ambient  ^reflection  ^specular desaturation
+//
+// The DESATURATION is what lets the reflection go up 2.7x without the nose cone
+// going violet. A metallic basecoat's Fresnel runs to 1.0 at grazing incidence,
+// where it stops tinting and hands back the raw sky — and a head-on nose is
+// almost entirely grazing, which is the "pink smear" this file has logged four
+// times. Rolling the reflected CHROMA (not its energy) toward luminance leaves
+// the band on the flank exactly as bright while taking the blue out of the
+// grazing lobe. Measured at `front`, nose patch (770,425,80x55), B-R:
+//
+//     r4 shipped                                          -102.3
+//     metalness 0.54, reflection 0.95, desat 0.00           -64.8   (violet)
+//     metalness 0.44, reflection 0.80, desat 0.65           -98.0
+//     metalness 0.44, reflection 0.80, desat 0.90          -108.4
+
+/** Gloss carbon: [ambient, reflection, specular desaturation]. */
+const CARBON_ENV = [1.30, 1.10, 0.55];
+/** Matte carbon — see the cobalt note on `apexEnvGain.z`. */
+const CARBON_MATTE_ENV = [1.05, 1.05, 0.80];
 
 /**
  * @param {object} team          entry from car/livery.js TEAMS
@@ -699,8 +916,9 @@ export function createCarMaterials(team, liveryMap) {
   // with a saturation of 0.06 — flat plastic slabs. Autoclaved carbon under a
   // satin coat is darker than that and gets its read from the anisotropic streak,
   // not from ambient.
-  const carbon = envResponse(makeCarbon(wingWeave, true), 1.0, 1.15);
-  const carbonMatte = envResponse(makeCarbon(floorWeave, false), 1.00, 0.85);
+  const carbon = envResponse(makeCarbon(wingWeave, true), CARBON_ENV[0], CARBON_ENV[1], CARBON_ENV[2]);
+  const carbonMatte = envResponse(makeCarbon(floorWeave, false),
+    CARBON_MATTE_ENV[0], CARBON_MATTE_ENV[1], CARBON_MATTE_ENV[2]);
   // The light-grey block dead-centre in `front`, logged in round 2 and round 3
   // and blamed both times on a missing texture. It is the FLOOR — raycast at
   // (770, 522) hits car-local (0.16, 0.03, -0.25) with normal (0, 1, 0), i.e.
@@ -717,7 +935,21 @@ export function createCarMaterials(team, liveryMap) {
   // gain moved both hard. 0.85 is where the wing elements get their form and
   // their trailing-edge line back and the block still measures 44 against the
   // 120 that was logged.
-  carbonMatte.color = new THREE.Color(0xcfcdcb);
+  // WHITE, because the weave now carries a real reflectance of its own.
+  //
+  // 0xcfcdcb was a fudge factor standing in for a texture that was ten times too
+  // dark (see the albedo note in `carbonWeaveMaps`). Measured on `beauty`, patch
+  // (800,600,200x60) — the largest carbon area on the car:
+  //
+  //     r4 shipped                  10.1/18.5/48.9   B-R +38.7  sat 0.79  Y 18.9
+  //     linear albedo + desat,      8.2/ 7.7/17.5    B-R  +9.3  sat 0.56  Y  8.5
+  //       colour still 0xcfcdcb
+  //     ... with colour 0xffffff   19.5/17.0/24.9    B-R  +5.4  sat 0.32  Y 18.1
+  //
+  // i.e. the cobalt is gone (B-R +38.7 -> +5.4, saturation 0.79 -> 0.32) at the
+  // SAME luminance the frame had before, which is the half of this the review
+  // was explicit about and the half a darker albedo would have failed.
+  carbonMatte.color = new THREE.Color(0xffffff);
 
   // --- painted bodywork ----------------------------------------------------
   //
@@ -762,7 +994,30 @@ export function createCarMaterials(team, liveryMap) {
     roughnessMap: body.ormMap,
     metalnessMap: body.ormMap,
     roughness: 1,
-    metalness: (team.metallic ?? 0.25) * 0.70,
+    // THE FLANK IS A CURVED MIRROR, AND FRESNEL ALONE CANNOT MAKE IT ONE.
+    //
+    // The blind-test note is that a broadcast side-on shot reads a bright sky
+    // band across the upper flank, a transition at the horizon and a dark
+    // reflected-track band below it. Three rounds tried to buy that with the
+    // clearcoat's env gain and it cannot be bought there: a tower camera is
+    // ~30 deg off broadside, and a DIELECTRIC coat at 30 deg hands back F0 =
+    // 0.04, about 5 %. Swept live on `tv` (tools/_r5.mjs, override applied
+    // after staging), the whole probe retune — tarmac 0.130 -> 0.070, trackside
+    // band 0.40 -> 0.26, sky curve gain 1.6 -> 2.1, reflection 0.95 -> 1.6 —
+    // moved the flank patch by ONE code value. There is nothing wrong with the
+    // probe; there is 5 % of it arriving.
+    //
+    // What is actually missing is that F1 livery is a METALLIC BASECOAT. An
+    // aluminium-flake base has F0 = its own albedo, not 0.04, so it reflects the
+    // environment at every angle and reflects it TINTED — which is why a real
+    // red sidepod shows a dark red-black track band and a hot red-white sky
+    // band instead of washing to grey. 0.175 (the old 0.25 * 0.70) is a solid
+    // non-metallic lacquer. Swept at `tv`: 0.35 / 0.55 / 0.75 — the band appears
+    // between 0.35 and 0.55, and by 0.75 the coat's micro-relief starts
+    // silhouetting as a quilt on the engine cover. Flank patch saturation goes
+    // 0.458 -> 0.487 across the change, i.e. the livery gets MORE saturated, not
+    // washed, which is the difference between this lever and a bigger gain.
+    metalness: clamp(0.24 + (team.metallic ?? 0.25) * 0.80, 0, 0.78),
     clearcoat: 1,
     clearcoatMap: body.clearcoatMap,
     clearcoatRoughness: 1,
@@ -771,9 +1026,9 @@ export function createCarMaterials(team, liveryMap) {
     clearcoatNormalScale: new THREE.Vector2(0.34, 0.34),
     specularIntensity: 1.0,
     sheen: 0.0,
-  }), PAINT_ENV[0], PAINT_ENV[1]);
+  }), PAINT_ENV[0], PAINT_ENV[1], PAINT_ENV[2]);
 
-  const paintSecondary = envResponse(paint.clone(), PAINT_ENV[0], PAINT_ENV[1]);
+  const paintSecondary = envResponse(paint.clone(), PAINT_ENV[0], PAINT_ENV[1], PAINT_ENV[2]);
   paintSecondary.map = null;
   paintSecondary.normalMap = null;
   paintSecondary.color = new THREE.Color(team.secondary);
@@ -980,16 +1235,19 @@ export function createCarMaterials(team, liveryMap) {
       const x = clamp(w, 0, 1);
       paint.clearcoatRoughness = lerp(1, 0.30, x);
       paint.roughness = lerp(baseRough.paint, 0.42, x);
-      paint.userData.envGain.set(PAINT_ENV[0], lerp(PAINT_ENV[1], 1.05, x));
+      setEnvGain(paint, PAINT_ENV[0], lerp(PAINT_ENV[1], 1.60, x), lerp(PAINT_ENV[2], 0.10, x));
       paintSecondary.userData.envGain.copy(paint.userData.envGain);
       carbon.clearcoatRoughness = lerp(baseRough.carbonCC, 0.02, x);
-      carbon.userData.envGain.set(1.0, lerp(1.15, 1.85, x));
+      // Wet carbon reflects a REAL image, so the desaturation that stops a dry
+      // resin coat going cobalt is ramped out as the water film takes over.
+      setEnvGain(carbon, CARBON_ENV[0], lerp(CARBON_ENV[1], 1.85, x), lerp(CARBON_ENV[2], 0.15, x));
       carbonMatte.clearcoat = lerp(0.55, 0.95, x);
       carbonMatte.clearcoatRoughness = lerp(0.20, 0.06, x);
-      carbonMatte.userData.envGain.set(1.00, lerp(0.85, 1.45, x));
+      setEnvGain(carbonMatte, CARBON_MATTE_ENV[0], lerp(CARBON_MATTE_ENV[1], 1.45, x),
+        lerp(CARBON_MATTE_ENV[2], 0.15, x));
       tyre.roughness = lerp(baseRough.tyre, 0.42, x);
-      tyre.userData.envGain.set(0.60, lerp(0.45, 1.60, x));
-      metal.userData.envGain.set(1.0, lerp(1.50, 1.90, x));
+      setEnvGain(tyre, 0.60, lerp(0.45, 1.60, x));
+      setEnvGain(metal, 1.0, lerp(1.50, 1.90, x));
     },
 
     /** Grazing-angle rain-light halo used by weather.js. */

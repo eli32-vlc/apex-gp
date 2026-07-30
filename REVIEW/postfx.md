@@ -1,65 +1,67 @@
-# Round-4 findings — postfx
+# Round-5 findings — postfx
 
 Files you own: `src/render/postfx.js`
 
-5 findings (1 fatal).
+5 findings (2 fatal).
 
-## 1. [FATAL] src/render/postfx.js (MOTION_BLUR_FRAG / settings.motionBlur)
+## 1. [FATAL] render/postfx.js
 
-**Defect:** The chase-locked hero car is smeared. The McGuire classification fix landed (the code comment even claims 'a chase-locked car ... stays pin sharp') but the frame does not show it — the car is as soft as the road. Root cause is the near-field ceiling: maxPixelsFrac 0.033 x 900 x nearFactor 1.0 = ~30 px, and at the car's ~8 m depth the grade barely reduces it (k~0.99). Any residual camera-spring yaw/pitch relative to the car therefore gets amplified to up to 30 px of smear on the subject, plus shutter 0.50 x shutterTrim 1.19 = 0.595 (a 214-degree shutter, well past the 180-degree cinematic standard).
+**Defect:** The ego-subject protection is derived from screen velocity, and the comment at postfx.js:571-575 deliberately excludes the wheels — but the implementation blurs the wheel's SILHOUETTE, not just its surface. Rotation cannot move the boundary of a circle; a spinning wheel's outline is invariant. In shots/r4-motion-chase.png the left rear tyre has no edge whatsoever (formless olive ellipse, colour bled in from outside the object), and in shots/r4-motion-hud.png both rear tyres fade into the tarmac as soft gradients with no rim, no sidewall, no brake glow. This is now the single loudest 'screen-space hack' tell in the frame, and it got MORE visible this round precisely because everything bolted to it is pin sharp.
 
-**Prescribed fix:** Two changes. (1) Tag the player car's meshes (userData.isEgoSubject) and clamp their velocity-buffer output to <=2 px in the g-buffer prepass material, so the subject is sharp by construction regardless of camera spring. (2) Drop shutterTrim to 1.0 (shutter 0.50 = 180 degrees) and cut maxPixelsFrac to ~0.016 (~14 px at 900p, which is where F1 24's onboard actually sits); compensate for lost ground streak by raising nearFactor's reach (gradeNear 2.0) rather than by raising the ceiling. Re-capture chase and confirm the wing endplate edge and the '16' are crisp.
+**Prescribed fix:** Two changes. (1) Make the motion-blur gather depth-aware: reject or heavily down-weight taps whose linear depth differs from the centre pixel by more than ~0.4 m, so the ground's 226 px/frame velocity can never gather colour across the tyre boundary. That alone restores the silhouette without touching the tangential smear. (2) Confine the wheel's own blur to its tangential axis: the spin group already writes correct velocity, so clamp the gather direction to the projected tangential vector and cap it at ~24 px so the tread band smears into a spun ring while the outer edge stays hard.
 
-## 2. [MAJOR] src/render/postfx.js (motionBlur far grade + dof.farField)
+## 2. [FATAL] render/postfx.js + fx/particles.js
 
-**Defect:** The whole deep field is mush. farField {coc: 2.6, start: 55, end: 420} plus farFactor 0.10 leaves the 150 m grandstand crowd as coloured noise with no individual figures and the hoardings horizontally streaked to illegibility (see /tmp/r3h-stand.png). At 333 km/h a 200 m object subtends sub-pixel motion over a 1/60 s shutter — this is grossly over-applied. F1 24 keeps the chase-cam background essentially sharp and reserves DOF for replay/photo mode.
+**Defect:** Zero contact occlusion under the hero car. In shots/r4-motion-hud.png the tarmac directly beneath the floor, between the rear tyres and under the diffuser is the same luminance as tarmac 3 m behind. Same in chase. The car is a sticker on the road. GTAO is not reaching those fragments — the near tarmac is fully motion-blurred before AO can bite, and the AO world radius is smaller than the floor-to-ground gap.
 
-**Prescribed fix:** Set dof.farField.coc to ~1.2 and push start to 120 m for the chase/hud camera modes (keep the 2.6 for hero/beauty/wheel, where it looks excellent). Drop motionBlur.farFactor to 0.05.
+**Prescribed fix:** Order AO before the near-field smear so the gather blurs an already-occluded surface, and add a cheap contact-darkening proxy: one ground-projected multiply card per car, sized to the floor plan, ~0.45 opacity, soft-edged, drawn with polygonOffset. Every Codemasters title has this exact card; it is the cheapest grounding win available and it costs one draw call per car.
 
-## 3. [MINOR] render/postfx.js
+## 3. [MAJOR] render/postfx.js
 
-**Defect:** Pale circular bokeh blobs scattered across the tarmac in shots/r3-world-tv.png and /tmp/ch_l.png. They sit on the road surface, are the same size everywhere regardless of depth, and read as lens smudges or dirt on the sensor rather than as airborne dust.
+**Defect:** The near-tarmac blur is undersampled and destroys albedo. At 2x (x=0..560 y=300..700 of chase) the smear shows discrete parallel ghost stripes rather than a continuous streak, and the asphalt's aggregate, tar seams, racing line and rubber marbles are all gone — the road is a flat purple-grey gradient. Real motion blur preserves variation ACROSS the streak direction.
 
-**Prescribed fix:** If these are dust particles they need depth-correct sizing (`fx.setViewport` per the contract) and a much lower alpha; if they are a DOF bokeh kernel artifact, they are firing on in-focus pixels and the CoC threshold needs raising.
+**Prescribed fix:** Jitter each tap's offset per-pixel with a blue-noise/interleaved-gradient dither keyed to gl_FragCoord (breaks the banding into grain at zero cost), and blend the gathered result toward a small-radius (2-3 px) sample of the unblurred source at ~15-20% so the low-frequency albedo survives the smear.
 
-## 4. [MINOR] src/render/postfx.js (neighbourMax dilation) + src/fx/particles.js
+## 4. [MINOR] render/postfx.js / core/engine.js
 
-**Defect:** Velocity dilation ghosting: dark translucent smears bleed off the car's silhouette onto the tarmac either side of it in shots/r3-motion-hud.png. Separately, flat grey discs (tyre-smoke sprites) sit on the road near the car reading as soft grey blobs rather than smoke.
+**Defect:** Cockpit is the only gameplay camera under budget: 13.58 ms batch at 1600x900 (rafFps 63.4), which STATUS.md already concedes is 52-56 fps at 1080p. The camera a player spends a whole race in should not be the slowest one.
 
-**Prescribed fix:** Ghosting should shrink substantially once the ego-subject velocity clamp from the fatal finding lands; if any remains, weight the neighbour-max tap by a depth-similarity term so a far tile cannot dilate over a near silhouette. For the sprites, add a soft alpha falloff and reduce sprite size so they do not present as hard discs.
+**Prescribed fix:** Add the cockpit-specific budget STATUS.md already scopes: drop shadow cascade 3 when the near field fills the frame, halve GTAO resolution, and skip the far-DOF pass (there is nothing at the focal far plane behind a halo).
 
-## 5. [MINOR] src/car/wheels.js + src/render/postfx.js
+## 5. [MINOR] render/postfx.js
 
-**Defect:** No readable rotational wheel blur in any motion frame. At 333 km/h the tyres in shots/r3-motion-hud.png are formless dark blobs — you cannot tell they are rotating, only that they are soft, and the yellow sidewall band does not resolve as a continuous spun ring. In F1 24 the spun tyre is one of the loudest speed cues.
+**Defect:** The racing surface carries a ~6% magenta tint — `wide` track samples RGB (87,82,84), green channel 5 units low against both red and blue. On the biggest surface in every frame this is what makes the tarmac read violet rather than as asphalt.
 
-**Prescribed fix:** Once the car body is clamped sharp, exclude the wheel meshes from that clamp so they retain their true rotational velocity in the g-buffer, and make sure the wheel's per-vertex velocity uses the spin transform rather than only the hub's rigid motion. The sidewall lettering should smear into a ring while the tyre's silhouette stays hard.
+**Prescribed fix:** Neutralise the LUT's midtone in the 0.08-0.15 luma band, or pull the shadowTint magenta out of makeLookLUT. Real dry asphalt should sit neutral-to-very-slightly-warm at mid grey.
 
 
 ---
-# REGRESSIONS logged this round (all modules — fix any that are yours)
+# ALL 14 REGRESSIONS logged against round 4 (fix any that are yours)
 
-- ASPHALT DETAIL LOST. r2's tarmac (shots/r2-world-wide.png, r2-world-tv.png) had tonal patchwork, tar-crack networks and skid marks. r3's is a flat featureless wash — in shots/r3-world-chase.png the 3 m of road directly in front of the camera has literally zero visible texture, and in shots/r3-world-tv.png the only structure present is the tiling artifact itself.
+- chase: crushed blacks nearly tripled. Pixels below L=6 went 1.85% -> 4.72%. The hero car's rear wing underside, beam wing, crash structure and diffuser are now a single readable-form-free black slab (shots/r4-motion-chase.png, car crop x=430..1050 y=330..770). A sunlit chase car under an open sky must never crush — sky bounce fills those faces in every reference frame.
 
-- ASPHALT TILE SEAMS INTRODUCED. shots/r3-world-tv.png shows two dead-straight horizontal hairlines running clean across the road surface (visible around 1/3 and 2/3 up the tarmac area) — these are texture repeat boundaries and did not read in r2.
+- chase: aerial perspective is gone. r3 separated the hills, city towers and grandstand with haze; r4's far towers and hillsides now carry the same saturation and local contrast as the mid-ground hoardings, so the frame flattens into one depth plane. You overcorrected the round-3 'photograph of a photograph' note — the fix was to sharpen the far field, not to delete atmospheric falloff.
 
-- SKY EMPTIED ON THE ESTABLISHING SHOTS. r2-world-wide.png had a genuine cloud layer; r3-world-wide.png has a near-featureless pale wash with one faint wisp top-left, and r3-world-tv.png shows no sky at all. Ironically grid and chase clouds got much better — the improvement did not reach the wide/tv sky.
+- hud: highlight range collapsed. Pixels above L=192 fell 13.2% -> 2.15% and mean luminance 81.1 -> 67.8. Some of that is the tighter framing (less sky), but the tarmac itself sits materially lower and the whole frame reads muddy rather than filmic.
 
-- HOARDINGS WASHED OUT IN WIDE. In r2-world-wide.png the advertising ribbon was dense and fully populated. In r3-world-wide.png large stretches are blank white panels with smeared or missing text ("LUMEN", a lone "A", a big empty white slab right of centre) — it reads as unfinished placeholder art.
+- cockpit: the halo void got bigger and the out-of-focus cumulus sitting on top of it got worse. At 2x (shots/r4-motion-cockpit.png x=0..800 y=0..260) that cloud shows a regular diagonal dither weave from the raymarch AND ~200 px of horizontal smear — the exact 'no onboard camera has ever done this' artefact postfx.js:542-546 claims to have graded out.
 
-- TRACKSIDE INTEREST LOST IN WIDE. The blue/red tyre-wall stacks that gave r2's foreground run-off something to look at are gone in r3, replaced by a flat untextured beige sand strip and a bare grey concrete band.
+- Front wing / all `carbonMatte` went cobalt blue. Measured on `beauty`, patch (800,600,200x60): B-R +28.5 (r3) -> +38.6 (r4), saturation 0.63 -> 0.80, mean RGB 9.9/18.2/48.5. The largest carbon area on the car now reads as blue plastic where r3 read as dark slate.
 
-- Wheel material craft went DOWN. r2's rim was a multi-spoke wheel with a legible carbon-twill weave on the spokes, a gold hex centre-lock nut, and a visible brake disc + caliper with real depth and parallax behind the spokes. r3 replaced it with a flat maroon aero cover: geometrically more correct for 2022+ regs, but it has no weave, no metal, no specular highlight anywhere on it, a smooth featureless dome instead of a centre-lock nut, and it hides all the brake hardware behind an opaque plate. Net visual quality lost — see shots/r2-car-wheel.png vs shots/r3-car-wheel.png at the same crop.
+- Floor / diffuser edge at `tv` brightened 74% while the road under it darkened. Same 180x30 patch at (620,560): Ymean 36.1 -> 62.8; the surrounding tarmac at (200,700,300x80) went 57.0 -> 52.7. A sky-facing satin plank is now brighter than the asphalt it hovers over.
 
-- Carbon edge speculars on the front wing lost definition. The r2 wing crop shows a crisp bright trailing-edge highlight and a clearly legible 2x2 twill across the element surface; on the equivalent r3 surfaces the weave only resolves in the brightest lit patches and the surface is otherwise a flat value. Carbon is now bimodal — near-black in shadow, light neutral grey when lit — which reads as plastic, not pre-preg.
+- The carbon twill now resolves as a regular round-dot halftone lattice on the front wing at `beauty` (5x crop), where r3 showed a diagonal hatch. Higher ambient against the same undersampled weave made the aliasing legible instead of noisy.
 
-- The light-grey block under the nose tip (visible dead-centre in shots/r3-car-front.png, the untextured-looking pale rectangle below the yellow chevron) was called out last round and is still there. It is smaller and darker than in r2 but still reads as a default material sitting in the darkest, most focal part of the car.
+- Paint environment specular was reduced, not raised: PAINT_ENV 0.42 -> 0.30 effective (0.30 with ENV_SPEC_NORM 1/2.15 against a 2.15x envMapIntensity). The flank reflection I named last round's deciding factor is measurably weaker in r4 than in r3.
 
-- HERO CAR SHARPNESS. The chase/HUD car is now motion-blurred to background softness. Measured mean gradient over the car region: r2 19.83 -> r3 12.82 (-35%). Carbon weave on the rear wing pylon, panel lines and the wing mainplane edge that were all clearly visible in shots/r2-motion-chase.png are gone in shots/r3-motion-chase.png. This is a direct inversion of the brief (near ground smeared, CAR CRISP).
+- Carbon silhouettes serrate. At `chase` every diffuser strake, endplate leading edge and beam-wing edge shows a regular notched zipper along the boundary (r4c crop at 2.6x) because the weave's specular contrast survives to the silhouette at ~2 px rib pitch.
 
-- HERO CAR EXPOSURE/SEPARATION. Mean luma over the same car region fell 68.6 -> 34.3. The car is now a dark silhouette that barely separates from the tarmac; last round it was clearly lit with readable red/blue livery.
+- Aerial perspective on the far landscape was stripped. Measured on the same crop of `wide`: distant woodland r3 (82,110,79) -> r4 (93,114,66), 13 units of blue removed and saturation raised. The 3 km treeline now sits at full saturation while the 8 km skyline is still correctly hazed, so the depth ordering inverts. r3's horizon read like a photograph; r4's does not.
 
-- GLOBAL FRAME SOFTNESS. Background gradient energy also dropped (12.02 -> 9.78 on the trackside band). Distant grandstand crowd, hoardings and hills are mushier than r2. The frame reads soft rather than fast.
+- Far vegetation silhouette got harder and more cartoon. The woodland is now a legible mass of identical high-contrast green 'pebble' blobs tiling across the whole horizon of `wide`. r3's soft/hazy version was more believable even with its visible rectangular card seams (which r4 did correctly fix).
 
-- MINIMAP LOST INFORMATION. r2 had S1/S2/S3 sector markers and a 'CIRCUIT MAP' label under the track outline; r3 has neither. Sector state is no longer readable from the map.
+- Sky/cloud regressed on `grid` and `chase`. r3's clouds were softer with altitude layering and a milky horizon band; r4's are hard-edged, flat-bottomed white puffs stamped on a more saturated blue, with the horizon haze band gone. Reads as a painted mobile-game skybox.
 
-- NEW GHOSTING ARTIFACTS. shots/r3-motion-hud.png has translucent dark smears bleeding off the car's silhouette onto the tarmac either side of it (around x 620-700 and x 900-1050, y 550-700), plus flat grey out-of-focus discs scattered on the road near the car. Neither existed in r2.
+- The run-off strip between the outer white line and the grass in `wide` was clean dark asphalt in r3; in r4 it is a mottled purple-brown noise field that does not read as gravel, asphalt or dirt — it reads as pixel dirt.
+
+- Sky luminance dropped ~8% (wide sky sample 188,195,188 -> 172,178,172) while the track was lifted ~50%, compressing the sky-to-ground separation that carried the establishing shot in r3.

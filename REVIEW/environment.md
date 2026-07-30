@@ -1,71 +1,85 @@
-# Round-4 findings — environment
+# Round-5 findings — environment
 
 Files you own: `src/track/environment.js`
 
-6 findings (1 fatal).
+8 findings (0 fatal).
 
-## 1. [FATAL] track/environment.js
+## 1. [MAJOR] track/environment.js
 
-**Defect:** The main straight has no grandstands and no crowd. shots/r3-world-grid.png — the defining establishing shot of the whole product — has a bare green field occupying the entire right third behind a single hoarding ribbon and a catch fence, and nothing but the pit building on the left. In shots/r3-world-wide.png the entire panorama contains one marshal hut with a canopy and a single one-pixel-deep strip of crowd sprites at the far corner (crop /tmp/w_far.png): the spectators stand in a flat line on open grass with no stand, no tiering, no roof, no terrace — it reads as a strip of confetti.
+**Defect:** Nothing in the pit lane casts a shadow. In the `grid` frame the pit lane is fully lit (measured 0.205 linear luma, brightest ground in shot) yet all ~40 crew figures, the tyre stacks, the trolleys, the wheel guns and the bollards float with no contact and no cast shadow. The ground-shadow fatal is fixed everywhere except here.
 
-**Prescribed fix:** `Grandstands` must be placed along the start/finish straight on both sides, not only at the one corner. And the crowd needs depth: build the terrace as stepped rows (at minimum 8-12 risers) so the sprite band has real vertical extent and self-occludes, rather than a single instanced row at one height. A grass bank with a scatter of sprites at varying Y is an acceptable cheap alternative for the outfield, but the pit straight needs actual tiered structures.
+**Prescribed fix:** The pit-lane instanced meshes are missing castShadow. Run setShadows(root, true, true) over PitLane and its crew/furniture children, and confirm the pit lane is inside the cascade radius at the grid camera position — probe reports castCount dropping from 366 (tv) to 256 (grid), which suggests the pit-side content is being culled out of the shadow frustum.
 
 ## 2. [MAJOR] track/environment.js
 
-**Defect:** Obvious instancing in the pit crew. Crop /tmp/g_pit.png from shots/r3-world-grid.png shows every orange marshal in an identical running pose and every blue crew member in an identical standing pose — two silhouettes copy-pasted across the whole pit lane, all facing the same way.
+**Defect:** Distant vegetation is a mass of hard-edged, high-contrast, identical green blobs at full saturation across the entire horizon of `wide`, with no distance-based desaturation or haze lift. The tall poplars are flat cards, all the same size and silhouette, visibly repeated. r3's version was softer and read better; r4 fixed the card seams but broke the read.
 
-**Prescribed fix:** Add at least 4-6 pose variants per crew type and randomise limb rotation per instance from `rngFor('env/pitcrew')`. Cheapest credible version: keep one mesh but jitter the per-instance yaw, a small lean and a shoulder/arm bone offset so no two silhouettes match.
+**Prescribed fix:** Restore aerial perspective on FarLandscape/Woodland: lerp albedo toward the sky horizon colour and drop saturation as a function of distance, tuned so a 3 km treeline sits between the 200 m trees and the 8 km skyline. Add 3-4 canopy silhouette variants and per-instance scale/hue jitter so the blob repeat stops being legible.
 
 ## 3. [MAJOR] track/environment.js
 
-**Defect:** The pit boxes are blown flat white. In /tmp/g_pit.png each pit box is a uniform pure-white rectangle at clipping with zero texture, zero shading and zero markings — no team logo, no box number, no equipment, no tyre sets, no wheel guns, no pit gantry. They read as sheets of paper laid on the tarmac, and they are the brightest thing in the frame.
+**Defect:** The pit garages — the single largest structure in the `grid` frame — are untextured flat mid-grey boxes with dark rectangular openings, a couple of white cuboids inside, and no interior lighting, depth or equipment. Reads as blockout geometry that shipped.
 
-**Prescribed fix:** Drop the pit-box albedo to a worn concrete/painted-line value (~0.55 linear, not 1.0) using `paintedLine({ wear })` rather than a flat white material, stencil the team name and box number into each, and scatter tyre stacks, a wheel gun trolley and a fuel rig per box (the trolley and barrel assets already exist elsewhere in the frame).
+**Prescribed fix:** Give the garage bays a recessed interior box with a warm interior light, a back wall with team graphics, a roller-door lintel, floor markings and a few silhouette props (toolboxes, tyre sets, a hanging gantry). Even three depth planes per bay would remove the flat read.
 
 ## 4. [MAJOR] track/environment.js
 
-**Defect:** Terrain-to-track transitions are razor-straight geometric seams. In /tmp/w_c2.png the grass meets the tarmac on a single hard pixel line with no verge, no dirt spill, no gravel scatter and no grass overhang. Same in shots/r3-world-grid.png where the lurid green field meets the concrete on a perfectly clean edge. The run-off in shots/r3-world-wide.png is a flat untextured beige band with a sharp boundary at both edges.
+**Defect:** Grandstand structure is an extruded slab roof sitting on plain rectangular columns — no truss, no purlins, no fascia depth, no underside detail. The crowd is a wall of identically-posed standing sprites in perfect rows: nobody seated, no aisles, no visible steps, and in `grid` the whole stand is one unlit black mass with zero tonal gradation.
 
-**Prescribed fix:** Blend the edge in the ground shader: a 0.3-0.6 m band where the grass albedo/roughness lerps into a dirty tarmac tone driven by a noise mask, plus a row of alpha-tested grass cards straddling the seam so the silhouette is broken. Give the sand run-off actual gravel maps (`gravel()` already exists at 1.5 m worldSize) with tyre-drag ruts near the track edge.
+**Prescribed fix:** Add a simple lattice truss to the roof edge and purlins to the underside (instanced, cheap). Mix seated and standing crowd cells in the atlas, cut vertical aisle gaps every ~12 columns, and give the stand a front-to-back ambient gradient so the front rows catch sky light.
 
 ## 5. [MINOR] track/environment.js
 
-**Defect:** Hoarding ribbon in shots/r3-world-wide.png is washed out with large blank white panels and unreadable smeared text (crop /tmp/w_fg.png: a lone "A", a big empty white slab right of "LUMEN", "VALCVON ZENITH" illegible). The same boards read perfectly in shots/r3-world-tv.png, so this is a mip/LOD problem, not an art problem.
+**Defect:** A tree/foliage card intersects the interior of the main grandstand — a floating green blob visible inside the structure at the same world position in both `grid` (approx x520,y350 of the stand crop) and `beauty` (approx x520,y215).
 
-**Prescribed fix:** The board atlas is mipping down to white. Generate the hoarding texture with a padded atlas and explicit mip chain that preserves the mean colour of each panel, or fall back to a per-panel flat team colour beyond ~120 m instead of letting the text mip toward white.
+**Prescribed fix:** Add a rejection test in the tree scatter against the SpectatorEstate/Grandstands footprint volumes, not just the track corridor.
 
 ## 6. [MINOR] track/environment.js
 
-**Defect:** The foreground guardrail in shots/r3-world-wide.png is perfectly uniform — identical post spacing, identical rail segment, one flat grey tone, duplicated as two dead-parallel runs. No dents, no dirt streaks, no colour variation, no sponsor wrap.
+**Defect:** There is no astroturf or green transition strip outboard of any kerb, and the grass tufts along the barrier in `beauty` are identical, evenly spaced on a perfect line, and sprout directly out of the tarmac edge with no soil or verge transition.
 
-**Prescribed fix:** Vary post spacing by a few percent per instance from a seeded rng, add a dirt/rust gradient at the base of the rail in the material, and break the run every ~30 m with an access gate or a marshal opening.
+**Prescribed fix:** Add the green transition strip to corridorAt's outboard sequence, and jitter the grass-card scatter with a soil/dirt gradient card at the tarmac boundary.
+
+## 7. [MINOR] track/environment.js
+
+**Defect:** The run-off band between the outer white line and the grass in `wide` is a mottled purple-brown noise field that reads as neither gravel, asphalt nor dirt. It was clean dark asphalt in r3.
+
+**Prescribed fix:** Pick one material per corridor segment and commit: either gravel() at its real 1.5 m worldSize with a warm neutral tint, or asphalt run-off at a lighter, greyer value than the racing surface. Remove the violet from whichever noise layer is currently on it.
+
+## 8. [MINOR] track/environment.js
+
+**Defect:** Heavy aliasing on catch-fence wires, grandstand handrails and the distant white lines in `grid` and `beauty`. The crowd sprite field in particular is a noise storm that will crawl in motion.
+
+**Prescribed fix:** Mip-bias the fence and crowd alpha maps toward blur with distance, or swap the fence to a distance-faded alpha-blended sheet past ~40 m. SMAA is not going to save a 1-pixel wire grid.
 
 
 ---
-# REGRESSIONS logged this round (all modules — fix any that are yours)
+# ALL 14 REGRESSIONS logged against round 4 (fix any that are yours)
 
-- ASPHALT DETAIL LOST. r2's tarmac (shots/r2-world-wide.png, r2-world-tv.png) had tonal patchwork, tar-crack networks and skid marks. r3's is a flat featureless wash — in shots/r3-world-chase.png the 3 m of road directly in front of the camera has literally zero visible texture, and in shots/r3-world-tv.png the only structure present is the tiling artifact itself.
+- chase: crushed blacks nearly tripled. Pixels below L=6 went 1.85% -> 4.72%. The hero car's rear wing underside, beam wing, crash structure and diffuser are now a single readable-form-free black slab (shots/r4-motion-chase.png, car crop x=430..1050 y=330..770). A sunlit chase car under an open sky must never crush — sky bounce fills those faces in every reference frame.
 
-- ASPHALT TILE SEAMS INTRODUCED. shots/r3-world-tv.png shows two dead-straight horizontal hairlines running clean across the road surface (visible around 1/3 and 2/3 up the tarmac area) — these are texture repeat boundaries and did not read in r2.
+- chase: aerial perspective is gone. r3 separated the hills, city towers and grandstand with haze; r4's far towers and hillsides now carry the same saturation and local contrast as the mid-ground hoardings, so the frame flattens into one depth plane. You overcorrected the round-3 'photograph of a photograph' note — the fix was to sharpen the far field, not to delete atmospheric falloff.
 
-- SKY EMPTIED ON THE ESTABLISHING SHOTS. r2-world-wide.png had a genuine cloud layer; r3-world-wide.png has a near-featureless pale wash with one faint wisp top-left, and r3-world-tv.png shows no sky at all. Ironically grid and chase clouds got much better — the improvement did not reach the wide/tv sky.
+- hud: highlight range collapsed. Pixels above L=192 fell 13.2% -> 2.15% and mean luminance 81.1 -> 67.8. Some of that is the tighter framing (less sky), but the tarmac itself sits materially lower and the whole frame reads muddy rather than filmic.
 
-- HOARDINGS WASHED OUT IN WIDE. In r2-world-wide.png the advertising ribbon was dense and fully populated. In r3-world-wide.png large stretches are blank white panels with smeared or missing text ("LUMEN", a lone "A", a big empty white slab right of centre) — it reads as unfinished placeholder art.
+- cockpit: the halo void got bigger and the out-of-focus cumulus sitting on top of it got worse. At 2x (shots/r4-motion-cockpit.png x=0..800 y=0..260) that cloud shows a regular diagonal dither weave from the raymarch AND ~200 px of horizontal smear — the exact 'no onboard camera has ever done this' artefact postfx.js:542-546 claims to have graded out.
 
-- TRACKSIDE INTEREST LOST IN WIDE. The blue/red tyre-wall stacks that gave r2's foreground run-off something to look at are gone in r3, replaced by a flat untextured beige sand strip and a bare grey concrete band.
+- Front wing / all `carbonMatte` went cobalt blue. Measured on `beauty`, patch (800,600,200x60): B-R +28.5 (r3) -> +38.6 (r4), saturation 0.63 -> 0.80, mean RGB 9.9/18.2/48.5. The largest carbon area on the car now reads as blue plastic where r3 read as dark slate.
 
-- Wheel material craft went DOWN. r2's rim was a multi-spoke wheel with a legible carbon-twill weave on the spokes, a gold hex centre-lock nut, and a visible brake disc + caliper with real depth and parallax behind the spokes. r3 replaced it with a flat maroon aero cover: geometrically more correct for 2022+ regs, but it has no weave, no metal, no specular highlight anywhere on it, a smooth featureless dome instead of a centre-lock nut, and it hides all the brake hardware behind an opaque plate. Net visual quality lost — see shots/r2-car-wheel.png vs shots/r3-car-wheel.png at the same crop.
+- Floor / diffuser edge at `tv` brightened 74% while the road under it darkened. Same 180x30 patch at (620,560): Ymean 36.1 -> 62.8; the surrounding tarmac at (200,700,300x80) went 57.0 -> 52.7. A sky-facing satin plank is now brighter than the asphalt it hovers over.
 
-- Carbon edge speculars on the front wing lost definition. The r2 wing crop shows a crisp bright trailing-edge highlight and a clearly legible 2x2 twill across the element surface; on the equivalent r3 surfaces the weave only resolves in the brightest lit patches and the surface is otherwise a flat value. Carbon is now bimodal — near-black in shadow, light neutral grey when lit — which reads as plastic, not pre-preg.
+- The carbon twill now resolves as a regular round-dot halftone lattice on the front wing at `beauty` (5x crop), where r3 showed a diagonal hatch. Higher ambient against the same undersampled weave made the aliasing legible instead of noisy.
 
-- The light-grey block under the nose tip (visible dead-centre in shots/r3-car-front.png, the untextured-looking pale rectangle below the yellow chevron) was called out last round and is still there. It is smaller and darker than in r2 but still reads as a default material sitting in the darkest, most focal part of the car.
+- Paint environment specular was reduced, not raised: PAINT_ENV 0.42 -> 0.30 effective (0.30 with ENV_SPEC_NORM 1/2.15 against a 2.15x envMapIntensity). The flank reflection I named last round's deciding factor is measurably weaker in r4 than in r3.
 
-- HERO CAR SHARPNESS. The chase/HUD car is now motion-blurred to background softness. Measured mean gradient over the car region: r2 19.83 -> r3 12.82 (-35%). Carbon weave on the rear wing pylon, panel lines and the wing mainplane edge that were all clearly visible in shots/r2-motion-chase.png are gone in shots/r3-motion-chase.png. This is a direct inversion of the brief (near ground smeared, CAR CRISP).
+- Carbon silhouettes serrate. At `chase` every diffuser strake, endplate leading edge and beam-wing edge shows a regular notched zipper along the boundary (r4c crop at 2.6x) because the weave's specular contrast survives to the silhouette at ~2 px rib pitch.
 
-- HERO CAR EXPOSURE/SEPARATION. Mean luma over the same car region fell 68.6 -> 34.3. The car is now a dark silhouette that barely separates from the tarmac; last round it was clearly lit with readable red/blue livery.
+- Aerial perspective on the far landscape was stripped. Measured on the same crop of `wide`: distant woodland r3 (82,110,79) -> r4 (93,114,66), 13 units of blue removed and saturation raised. The 3 km treeline now sits at full saturation while the 8 km skyline is still correctly hazed, so the depth ordering inverts. r3's horizon read like a photograph; r4's does not.
 
-- GLOBAL FRAME SOFTNESS. Background gradient energy also dropped (12.02 -> 9.78 on the trackside band). Distant grandstand crowd, hoardings and hills are mushier than r2. The frame reads soft rather than fast.
+- Far vegetation silhouette got harder and more cartoon. The woodland is now a legible mass of identical high-contrast green 'pebble' blobs tiling across the whole horizon of `wide`. r3's soft/hazy version was more believable even with its visible rectangular card seams (which r4 did correctly fix).
 
-- MINIMAP LOST INFORMATION. r2 had S1/S2/S3 sector markers and a 'CIRCUIT MAP' label under the track outline; r3 has neither. Sector state is no longer readable from the map.
+- Sky/cloud regressed on `grid` and `chase`. r3's clouds were softer with altitude layering and a milky horizon band; r4's are hard-edged, flat-bottomed white puffs stamped on a more saturated blue, with the horizon haze band gone. Reads as a painted mobile-game skybox.
 
-- NEW GHOSTING ARTIFACTS. shots/r3-motion-hud.png has translucent dark smears bleeding off the car's silhouette onto the tarmac either side of it (around x 620-700 and x 900-1050, y 550-700), plus flat grey out-of-focus discs scattered on the road near the car. Neither existed in r2.
+- The run-off strip between the outer white line and the grass in `wide` was clean dark asphalt in r3; in r4 it is a mottled purple-brown noise field that does not read as gravel, asphalt or dirt — it reads as pixel dirt.
+
+- Sky luminance dropped ~8% (wide sky sample 188,195,188 -> 172,178,172) while the track was lifted ~50%, compressing the sky-to-ground separation that carried the establishing shot in r3.

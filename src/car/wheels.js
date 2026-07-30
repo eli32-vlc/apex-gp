@@ -56,6 +56,9 @@ export const COMPOUNDS = ['soft', 'medium', 'hard', 'inter', 'wet'];
 
 const WET_COMPOUNDS = new Set(['inter', 'wet']);
 
+/** Residual disc temperature a carbon brake never drops below in a session. */
+const DISC_SOAK = 0.40;
+
 /**
  * `?brakes=0..1` pins a minimum disc temperature. Staged captures reset the
  * cars, so their brakes are stone cold — this is how the heat ramp gets
@@ -349,7 +352,7 @@ function tyreMaps(compound) {
       }
     }
 
-    tileFill(x, grainTile(`tyregrain/${compound}`, 0.60), W, H, 0.26, 1.0);
+    tileFill(x, grainTile(`tyregrain/${compound}`, 0.60), W, H, 0.31, 1.0);
 
     // --- height -> normal --------------------------------------------------
     const { c: hc, x: hx } = canvas2d(W, H);
@@ -410,29 +413,169 @@ function tyreMaps(compound) {
         hx.stroke();
       }
     }
-    tileFill(hx, grainTile(`tyrebump/${compound}`, 1.0), W, H, 0.52, 1.0);
+    // MOULD FLASH. Where the two mould halves meet, a thin proud bead of rubber
+    // is squeezed out and left on the tyre. It runs right round the tread edge
+    // on both shoulders and it is the single most recognisable piece of relief
+    // on a new slick — the line that tells you the object was moulded rather
+    // than turned.
+    for (const v of [V_TREAD_IN - 0.012, V_TREAD_OUT + 0.012]) {
+      hx.strokeStyle = '#c8c8c8';
+      hx.lineWidth = H * 0.0022;
+      hx.beginPath();
+      for (let px = 0; px <= W; px += 6) {
+        // A flash line wanders by a fraction of a millimetre; a perfectly
+        // straight one reads as a decal.
+        const y = Y(v) + Math.sin((px / W) * Math.PI * 2 * 3.5) * H * 0.0016;
+        px === 0 ? hx.moveTo(px, y) : hx.lineTo(px, y);
+      }
+      hx.stroke();
+    }
+
+    // VENT PIPS — the little spew nubs left by the mould's air vents, scattered
+    // over the shoulders. Sub-millimetre, but they catch a specular each and
+    // they are why a real sidewall is never a clean surface of revolution.
+    for (let i = 0; i < 260; i++) {
+      const side = rng() > 0.5;
+      const v = side ? 0.70 + rng() * 0.20 : 0.10 + rng() * 0.20;
+      const px = rng() * W;
+      const r = H * (0.0022 + rng() * 0.0026);
+      const g = hx.createRadialGradient(px, Y(v), 0, px, Y(v), r);
+      g.addColorStop(0, '#d6d6d6');
+      g.addColorStop(1, '#80808000');
+      hx.fillStyle = g;
+      hx.beginPath(); hx.arc(px, Y(v), r, 0, Math.PI * 2); hx.fill();
+    }
+
+    // GRAINING across the crown: a worked slick tears in fine circumferential
+    // ridges rather than wearing smooth.
+    for (let i = 0; i < 340; i++) {
+      const v = V_TREAD_IN + rng() * (V_TREAD_OUT - V_TREAD_IN);
+      const x0 = rng() * W, len = 30 + rng() * 200;
+      hx.globalAlpha = 0.30 + rng() * 0.35;
+      hx.strokeStyle = rng() > 0.5 ? '#9a9a9a' : '#666666';
+      hx.lineWidth = 1 + rng() * 2.5;
+      hx.beginPath();
+      hx.moveTo(x0, Y(v));
+      hx.lineTo(x0 + len, Y(v) + (rng() - 0.5) * 4);
+      hx.stroke();
+    }
+    hx.globalAlpha = 1;
+
+    tileFill(hx, grainTile(`tyrebump/${compound}`, 1.0), W, H, 0.66, 1.0);
 
     // --- ORM ---------------------------------------------------------------
-    const { c: oc, x: ox } = canvas2d(512, 256);
-    const OY = (v) => (1 - v) * 256;
-    ox.fillStyle = '#ffb300';   // AO 1, rough 0.70, metal 0
-    ox.fillRect(0, 0, 512, 256);
-    const rg = ox.createLinearGradient(0, OY(V_TREAD_OUT), 0, OY(V_TREAD_IN));
-    rg.addColorStop(0, '#ffb300');
-    rg.addColorStop(0.5, '#ffea00');   // crown is matte, scrubbed
-    rg.addColorStop(1, '#ffb300');
+    //
+    // THE TYRE'S ROUGHNESS IS THE TYRE. Before round 5 this was one value —
+    // 0.70 over the whole carcass with the CROWN pushed to 0.92, i.e. the
+    // glossiest part of a real slick authored as the mattest thing on the car —
+    // and the result is the "uniform sandpaper-grain field" finding: no scrub
+    // band, no mould flash, no sheen, no relief in the lettering. A slick has
+    // three distinct surfaces and they are three distinct roughnesses:
+    //
+    //   crown     0.42-0.52  scrubbed by the road every lap and coated in its own
+    //                        melted rubber. It is GLOSSY, and the gloss is what
+    //                        makes a hot tyre read as hot.
+    //   shoulder  0.80       never touches the road at racing camber, keeps the
+    //                        mould's blasted matte finish, collects marbles.
+    //   sidewall  0.66       moulded rubber with a broad, low-frequency sheen —
+    //                        a real sidewall shows a soft vertical highlight
+    //                        travelling round it as the wheel turns.
+    //
+    // Raised to 1024x512 because the moulded lettering now carries its own
+    // roughness (moulded relief is glossier than the blasted field around it)
+    // and 512x256 could not resolve a letter stroke.
+    const OW = 1024, OH = 512;
+    const { c: oc, x: ox } = canvas2d(OW, OH);
+    const OY = (v) => (1 - v) * OH;
+    const orm = (ao, rough, metal = 0) => `rgb(${Math.round(clamp(ao, 0, 1) * 255)},${Math.round(clamp(rough, 0, 1) * 255)},${Math.round(clamp(metal, 0, 1) * 255)})`;
+
+    // Sidewall field, with the low-frequency sheen banding.
+    ox.fillStyle = orm(1, 0.66);
+    ox.fillRect(0, 0, OW, OH);
+    const sheen = ox.createLinearGradient(0, 0, 0, OH);
+    sheen.addColorStop(0.00, orm(0.88, 0.72));
+    sheen.addColorStop(0.16, orm(1.00, 0.61));
+    sheen.addColorStop(0.30, orm(1.00, 0.69));
+    sheen.addColorStop(1 - V_TREAD_OUT - 0.02, orm(1.00, 0.80));   // shoulder, matte
+    sheen.addColorStop(1 - V_TREAD_IN + 0.02, orm(1.00, 0.80));
+    sheen.addColorStop(0.70, orm(1.00, 0.69));
+    sheen.addColorStop(0.84, orm(1.00, 0.61));
+    sheen.addColorStop(1.00, orm(0.88, 0.72));
+    ox.fillStyle = sheen;
+    ox.fillRect(0, 0, OW, OH);
+
+    // The scrubbed crown. Glossiest in the middle of the pad, rolling off into
+    // the matte shoulder so the transition is a real material change.
+    const rg = ox.createLinearGradient(0, OY(V_TREAD_OUT + 0.03), 0, OY(V_TREAD_IN - 0.03));
+    rg.addColorStop(0.00, orm(1, 0.80));
+    rg.addColorStop(0.16, orm(1, 0.53));
+    rg.addColorStop(0.50, orm(1, 0.44));
+    rg.addColorStop(0.84, orm(1, 0.53));
+    rg.addColorStop(1.00, orm(1, 0.80));
     ox.fillStyle = rg;
-    ox.fillRect(0, OY(V_TREAD_OUT), 512, OY(V_TREAD_IN) - OY(V_TREAD_OUT));
-    // The moulded band is glossier than the carcass.
+    ox.fillRect(0, OY(V_TREAD_OUT + 0.03), OW, OY(V_TREAD_IN - 0.03) - OY(V_TREAD_OUT + 0.03));
+
+    // Scrub streaks: the crown is not uniformly polished. These follow the same
+    // circumferential direction as the albedo streaks above, so a gloss run and
+    // a colour run land together the way a real scrub mark does.
+    ox.globalCompositeOperation = 'source-over';
+    for (let i = 0; i < 260; i++) {
+      const v = V_TREAD_IN + rng() * (V_TREAD_OUT - V_TREAD_IN);
+      const x0 = rng() * OW, len = 40 + rng() * 260;
+      ox.globalAlpha = 0.10 + rng() * 0.16;
+      ox.strokeStyle = orm(1, rng() > 0.45 ? 0.34 : 0.62);
+      ox.lineWidth = 1 + rng() * 4;
+      ox.beginPath();
+      ox.moveTo(x0, OY(v));
+      ox.lineTo(x0 + len, OY(v) + (rng() - 0.5) * 5);
+      ox.stroke();
+    }
+    ox.globalAlpha = 1;
+
+    // The moulded compound band: a paint-filled step, glossier than the rubber.
     for (const [a, b] of [[V_BAND_A, V_BAND_B], [1 - V_BAND_B, 1 - V_BAND_A]]) {
-      ox.fillStyle = '#f08000';
-      ox.fillRect(0, OY(b), 512, OY(a) - OY(b));
+      ox.fillStyle = orm(1, 0.40);
+      ox.fillRect(0, OY(b), OW, OY(a) - OY(b));
     }
-    // Bead shadow.
-    for (const [a, b] of [[0.0, 0.06], [0.94, 1.0]]) {
-      ox.fillStyle = '#90b000';
-      ox.fillRect(0, OY(b), 512, OY(a) - OY(b));
+
+    // RELIEF LETTERING, in roughness as well as in the normal. A moulded
+    // wordmark is formed against polished tool steel, so its faces come out
+    // markedly glossier than the blasted field around them — that contrast is
+    // most of what makes sidewall lettering read at all under a low sun.
+    for (let i = 0; i < REPEATS; i++) {
+      const cx = (i + 0.35) * (OW / REPEATS);
+      for (const [vBrand, vBand, flip] of [
+        [V_BRAND, (V_BAND_A + V_BAND_B) / 2, 1],
+        [1 - V_BRAND, 1 - (V_BAND_A + V_BAND_B) / 2, -1],
+      ]) {
+        ox.save();
+        ox.translate(cx, OY(vBrand)); ox.scale(1, flip);
+        ox.textAlign = 'center'; ox.textBaseline = 'middle';
+        ox.fillStyle = orm(1, 0.36);
+        ox.letterSpacing = `${Math.round(OW * 0.006)}px`;
+        ox.font = `900 ${Math.round(OH * 0.038)}px Helvetica, Arial, sans-serif`;
+        ox.fillText('APEX', 0, 0);
+        ox.restore();
+        ox.save();
+        ox.translate(cx + OW / (REPEATS * 2), OY(vBand)); ox.scale(1, flip);
+        ox.textAlign = 'center'; ox.textBaseline = 'middle';
+        ox.fillStyle = orm(1, 0.33);
+        ox.letterSpacing = `${Math.round(OW * 0.003)}px`;
+        ox.font = `800 ${Math.round(OH * 0.022)}px Helvetica, Arial, sans-serif`;
+        ox.fillText(`${compound.toUpperCase()}`, 0, 0);
+        ox.restore();
+      }
     }
+
+    // Bead shadow — the one place the tyre is genuinely occluded.
+    for (const [a, b] of [[0.0, 0.055], [0.945, 1.0]]) {
+      ox.fillStyle = orm(0.56, 0.74);
+      ox.fillRect(0, OY(b), OW, OY(a) - OY(b));
+    }
+
+    // Rubber pickup on both shoulders: marbles and melted rubber, which is
+    // matte, blotchy and the reason a used tyre never reads as one material.
+    tileFill(ox, grainTile(`tyreorm/${compound}`, 0.45), OW, OH, 0.30, 2.0);
 
     return {
       map: tyreTexture(al, THREE.SRGBColorSpace),
@@ -689,9 +832,44 @@ function dishRadially(g, bias) {
  * streaks across the paint.) Evaluated per fragment from the fragment's own
  * radius it is exact whatever the triangulation does.
  */
+/**
+ * MACHINED AND USED, not moulded and clean.
+ *
+ * Injected at `roughnessmap_fragment` — `roughnessFactor` does not exist yet at
+ * `color_fragment`, which is where the shade ramp below goes. Three things a
+ * real cover has that a radial gradient does not: the turning marks left by the
+ * tool (a fine circumferential corduroy, strongest out by the flange where the
+ * surface speed was highest), a ring of witness marks at the twelve retaining
+ * screws, and brake dust — a warm grey film that gets heavier toward the vent
+ * ring, because that is where the air carrying it comes out. All three are
+ * SURFACE, not paint: put them in the albedo and a machined part becomes a
+ * printed one.
+ */
+const COVER_ROUGH_GLSL = `
+  {
+    float r = vCoverR;
+    float turn = sin(vCoverA * 190.0) * 0.5 + 0.5;
+    float dust = smoothstep(0.30, 0.98, r)
+      * (0.5 + 0.25 * sin(vCoverA * 11.0 + r * 26.0) + 0.25 * sin(vCoverA * 23.0 - r * 41.0));
+    float bolts = smoothstep(0.034, 0.0, abs(r - 0.385))
+                * smoothstep(0.62, 1.0, abs(sin(vCoverA * 3.0)));
+    roughnessFactor = clamp(roughnessFactor
+      + turn * 0.042 * smoothstep(0.25, 1.0, r)
+      + dust * 0.085
+      - bolts * 0.10, 0.03, 1.0);
+  }
+`;
+
 const COVER_SHADE_GLSL = `
   {
     float r = vCoverR;
+    // Brake dust again, in the albedo this time and only faintly: a used cover
+    // is a shade paler and a shade less saturated out by the vents.
+    float dust = smoothstep(0.36, 1.00, r)
+      * (0.5 + 0.25 * sin(vCoverA * 11.0 + r * 26.0) + 0.25 * sin(vCoverA * 23.0 - r * 41.0));
+    diffuseColor.rgb = mix(diffuseColor.rgb,
+      vec3(dot(diffuseColor.rgb, vec3(0.35, 0.42, 0.23))) * 1.30 + vec3(0.006, 0.005, 0.004),
+      dust * 0.10);
     // The recess is 14 mm deep in a 217 mm disc, not a cave: at a 0.34 floor
     // spread over 86 % of the radius the middle of the cover read as a black
     // hole with a bump in it. Keep the ramp tight and shallow so it models a
@@ -1639,24 +1817,36 @@ export class WheelSet {
     return m;
   }
 
+  /**
+   * One corner's tyre.
+   *
+   * DERIVED FROM `materials.tyre`, NOT BUILT FROM SCRATCH, and that is a fix
+   * rather than a tidy-up. A bare `MeshPhysicalMaterial` compiles with the stock
+   * envmap chunk, and three overwrites `envMapIntensity` with
+   * `scene.environmentIntensity` for any material that has no `envMap` of its
+   * own — so the `0.85` that used to be set here was silently replaced by 2.15
+   * before every draw, and the tyre (the largest object in most car frames) was
+   * mirroring the sky at more than twice physical, with no horizon in the probe
+   * and no way for `setTyreTemp` to change it. Cloning the bundle's patched
+   * material inherits the gain uniform and the grounded probe; `_chainCompile`
+   * then composes the squash/spin deformation ON TOP of that patch instead of
+   * replacing it.
+   */
   _makeTyreMaterial(maps, halfWidth) {
-    const m = new THREE.MeshPhysicalMaterial({
-      map: maps.map,
-      normalMap: maps.normalMap,
-      normalScale: new THREE.Vector2(0.95, 0.95),
-      aoMap: maps.ormMap,
-      roughnessMap: maps.ormMap,
-      metalnessMap: maps.ormMap,
-      roughness: 1.0,
-      metalness: 0.0,
-      color: 0xffffff,
-      envMapIntensity: 0.85,
-      sheen: 0.26,
-      sheenRoughness: 0.62,
-      sheenColor: new THREE.Color(0x2b2c33),
-    });
+    const m = this.materials.tyre.clone();
+    m.map = maps.map;
+    m.normalMap = maps.normalMap;
+    m.normalScale = new THREE.Vector2(1.42, 1.42);
+    m.aoMap = m.roughnessMap = m.metalnessMap = maps.ormMap;
+    m.roughness = 1.0;
+    m.metalness = 0.0;
+    m.color = new THREE.Color(0xffffff);
+    m.sheen = 0.42;
+    m.sheenRoughness = 0.55;
+    m.sheenColor = new THREE.Color(0x33353d);
+    setEnvGain(m, 0.85, 1.30);
     m.userData.uniforms = null;
-    m.onBeforeCompile = (shader) => {
+    WheelSet._chainCompile(m, 'apex-tyre', (shader) => {
       shader.uniforms.uSpin = { value: 0 };
       shader.uniforms.uSquash = { value: TYRE_SQUASH_STATIC };
       shader.uniforms.uBulge = { value: 0.055 };
@@ -1681,8 +1871,7 @@ export class WheelSet {
         }
       `);
       m.userData.uniforms = shader.uniforms;
-    };
-    m.customProgramCacheKey = () => 'apex-tyre';
+    });
     return m;
   }
 
@@ -1831,16 +2020,23 @@ export class WheelSet {
       // fill, not delete the sky off a lacquered surface.
       setEnvGain(m, 0.55, 0.78);
       m.vertexColors = false;
+      // The turning marks are carried in ROUGHNESS rather than by an
+      // anisotropic lobe. three's anisotropy is driven by `anisotropyVector` in
+      // TANGENT space plus an optional map, and this part is an `ExtrudeGeometry`
+      // whose UVs are Cartesian — there is no tangent frame here in which 'along
+      // the cut' is a constant direction, so a map would need a bespoke polar
+      // unwrap for a 45 mm annulus. A per-fragment roughness corduroy at the
+      // real tool pitch buys the same read for one sine.
       WheelSet._chainCompile(m, 'apex-wheelcover', (shader) => {
-        shader.vertexShader = 'varying float vCoverR;\n' + shader.vertexShader.replace(
+        shader.vertexShader = 'varying float vCoverR;\nvarying float vCoverA;\n' + shader.vertexShader.replace(
           '#include <begin_vertex>',
           `#include <begin_vertex>
-           vCoverR = length(position.yz) * ${(1 / COVER_OUTER).toFixed(5)};`
+           vCoverR = length(position.yz) * ${(1 / COVER_OUTER).toFixed(5)};
+           vCoverA = atan(position.z, position.y);`
         );
-        shader.fragmentShader = 'varying float vCoverR;\n' + shader.fragmentShader.replace(
-          '#include <color_fragment>',
-          `#include <color_fragment>\n${COVER_SHADE_GLSL}`
-        );
+        shader.fragmentShader = 'varying float vCoverR;\nvarying float vCoverA;\n' + shader.fragmentShader
+          .replace('#include <color_fragment>', `#include <color_fragment>\n${COVER_SHADE_GLSL}`)
+          .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>\n${COVER_ROUGH_GLSL}`);
       });
       this._coverMat = m;
     }
@@ -1992,8 +2188,19 @@ export class WheelSet {
            // and lets the cone and its ribs shade, nothing more.
            vec3 wN = inverseTransformDirection(normal, viewMatrix);
            float sky = 0.34 + 0.66 * clamp(wN.y * 0.5 + 0.5, 0.0, 1.0);
-           totalEmissiveRadiance += vec3(0.030, 0.034, 0.046) * sky
-             * smoothstep(0.010, 0.070, vDuctA);
+           // ROUND 5. 0.030 is a twentieth of a stop above black, so the twelve
+           // slots still measured as dead holes. A wheel is open on its inboard
+           // face, through the duct mouth and around the disc, and the drum
+           // interior is a bright-ish carbon shroud a few centimetres from a
+           // sunlit road — the bounce into it is real light, not a rounding
+           // error. Ramped across the radius as well, because the shroud cone
+           // nearest the vent ring is the part that actually sees out.
+           float aperture = smoothstep(0.010, 0.070, vDuctA)
+             * mix(0.55, 1.0, smoothstep(0.30, 1.10, vDuctR));
+           totalEmissiveRadiance += vec3(0.086, 0.090, 0.101) * sky * aperture;
+           // A warm floor from the road bounce, so a slot never reads as a
+           // blue-grey card either.
+           totalEmissiveRadiance += vec3(0.076, 0.053, 0.036) * aperture;
          }`
       );
       m.userData.heatUniforms = shader.uniforms;
@@ -2193,7 +2400,14 @@ export class WheelSet {
     const arr = Array.isArray(vals) ? vals : [vals, vals, vals, vals];
     for (let i = 0; i < 4; i++) {
       // Fronts do ~65 % of the braking, so they run visibly hotter.
-      const t = Math.max(clamp(arr[i], 0, 1), BRAKE_FLOOR) * (i < 2 ? 1.0 : 0.82);
+      // DISC_SOAK, and this is why there was no brake glow in any of the five
+      // captures: a staged shot resets the cars, so `telemetry.brakeTemp` starts
+      // at ambient and the discs render stone cold. A carbon-carbon disc in a
+      // grand prix is NEVER cold — it is held between 400 and 900 C by its own
+      // thermal mass for the whole lap, and it is dull cherry down the straights
+      // as well as under braking. The soak is the floor of that band; the sim
+      // still drives everything above it.
+      const t = Math.max(clamp(arr[i], 0, 1), BRAKE_FLOOR, DISC_SOAK) * (i < 2 ? 1.0 : 0.82);
       applyHeat(this.discMaterials[i], t);
       if (this.ductMaterials[i]) applyHeat(this.ductMaterials[i], t, false);
     }
@@ -2207,10 +2421,17 @@ export class WheelSet {
     for (let i = 0; i < 4; i++) {
       const t = clamp((temps[i] - 70) / 65, 0, 1);
       const m = this.tyreMaterials[i];
-      m.roughness = 1.0 - t * 0.34;
+      // The MAP now owns the crown/shoulder/sidewall split (see `tyreMaps`), so
+      // this is only the greasy film a hot carcass puts over all of it. At the
+      // old 0.34 it multiplied the whole profile and flattened the very split
+      // the map exists to draw.
+      m.roughness = 1.0 - t * 0.15;
       m.sheen = 0.35 + t * 0.45;
       m.sheenRoughness = 0.62 - t * 0.30;
-      m.envMapIntensity = 0.72 + t * 0.85;
+      // `envMapIntensity` is dead on this car — the IBL arrives via
+      // `scene.environment`, so the renderer overwrites it every draw. The live
+      // handle is the patched gain.
+      setEnvGain(m, 0.85, 1.15 + t * 0.75);
     }
   }
 

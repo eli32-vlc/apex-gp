@@ -1,65 +1,61 @@
-# Round-4 findings — chassis
+# Round-5 findings — chassis
 
 Files you own: `src/car/chassis.js`
 
-5 findings (0 fatal).
+4 findings (0 fatal).
 
-## 1. [MAJOR] src/car/chassis.js
+## 1. [MAJOR] car/chassis.js (cockpit hands) 
 
-**Defect:** Front and rear suspension members render as thin round sticks of uniform diameter (clearest in the beauty and sidepod crops, where the links are 2-3 px pencils). Real F1 wishbones are high-aspect aerofoil sections at roughly 10:1 chord:thickness and are one of the car's strongest visual signatures; there is also no inboard rocker or pushrod, so the linkage never reads as a mechanism.
+**Defect:** The driver's gloves are faceted grey/white clay lumps with no fingers, no thumb wrap, no knuckles, no seams and visible low-poly facets — see shots/r4-motion-cockpit.png x=520..1140 y=520..900. At cockpit framing they are the second-largest object in the frame after the wheel and they are the single most damning object in the view. The wheel rim itself is a flat matte torus with no grip material.
 
-**Prescribed fix:** Extrude each link along a flattened symmetric aerofoil section — chord 60-75 mm, max thickness 12-18 mm — with the chord line aligned to the airflow (roughly car-longitudinal, slight nose-down rake on the upper wishbone). Add the pushrod and the inboard rocker/torsion-bar assembly visible under the chassis top. Give them the gloss-carbon material so the wide flat faces catch a highlight.
+**Prescribed fix:** Four separated finger tubes wrapping the rim (a swept capsule per finger is enough at this framing) plus a thumb over the top, a normal-mapped suede/fabric material on the glove and a grip-textured rim (the existing `fabric()` generator will do both). Fingers reading as fingers matters far more than polycount here.
 
-## 2. [MAJOR] src/camera/cameras.js (CockpitInterior) + src/car/chassis.js (halo)
+## 2. [MAJOR] camera/cameras.js (cockpit mount) + car/chassis.js (halo)
 
-**Defect:** No halo pillar in the cockpit view. MOUNTS.cockpitEye is y 0.910 but the halo apex is y 0.786, so the eye sits ABOVE the hoop and the pillar never enters frame (/tmp/r3c-halo.png shows clean sky where the pillar must be). The top black band is a soft-edged helmet aperture mask with no structure — it reads as a vignette texture, not geometry. The central halo pillar is the single most recognisable feature of a modern F1 cockpit cam.
+**Defect:** The halo occupies the top ~28% of the cockpit frame as a pure-black featureless void with zero shading, zero specular and no edge highlight — a viewer reads it as a letterbox bar, not as a carbon hoop. Real F1 25 cockpit cam shows a slim shaped hoop with a bright rim light along its top edge and legible carbon.
 
-**Prescribed fix:** Drop cockpitEye to y ~0.78 so the halo apex and its central pillar band the frame, and stop hiding the halo from the cockpit render. The code comment at cameras.js:92 says the driver can't see the track at 0.80 — that means the tub rim / nose proportions need lowering too, which is the real bug. Also give the aperture mask a hard geometric edge instead of a feathered one.
+**Prescribed fix:** Raise the eye point a few cm and/or thin the halo's rendered cross-section so it reads as a hoop with sky visible above it, and put a real material on it: carbonMatte with a rim/Fresnel term so the top edge catches a highlight against the sky. Right now it has neither form nor value separation from the frame border.
 
-## 3. [MINOR] src/car/chassis.js
+## 3. [MAJOR] car/materials.js + car/chassis.js
 
-**Defect:** Head-on, the nose is too narrow and too round in cross-section — a ~150 mm bullet that reads as a 2014-16 car. The 2022+ regulation nose tip is a flattened trapezoid roughly 250-300 mm wide with a squared blunt end and a defined lower chamfer.
+**Defect:** The deciding factor from last round is still not in frame: the flank carries zero environment gradient. At `tv` the sidepod is one flat red slab (the sd of 90 in that patch is entirely the white sponsor rectangle, not a gradient). The team's own analysis in the PAINT_ENV comment is correct on the physics and wrong about the car: they measured a gain of 20 as pixel-identical to a gain of 0 because their sidepod flank is effectively VERTICAL, so its reflection vector points into 13% tarmac. Real F1 sidepods roll over onto a sky-facing top deck and undercut hard beneath it, and the top deck is exactly where F1 25's sky band lives.
 
-**Prescribed fix:** Widen the tip section to ~260 mm, flatten the underside, and add the chamfered side ridges so the head-on silhouette is a trapezoid rather than a circle. Keep the yellow chevron mapped to the new wider face.
+**Prescribed fix:** This is geometry, as their comment concludes — then they shipped nothing. Put a 60-100 mm roll-over radius on the sidepod shoulder stations and a real undercut below it in `chassis.js`, so the upper flank sees above the horizon and the lower flank sees the tarmac. Only then restore PAINT_ENV specular to ~0.45. Raising the gain alone will just put the magenta back on the tub.
 
-## 4. [MINOR] src/car/chassis.js
+## 4. [MINOR] car/chassis.js
 
-**Defect:** The pale light-grey block under the nose tip in shots/r3-car-front.png reads as an untextured default material against the black nose, sitting at the exact focal centre of the frame. Flagged last round, still present.
+**Defect:** Front wing element separation is soft. At `front` the four flaps read as one corrugated slab because the inter-element slots are ~1 px and receive no light; there is no dark gap line and no lit trailing-edge chamfer to separate them.
 
-**Prescribed fix:** Assign it the matte-black nose-pylon / carbon material it should have.
-
-## 5. [MINOR] src/car/chassis.js
-
-**Defect:** In the tv profile the rear wing sits too low relative to the engine cover and is short in chord, and there is no beam wing under it and no DRS actuator pod. In the chase view the whole rear assembly — mainplane, endplates, diffuser — is uniformly matte with no sheen on any of it in full sun. There is also no rear rain light in the crash structure.
-
-**Prescribed fix:** Raise the mainplane toward the legal height so it clears the airbox, lengthen the chord, add the beam wing and the DRS actuator fairing, and add the red rain light. Once the env fix above lands the rear surfaces will pick up sheen automatically.
+**Prescribed fix:** Widen the slot gaps and add a small bright chamfer to each element's trailing edge, so the gap reads as a dark line and the element behind it catches a lit edge. This is the single cheapest silhouette win left on the front wing.
 
 
 ---
-# REGRESSIONS logged this round (all modules — fix any that are yours)
+# ALL 14 REGRESSIONS logged against round 4 (fix any that are yours)
 
-- ASPHALT DETAIL LOST. r2's tarmac (shots/r2-world-wide.png, r2-world-tv.png) had tonal patchwork, tar-crack networks and skid marks. r3's is a flat featureless wash — in shots/r3-world-chase.png the 3 m of road directly in front of the camera has literally zero visible texture, and in shots/r3-world-tv.png the only structure present is the tiling artifact itself.
+- chase: crushed blacks nearly tripled. Pixels below L=6 went 1.85% -> 4.72%. The hero car's rear wing underside, beam wing, crash structure and diffuser are now a single readable-form-free black slab (shots/r4-motion-chase.png, car crop x=430..1050 y=330..770). A sunlit chase car under an open sky must never crush — sky bounce fills those faces in every reference frame.
 
-- ASPHALT TILE SEAMS INTRODUCED. shots/r3-world-tv.png shows two dead-straight horizontal hairlines running clean across the road surface (visible around 1/3 and 2/3 up the tarmac area) — these are texture repeat boundaries and did not read in r2.
+- chase: aerial perspective is gone. r3 separated the hills, city towers and grandstand with haze; r4's far towers and hillsides now carry the same saturation and local contrast as the mid-ground hoardings, so the frame flattens into one depth plane. You overcorrected the round-3 'photograph of a photograph' note — the fix was to sharpen the far field, not to delete atmospheric falloff.
 
-- SKY EMPTIED ON THE ESTABLISHING SHOTS. r2-world-wide.png had a genuine cloud layer; r3-world-wide.png has a near-featureless pale wash with one faint wisp top-left, and r3-world-tv.png shows no sky at all. Ironically grid and chase clouds got much better — the improvement did not reach the wide/tv sky.
+- hud: highlight range collapsed. Pixels above L=192 fell 13.2% -> 2.15% and mean luminance 81.1 -> 67.8. Some of that is the tighter framing (less sky), but the tarmac itself sits materially lower and the whole frame reads muddy rather than filmic.
 
-- HOARDINGS WASHED OUT IN WIDE. In r2-world-wide.png the advertising ribbon was dense and fully populated. In r3-world-wide.png large stretches are blank white panels with smeared or missing text ("LUMEN", a lone "A", a big empty white slab right of centre) — it reads as unfinished placeholder art.
+- cockpit: the halo void got bigger and the out-of-focus cumulus sitting on top of it got worse. At 2x (shots/r4-motion-cockpit.png x=0..800 y=0..260) that cloud shows a regular diagonal dither weave from the raymarch AND ~200 px of horizontal smear — the exact 'no onboard camera has ever done this' artefact postfx.js:542-546 claims to have graded out.
 
-- TRACKSIDE INTEREST LOST IN WIDE. The blue/red tyre-wall stacks that gave r2's foreground run-off something to look at are gone in r3, replaced by a flat untextured beige sand strip and a bare grey concrete band.
+- Front wing / all `carbonMatte` went cobalt blue. Measured on `beauty`, patch (800,600,200x60): B-R +28.5 (r3) -> +38.6 (r4), saturation 0.63 -> 0.80, mean RGB 9.9/18.2/48.5. The largest carbon area on the car now reads as blue plastic where r3 read as dark slate.
 
-- Wheel material craft went DOWN. r2's rim was a multi-spoke wheel with a legible carbon-twill weave on the spokes, a gold hex centre-lock nut, and a visible brake disc + caliper with real depth and parallax behind the spokes. r3 replaced it with a flat maroon aero cover: geometrically more correct for 2022+ regs, but it has no weave, no metal, no specular highlight anywhere on it, a smooth featureless dome instead of a centre-lock nut, and it hides all the brake hardware behind an opaque plate. Net visual quality lost — see shots/r2-car-wheel.png vs shots/r3-car-wheel.png at the same crop.
+- Floor / diffuser edge at `tv` brightened 74% while the road under it darkened. Same 180x30 patch at (620,560): Ymean 36.1 -> 62.8; the surrounding tarmac at (200,700,300x80) went 57.0 -> 52.7. A sky-facing satin plank is now brighter than the asphalt it hovers over.
 
-- Carbon edge speculars on the front wing lost definition. The r2 wing crop shows a crisp bright trailing-edge highlight and a clearly legible 2x2 twill across the element surface; on the equivalent r3 surfaces the weave only resolves in the brightest lit patches and the surface is otherwise a flat value. Carbon is now bimodal — near-black in shadow, light neutral grey when lit — which reads as plastic, not pre-preg.
+- The carbon twill now resolves as a regular round-dot halftone lattice on the front wing at `beauty` (5x crop), where r3 showed a diagonal hatch. Higher ambient against the same undersampled weave made the aliasing legible instead of noisy.
 
-- The light-grey block under the nose tip (visible dead-centre in shots/r3-car-front.png, the untextured-looking pale rectangle below the yellow chevron) was called out last round and is still there. It is smaller and darker than in r2 but still reads as a default material sitting in the darkest, most focal part of the car.
+- Paint environment specular was reduced, not raised: PAINT_ENV 0.42 -> 0.30 effective (0.30 with ENV_SPEC_NORM 1/2.15 against a 2.15x envMapIntensity). The flank reflection I named last round's deciding factor is measurably weaker in r4 than in r3.
 
-- HERO CAR SHARPNESS. The chase/HUD car is now motion-blurred to background softness. Measured mean gradient over the car region: r2 19.83 -> r3 12.82 (-35%). Carbon weave on the rear wing pylon, panel lines and the wing mainplane edge that were all clearly visible in shots/r2-motion-chase.png are gone in shots/r3-motion-chase.png. This is a direct inversion of the brief (near ground smeared, CAR CRISP).
+- Carbon silhouettes serrate. At `chase` every diffuser strake, endplate leading edge and beam-wing edge shows a regular notched zipper along the boundary (r4c crop at 2.6x) because the weave's specular contrast survives to the silhouette at ~2 px rib pitch.
 
-- HERO CAR EXPOSURE/SEPARATION. Mean luma over the same car region fell 68.6 -> 34.3. The car is now a dark silhouette that barely separates from the tarmac; last round it was clearly lit with readable red/blue livery.
+- Aerial perspective on the far landscape was stripped. Measured on the same crop of `wide`: distant woodland r3 (82,110,79) -> r4 (93,114,66), 13 units of blue removed and saturation raised. The 3 km treeline now sits at full saturation while the 8 km skyline is still correctly hazed, so the depth ordering inverts. r3's horizon read like a photograph; r4's does not.
 
-- GLOBAL FRAME SOFTNESS. Background gradient energy also dropped (12.02 -> 9.78 on the trackside band). Distant grandstand crowd, hoardings and hills are mushier than r2. The frame reads soft rather than fast.
+- Far vegetation silhouette got harder and more cartoon. The woodland is now a legible mass of identical high-contrast green 'pebble' blobs tiling across the whole horizon of `wide`. r3's soft/hazy version was more believable even with its visible rectangular card seams (which r4 did correctly fix).
 
-- MINIMAP LOST INFORMATION. r2 had S1/S2/S3 sector markers and a 'CIRCUIT MAP' label under the track outline; r3 has neither. Sector state is no longer readable from the map.
+- Sky/cloud regressed on `grid` and `chase`. r3's clouds were softer with altitude layering and a milky horizon band; r4's are hard-edged, flat-bottomed white puffs stamped on a more saturated blue, with the horizon haze band gone. Reads as a painted mobile-game skybox.
 
-- NEW GHOSTING ARTIFACTS. shots/r3-motion-hud.png has translucent dark smears bleeding off the car's silhouette onto the tarmac either side of it (around x 620-700 and x 900-1050, y 550-700), plus flat grey out-of-focus discs scattered on the road near the car. Neither existed in r2.
+- The run-off strip between the outer white line and the grass in `wide` was clean dark asphalt in r3; in r4 it is a mottled purple-brown noise field that does not read as gravel, asphalt or dirt — it reads as pixel dirt.
+
+- Sky luminance dropped ~8% (wide sky sample 188,195,188 -> 172,178,172) while the track was lifted ~50%, compressing the sky-to-ground separation that carried the establishing shot in r3.

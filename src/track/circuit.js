@@ -1030,6 +1030,45 @@ export class Circuit {
                         + apexNoise( vWorld.xz * 0.7100 + 91.3 ) * 0.12;
             sampledDiffuseColor.rgb *= 0.585 + macro * 0.44;
             sampledDiffuseColor.rgb *= 0.88 + det.b * 0.17 + det2.b * 0.10;
+
+            // ---- THE MISSING OCTAVES: 0.20 m and 0.70 m --------------------
+            // Between the 13 mm chipping baked into the tile and the 12-120 m
+            // macro wash there was NOTHING, which is the whole of "one noise
+            // frequency": a surface with a grain and a tone and no body. A
+            // finished surface course carries binder-rich and stone-rich
+            // pockets at roughly a hand's width, and roller passes that run
+            // ALONG the laying direction at roughly a metre. Both are analytic
+            // in world space, so neither can tile.
+            //
+            // Both fade out on the pixel footprint. These are the two scales
+            // that pass through Nyquist inside the frame — a 0.20 m feature is
+            // five pixels at 25 m and half a pixel at 250 m — and an unfaded
+            // half-pixel noise is exactly the crawling shimmer the review
+            // predicted the single aggregate frequency would produce.
+            float efA = 1.0 - smoothstep( 0.050, 0.150, apexEff );
+            float efB = 1.0 - smoothstep( 0.018, 0.060, apexEff );
+            float mid = ( apexNoise( vWorld.xz * 1.42 ) - 0.5 ) * efA
+                      + ( apexNoise( vWorld.xz * 4.85 + 21.7 ) - 0.5 ) * 0.55 * efB;
+            // Roller passes: strongly anisotropic, 1.6 m across and tens of
+            // metres long, because that is the width of a screed pass.
+            float roller = ( apexNoise( vec2( latM * 0.62, sM * 0.035 ) ) - 0.5 ) * efA;
+            sampledDiffuseColor.rgb *= 1.0 + mid * 0.36 + roller * 0.13;
+            apexRough = clamp( apexRough - mid * 0.15 - roller * 0.06, 0.30, 1.0 );
+
+            // ---- LOOSE GRIT AND RUBBER CRUMB, ~8 cm ------------------------
+            // The 13 mm chipping in the tile HAS to be LOD-biased away as the
+            // footprint approaches the chip pitch or it beats against the pixel
+            // grid into a diamond lattice (see above), which leaves a broadcast
+            // frame with no high-frequency content on the road at all — and a
+            // gradient-energy measurement says so. An 8 cm crumb field is four
+            // to five pixels at broadcast range and half a metre of texture at
+            // walking distance, so it is always resolved and never aliased; a
+            // real racing surface is covered in exactly this, shed rubber and
+            // stone dust swept into every low spot.
+            float crumbFade = 1.0 - smoothstep( 0.013, 0.040, apexEff );
+            float crumb = ( apexNoise( vWorld.xz * 12.6 + 5.3 ) - 0.5 ) * crumbFade;
+            sampledDiffuseColor.rgb *= 1.0 + crumb * 0.26;
+            apexRough = clamp( apexRough + crumb * 0.12, 0.30, 1.0 );
             // Age drifts the hue as well as the value: fresh binder is blue-black,
             // an oxidised, bleached surface is neutral grey. TARMAC IS NEVER
             // BROWN — the sun at 15:20 is already warm and the grade lifts red
@@ -1044,6 +1083,17 @@ export class Circuit {
             float patchAge = step( 0.5, apexNoise( vWorld.xz * 0.019 + 27.0 ) );
             sampledDiffuseColor.rgb *= mix( 1.0, mix( 0.82, 1.22, patchAge ), patchAmt );
             apexRough = mix( apexRough, 1.0, patchAmt * 0.34 );
+            // A REPAIR IS DEFINED BY ITS JOINT, not by its tone. The saw cut is
+            // filled with bitumen and reads as a dark rectangle OUTLINE from a
+            // helicopter long after the patch itself has weathered to the same
+            // grey as the road. The mask is soft-edged by construction, so its
+            // 0.5 iso-contour is exactly that outline and costs no extra taps.
+            // Take it off det.g ALONE, never the max with the 126 m rescale:
+            // that second copy's iso-contour is a slow, curving surface and its
+            // outline photographs as a damp patch, not as a saw cut.
+            float patchEdge = smoothstep( 0.26, 0.46, det.g ) * smoothstep( 0.74, 0.54, det.g );
+            sampledDiffuseColor.rgb *= mix( 1.0, 0.60, patchEdge );
+            apexRough = mix( apexRough, 0.74, patchEdge * 0.8 );
 
             // ---- PAVING JOINTS ---------------------------------------------
             // A racing surface is laid in 3.75 m screed passes, so it carries
@@ -1064,7 +1114,11 @@ export class Circuit {
             float wander = ( apexHash( vec2( laneI, 5.0 ) ) - 0.5 ) * 1.10
                          + ( apexNoise( vec2( sM * 0.017, laneI * 3.3 ) ) - 0.5 ) * 0.75;
             float dLong = abs( latM + 1.35 - laneI * 3.75 - wander );
-            float covLong = clamp( ( 0.011 - dLong ) / footLat + 0.5, 0.0, 1.0 )
+            // 26 mm of sealed joint, not 11: a cold joint is a saw cut plus an
+            // overband, and at 11 mm it was a sub-pixel line everywhere past
+            // twenty metres, so the surface lost its longitudinal structure at
+            // exactly the range where a broadcast lens spends its time.
+            float covLong = clamp( ( 0.026 - dLong ) / footLat + 0.5, 0.0, 1.0 )
                           * smoothstep( 0.30, 0.66, apexNoise( vec2( sM * 0.0125, laneI * 7.1 ) ) );
 
             float segT = floor( sM / 57.0 );
@@ -1118,16 +1172,59 @@ export class Circuit {
             apexRough = mix( apexRough, 0.72, tar * 0.8 );
             apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), tar * 0.7 );
 
-            // ---- LAID-IN RUBBER --------------------------------------------
-            // Fills the voids: darker, smoother, glossier, and — because it is
-            // deposited by tyres and not sprayed — with a mottled edge. The
-            // vertex attribute is a smooth 2.4 m gaussian about the racing line;
-            // breaking it with two world-space octaves is what stops it reading
-            // as an airbrushed stripe.
-            float rub = clamp( vWear.x * ( 0.62 + 0.76 * apexFbm( vWorld.xz * 0.085 ) ), 0.0, 1.0 );
-            sampledDiffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.80, 0.81, 0.85 ), rub );
-            apexRough = mix( apexRough, 0.66, rub * 0.85 );
-            apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), rub * 0.55 );
+            // ---- THE RACING LINE -------------------------------------------
+            // THIS IS THE TRUE LINE, NOT THE CENTRELINE. vWear.z carries the
+            // minimum-curvature line's own signed lateral offset (in units of
+            // 8 m), interpolated exactly along the ribbon, so the band swings
+            // out to the kerb at every apex and back across the road between
+            // corners — the single most legible feature of a real circuit from
+            // a broadcast tower, and the one this surface has never had.
+            //
+            // Evaluating it PER PIXEL rather than in vertex colour is what gives
+            // it an edge: the ribbon's 0.42 m column pitch cannot resolve a
+            // transition, so a vertex-baked band is a wash by construction. The
+            // vertex attribute stays as a low-frequency gate (it knows where the
+            // paved surface is, and where the grid's launch rubber goes); the
+            // shape and the contrast are built here.
+            float dLine = latM - vWear.z * 8.0;
+            // The edge of a rubbered band is never a ruled line: twenty cars
+            // scallop it over tens of metres.
+            float wob = ( apexNoise( vec2( sM * 0.028, 11.0 ) ) - 0.5 ) * 1.7
+                      + ( apexNoise( vec2( sM * 0.130, 27.0 ) ) - 0.5 ) * 0.55;
+            float aLine = abs( dLine - wob );
+            // Three lobes at three widths. The polished core is what a slow
+            // camera sees; the halo is a low-frequency 11 m-wide gradient that
+            // is the only part of this guaranteed to survive a 1/60 s motion
+            // smear, which is what keeps the line readable in the chase shot.
+            float lCore = smoothstep( 1.30, 0.12, aLine );
+            float lBand = smoothstep( 3.20, 1.00, aLine );
+            float lHalo = smoothstep( 5.60, 2.60, aLine );
+            // Traffic weight. Everybody brakes in the same forty metres, so a
+            // braking zone is several times blacker than a flat-out kink, and
+            // the start-line launch box blacker still.
+            float traffic = clamp( 0.50 + vWear.y * 1.60 + vWear.x * 0.55, 0.0, 1.45 );
+            float lay = clamp( ( lCore * 0.60 + lBand * 0.28 + lHalo * 0.14 ) * traffic, 0.0, 1.0 );
+            // Deposited by tyres, not sprayed: mottle it, and stop it dead at
+            // the track limit.
+            lay *= 0.66 + 0.62 * apexFbm( vWorld.xz * 0.085 );
+            lay *= smoothstep( 0.55, -0.25, vWear.w );
+            // NEARLY NEUTRAL. Laid rubber is a black-grey and it is tempting to
+            // give it the blue cast fresh bitumen has, but the racing line
+            // covers a third of the road and the launch box covers all of it:
+            // a 0.05 blue lift measured as a 3.7 pp global desaturation on the
+            // grid frame, which is a hue regression on twenty cars' worth of
+            // tarmac to buy a tint nobody can see.
+            sampledDiffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.618, 0.621, 0.634 ), lay );
+            // ONLY THE CORE IS POLISHED. Rubber fills the voids where it is
+            // millimetres thick, which is the 2.6 m a car actually tracks over;
+            // out in the halo it is a stain, and the aggregate is still bare.
+            // Flattening the normal and the roughness across the whole 11 m
+            // band is a measurable loss of surface detail over a third of the
+            // road — it cost 12 % of the edge energy in the tv frame's road
+            // cells the first time this was written that way.
+            float polish = lCore * traffic * 0.62;
+            apexRough = mix( apexRough, 0.56, polish );
+            apexNrmTexel.xy = mix( apexNrmTexel.xy, vec2( 0.5 ), polish * 0.55 );
 
             // ---- MARBLES AND THE DIRTY SHOULDER ----------------------------
             // Shed rubber and dust sweep to the outside of the racing surface and
@@ -1138,10 +1235,19 @@ export class Circuit {
             // outboard of the track limit and is exactly linear in lateral, so
             // evaluating the bands here instead is both smooth and free.
             float outM = vWear.w;
-            float marb = smoothstep( -3.2, -1.1, outM ) * smoothstep( 0.10, -0.40, outM )
-                       * ( 1.0 - vWear.x * 0.85 );
+            float marb = smoothstep( -3.6, -1.2, outM ) * smoothstep( 0.12, -0.42, outM )
+                       * ( 1.0 - lay * 0.80 );
             marb *= 0.45 + 0.55 * apexFbm( vWorld.xz * 0.26 );
-            sampledDiffuseColor.rgb *= vec3( 1.0 ) + marb * vec3( 0.20, 0.16, 0.07 );
+            // A MARBLE IS A PELLET, NOT A TINT. The band itself is dust and
+            // clippings and reads LIGHTER; the marbles are 4-8 cm shreds of
+            // rubber lying ON it and read black, so they need their own
+            // frequency or the whole thing is an airbrushed highlight. Faded
+            // out once a pellet is under ~3 px, since a pellet field is the
+            // easiest thing on the road to alias.
+            float pellet = smoothstep( 0.60, 0.90, apexNoise( vWorld.xz * 16.0 ) )
+                         * marb * ( 1.0 - smoothstep( 0.012, 0.040, apexEff ) );
+            sampledDiffuseColor.rgb *= vec3( 1.0 ) + marb * vec3( 0.22, 0.18, 0.08 );
+            sampledDiffuseColor.rgb *= 1.0 - pellet * 0.40;
             apexRough = mix( apexRough, 1.0, marb * 0.85 );
             // Outside the line is DIRTY asphalt — dust, marbles and clippings, a
             // couple of stops down and desaturated.
@@ -1322,7 +1428,14 @@ export class Circuit {
         // A photograph of an off-line strip is maybe 8-12 % lighter than the
         // rubbered-in line and a lot DULLER, so most of that contrast is
         // roughness, not albedo.
-        const shade = lerp(1, 0.66, rub);
+        // A GENTLE gate, not the effect. Round 4 baked the whole 34 % of the
+        // racing line's contrast into vertex colour across a 0.42 m column
+        // pitch, which is why it came out as a soft tonal gradient nobody could
+        // point at — six columns cannot resolve an edge. The band's shape and
+        // contrast are now built per pixel off `aWear.z` (see _trackMaterial);
+        // this only carries the part that has to know about the mesh: where the
+        // paved surface actually is, and the launch box off the start line.
+        const shade = lerp(1, 0.88, rub);
         col[ci++] = shade;
         col[ci++] = shade;
         col[ci++] = shade * (1 + rub * 0.04);
@@ -1376,8 +1489,9 @@ export class Circuit {
    * ~0.9 m concrete units laid end to end with a real recessed joint between
    * them, the red and white carried by VERTEX COLOUR (infinitely sharp at any
    * distance, any mip level) and a per-unit settle so no two units sit exactly
-   * flush. The 91 mm serrations stay in the normal map — geometry at that pitch
-   * would cost 600 k triangles and be sub-pixel past 30 m.
+   * flush. The 150 mm serrations are real rows in the ribbon, the outboard face
+   * is a 58 deg wall rather than an apron, and the mesh casts shadow so the
+   * serrations shadow themselves.
    *
    * EXTENTS. Real circuits kerb the apex and the first 30-60 m of exit and leave
    * everything else as a white line on tarmac. Laying an apex kerb across a full
@@ -1453,23 +1567,37 @@ export class Circuit {
     // painted (the outer face and the flange), `skirt` means "follow the road
     // surface at this lateral offset, this far below it".
     //
-    // The inner edge runs 10 cm UNDER the road ribbon at +4 mm with the material
+    // The inner edge runs 5 cm UNDER the road ribbon at +4 mm with the material
     // on a negative polygonOffset, so the asphalt/kerb junction cannot open a
-    // sliver: the previous profile ended 30 cm outboard at h = -75 mm, which dips
+    // sliver: an earlier profile ended 30 cm outboard at h = -75 mm, which dips
     // below the asphalt plane, and the green verge behind it showed through the
     // undercut as a lime line along the highest-contrast edge in the frame.
-    // SIX columns, not eight. Every column is a longitudinal strip, and the
-    // ribbon now emits ~30 rows per metre, so each extra column costs ~60 quads
-    // per metre of kerb. Measured on `chase` at 1080p, the two columns removed
-    // here (a 35 mm arris and a doubled skirt) were worth 1.2 ms/frame and are
-    // sub-pixel past 8 m.
+    //
+    // THE OUTBOARD FACE IS THE WHOLE POINT AND IT MUST BE NEARLY VERTICAL.
+    // Round 4's profile fell from the top face to the run-off over 120 mm — a
+    // 20 deg apron, which is a RAMP, not a kerb. Every camera angle that matters
+    // (broadcast tower, chase, hero orbit) sees the kerb from outside the corner,
+    // so that apron was the largest thing on it and it lit almost exactly like
+    // the tarmac beside it: a red-and-white decal at road height, three rounds
+    // running. Columns 4 and 5 now drop 80 % of the kerb's height over 25 mm —
+    // a 58 deg face that is in shadow whenever the sun is not directly on it,
+    // carries its own dark tint, and puts a hard step at the outer edge that the
+    // silhouette can break against.
     const kerbProfile = (width, height) => ([
-      { lat: -0.04, h: 0.004, v: 0.00, tint: 0.85 },
-      { lat: 0.05, h: height * 0.45, v: 0.07, tint: 1 },
-      { lat: 0.22, h: height * 0.93, v: 0.19, tint: 1 },
-      { lat: width * 0.62, h: height, v: 0.56, tint: 1 },
-      { lat: width, h: height * 0.55, v: 1.00, tint: 0.92 },
-      { lat: width + 0.12, skirt: -0.008, v: 0.92, tint: 0.45 },
+      // 0  inner lip, tucked UNDER the road ribbon
+      { lat: -0.05, h: 0.004, v: 0.00, tint: 0.80 },
+      // 1  chamfered leading arris — what a tyre actually climbs
+      { lat: 0.045, h: height * 0.42, v: 0.06, tint: 1 },
+      // 2  top of the climb
+      { lat: 0.165, h: height * 0.96, v: 0.17, tint: 1 },
+      // 3  top face, crowned so it sheds water outboard
+      { lat: width * 0.60, h: height, v: 0.54, tint: 1 },
+      // 4  outer arris = the TOP of the vertical face
+      { lat: width, h: height * 0.93, v: 0.88, tint: 0.97 },
+      // 5  foot of the vertical face: 80 % of the height over 25 mm
+      { lat: width + 0.025, h: height * 0.13, v: 0.99, tint: 0.50 },
+      // 6  concrete haunch, tucked under the run-off apron
+      { lat: width + 0.155, skirt: -0.010, v: 0.94, tint: 0.32 },
     ]);
 
     /**
@@ -1539,20 +1667,34 @@ export class Circuit {
     // costs vertices but no extra triangles, and it is the only way the facets
     // shade as facets.
     //
-    // COST. ~30 rows/m x 8 columns over ~1.5 km of kerb is ~350 k vertices and
-    // ~350 k triangles in ONE merged, static, non-shadow-casting mesh.
-    const RIB = 0.18;                  // serration pitch, metres
-    const RIBS_PER_UNIT = 5;
+    // THE RIB IS AN ASYMMETRIC SAWTOOTH, NOT A SYMMETRIC ONE. A symmetric
+    // triangle wave presents two facets tilted the same amount either side of
+    // vertical, so under a high sun both shade almost identically and the kerb
+    // greys out into a smooth hump — which is what round 4's 17 mm groove on a
+    // 180 mm pitch did. The casting has a steep leading flank and a long shallow
+    // run-out: 26 mm of relief dropped over 42 mm (32 deg) and recovered over
+    // 108 mm (14 deg) puts 46 deg between the two facet normals, so one is
+    // always markedly darker than the other, and once the sun is below ~35 deg
+    // along the kerb the steep flank shadows the trough outright.
+    //
+    // COST. ~16 rows/m x 7 columns over ~1.8 km of kerb is ~410 k vertices and
+    // ~350 k triangles in ONE merged, static mesh.
+    const RIB = 0.15;                  // serration pitch, metres (FIA casting)
+    const RIBS_PER_UNIT = 6;
     const UNIT = RIB * RIBS_PER_UNIT;  // 0.90 m precast unit
     const JOINT = 0.026;               // expansion joint between two units
     const PITCH = UNIT + JOINT;
-    const GROOVE = 0.017;              // serration depth, metres
-    const JOINT_DROP = 0.024;          // expansion-joint recess, metres
+    const GROOVE = 0.026;              // serration depth, metres
+    const RIB_STEEP = 0.28;            // fraction of the pitch the steep flank uses
+    const JOINT_DROP = 0.028;          // expansion-joint recess, metres
     const TAPER = 4.0;                 // metres over which a run grows/dies
     // How much of the groove each profile column sees. The inner lip (under the
-    // road) and the outer skirt (under the run-off) must stay put or the kerb
-    // opens a sliver against its neighbours; only the top face is cut.
-    const TOP = [0, 0.35, 0.90, 1, 0.65, 0];
+    // road) and the outer haunch (under the run-off) must stay put or the kerb
+    // opens a sliver against its neighbours. Everything from the climb to the
+    // FOOT of the vertical face is cut, so the serrations notch the outer edge
+    // as well as the top — that notched edge is what breaks the silhouette and
+    // stops the kerb reading as an extruded ribbon from a broadcast lens.
+    const TOP = [0, 0.28, 0.92, 1, 1, 0.80, 0];
     // Albedo of PAINTED CONCRETE IN SUNLIGHT, not of paper. At the old values
     // (0.89 white over a 0.90 texture base) every kerb pixel in `chase` measured
     // 249-251 in the red channel — clipped, so all the relief shading was thrown
@@ -1560,6 +1702,14 @@ export class Circuit {
     const RED = [0.44, 0.074, 0.072];
     const WHITE = [0.70, 0.688, 0.665];
     const MORTAR = [0.26, 0.254, 0.250];
+    // What lives in the bottom of a trough: tyre-rubber dust, brake dust and the
+    // grit that blows off the run-off. Nearly neutral, VERY dark, and it is the
+    // only thing keeping the ribs countable at 40 m once their shading has gone
+    // sub-pixel.
+    const GRIME = [0.052, 0.048, 0.044];
+    // Laid rubber where the cars actually put a wheel on. Rubber on white paint
+    // goes brown-grey; on red it goes near-black maroon.
+    const RUBBER = [0.075, 0.062, 0.060];
 
     /**
      * Lay a kerb as discrete precast units from sA to sB on `side`.
@@ -1575,6 +1725,7 @@ export class Circuit {
       if (spanM < PITCH * 3 || spanM > 120) return;
       const units = Math.max(3, Math.round(spanM / PITCH));
       const total = units * PITCH;
+      const rubPhase = rng() * Math.PI * 2;
 
       // (distance along the run, height multiplier, groove depth, colour) per row.
       const rows = [];
@@ -1583,20 +1734,26 @@ export class Circuit {
         const col = (k & 1) === 0 ? RED : WHITE;
         // Settle: a real kerb line is laid by hand and no two units are flush.
         const settle = 1 + (rng() - 0.5) * 0.10;
+        // Weathering: the paint on a unit is sun-bleached and scrubbed by a
+        // different amount from its neighbours'. Without this the alternation is
+        // a perfect square wave and the kerb reads as printed.
+        const bleach = 0.86 + rng() * 0.20;
         for (let j = 0; j < RIBS_PER_UNIT; j++) {
-          // Crest, then trough. Grooves collect rubber dust, so they are darker
-          // than the crest even in flat light — that is the hard line that makes
-          // the ribs countable at 40 m where the shading has gone sub-pixel.
-          rows.push({ d: d0 + j * RIB, drop: 0, m: settle, col, shade: 1 });
-          rows.push({ d: d0 + (j + 0.5) * RIB, drop: GROOVE, m: settle, col, shade: 0.74 });
+          // Crest, then the trough at 28 % of the pitch — the steep flank. The
+          // shallow run-out back up to the next crest is the remaining 72 %.
+          // Grooves collect rubber dust and grit, so they are darker than the
+          // crest even in flat light: that is the hard line that keeps the ribs
+          // countable at 40 m where the shading has gone sub-pixel.
+          rows.push({ d: d0 + j * RIB, drop: 0, m: settle, col, shade: bleach, dirt: 0.06 });
+          rows.push({ d: d0 + (j + RIB_STEEP) * RIB, drop: GROOVE, m: settle, col, shade: bleach * 0.82, dirt: 0.62 });
         }
-        rows.push({ d: d0 + UNIT, drop: 0, m: settle, col, shade: 1 });
-        rows.push({ d: d0 + UNIT + 0.005, drop: JOINT_DROP, m: settle, col: MORTAR, shade: 0.9 });
-        rows.push({ d: d0 + PITCH - 0.005, drop: JOINT_DROP, m: settle, col: MORTAR, shade: 0.9 });
+        rows.push({ d: d0 + UNIT, drop: 0, m: settle, col, shade: bleach, dirt: 0.06 });
+        rows.push({ d: d0 + UNIT + 0.005, drop: JOINT_DROP, m: settle, col: MORTAR, shade: 0.9, dirt: 0.55 });
+        rows.push({ d: d0 + PITCH - 0.005, drop: JOINT_DROP, m: settle, col: MORTAR, shade: 0.9, dirt: 0.55 });
       }
-      rows.push({ d: total, drop: 0, m: 1, col: (units & 1) === 0 ? RED : WHITE, shade: 1 });
+      rows.push({ d: total, drop: 0, m: 1, col: (units & 1) === 0 ? RED : WHITE, shade: 1, dirt: 0.06 });
 
-      const pc = 6;
+      const pc = 7;
       const emitRow = (row) => {
         const sm = this.sampleAt(this.wrapS(sA + row.d), scratch);
         const taper = smoothstep(0, TAPER, row.d) * smoothstep(0, TAPER, total - row.d);
@@ -1606,17 +1763,44 @@ export class Circuit {
         const w = clamp(wantW, 0.50, Math.max(0.50, room)) * lerp(0.42, 1, taper);
         const h = wantH * row.m * taper;
         const profile = kerbProfile(w, h);
+        // LAID RUBBER AT THE APEX. The minimum-curvature line is computed as
+        // signed lateral metres, so "how close does the racing line come to this
+        // kerb" is exact — no authored per-corner numbers, and it lands on the
+        // apex of every corner on any layout. Where the line runs to the track
+        // limit the whole top face is black with rubber; a metre or two out it
+        // is clean paint.
+        // PATCHY ALONG THE RUN. Tyres do not lay rubber evenly, and the
+        // straight-line 0.76 this term returns over the whole apex-and-exit
+        // window greys the entire kerb to one dull tone — which throws away the
+        // red/white that makes a kerb readable at any distance at all. Roughly
+        // 7 m of blackened kerb alternating with 7 m of dirty-but-legible paint
+        // is what a photograph of a used apex shows.
+        const patchy = 0.40 + 0.60 * (0.5 - 0.5 * Math.cos(row.d * 0.9 + rubPhase));
+        const rubber = smoothstep(3.0, 0.3, Math.abs(side * sm.width - sm.racing)) * patchy;
         for (let c = 0; c < pc; c++) {
           const p = profile[c];
           const lat = side * (sm.width + p.lat);
           const al = Math.abs(lat);
+          // A groove may never cut a column below a quarter of its own height,
+          // or the notch on the vertical face would punch through the run-off.
+          const gd = p.skirt !== undefined ? 0
+            : Math.min(row.drop * TOP[c] * taper, Math.max(0, p.h) * 0.7);
           tmp.copy(sm.position).addScaledVector(sm.right, lat);
           tmp.y += this._crossSlope(sm, lat)
-            + (p.skirt !== undefined ? p.skirt - droopAt(al) : p.h - row.drop * TOP[c] * taper);
+            + (p.skirt !== undefined ? p.skirt - droopAt(al) : p.h - gd);
           painted.pos.push(tmp.x, tmp.y, tmp.z);
           painted.uv.push((sA + row.d) / KERB_TILE, p.v);
           const t = p.tint * row.shade;
-          painted.col.push(row.col[0] * t, row.col[1] * t, row.col[2] * t);
+          // Dirt lives in the troughs and the joints; rubber sits on the top
+          // face and the leading chamfer only — the vertical face and the
+          // haunch never see a tyre.
+          const onTop = c >= 1 && c <= 4 ? 1 : 0.25;
+          const grime = clamp(row.dirt + rubber * 0.30 * onTop, 0, 0.92);
+          const rub = rubber * 0.55 * onTop;
+          for (let ch = 0; ch < 3; ch++) {
+            const paint = row.col[ch] * t;
+            painted.col.push(lerp(lerp(paint, GRIME[ch], grime), RUBBER[ch], rub));
+          }
         }
       };
       for (let r = 0; r < rows.length - 1; r++) {
@@ -1631,37 +1815,60 @@ export class Circuit {
       painted.base += (rows.length - 1) * 2 * pc;
     };
 
-    // Negative kerb: the drainage gutter fast corners get instead of a ramp.
+    // NEGATIVE KERB. The drainage gutter a fast corner gets instead of a ramp,
+    // and it is a CASTING with two near-vertical walls, not a dish: the inner
+    // wall drops 105 mm over 60 mm so the shadow it throws across the gutter
+    // floor is the thing that tells you there is a hole in the road at all. The
+    // old profile fell away over 220 mm at 25 deg and photographed as a grey
+    // smear painted just outboard of the white line.
     const negProfile = [
-      { lat: -0.02, h: 0.002, v: 0.0 },
-      { lat: 0.22, h: -0.055, v: 0.2 },
-      { lat: 0.75, h: -0.105, v: 0.5 },
-      { lat: 1.25, h: -0.055, v: 0.8 },
-      { lat: 1.55, h: 0.010, v: 1.0 },
-      { lat: 1.90, h: -0.055, v: 0.9 },
+      { lat: -0.02, h: 0.004, v: 0.00 },   // flush with the asphalt
+      { lat: 0.10, h: -0.012, v: 0.05 },   // the arris the tyre drops over
+      { lat: 0.16, h: -0.108, v: 0.13 },   // near-vertical inner wall
+      { lat: 0.62, h: -0.124, v: 0.40 },   // gutter floor, falling outboard
+      { lat: 1.14, h: -0.118, v: 0.66 },
+      { lat: 1.22, h: -0.024, v: 0.76 },   // near-vertical outer wall
+      { lat: 1.40, h: 0.028, v: 0.88 },    // raised outer nose
+      { lat: 1.72, h: -0.034, v: 1.00 },   // back down onto the run-off
     ];
 
-    /** One sausage hump: a 4.2 m ramped block outboard of the exit kerb. */
+    /**
+     * One sausage hump: a 4.2 m ramped block outboard of the exit kerb.
+     *
+     * Six columns, not four, and 33 rows, not 11. A sausage is a 150 mm-tall
+     * extrusion with a flat crown, a chamfer each side and a near-vertical
+     * outboard face, and it carries the same transverse ribbing as a kerb — at
+     * 11 rows a 4.2 m hump had one vertex every 420 mm, which is coarser than
+     * the rib pitch, so there was nothing on it but a smooth yellow loaf.
+     */
     const humpRun = (sA, len, side, latIn, height) => {
-      const ROWS = 11;
+      const ROWS = 33;
+      const RIB_M = 0.21;                 // sausage rib pitch, metres
       const prof = [
-        { lat: latIn, dh: 0.02, v: 0.00 },
-        { lat: latIn + 0.22, dh: 0.92, v: 0.24 },
-        { lat: latIn + 0.90, dh: 1.00, v: 0.72 },
-        { lat: latIn + 1.14, dh: 0.10, v: 1.00 },
+        { lat: latIn, dh: 0.03, v: 0.00 },
+        { lat: latIn + 0.11, dh: 0.58, v: 0.12 },
+        { lat: latIn + 0.30, dh: 1.00, v: 0.32 },
+        { lat: latIn + 0.80, dh: 1.00, v: 0.66 },
+        { lat: latIn + 1.00, dh: 0.60, v: 0.86 },
+        { lat: latIn + 1.06, dh: 0.05, v: 1.00 },
       ];
       const pc = prof.length;
       for (let r = 0; r < ROWS; r++) {
         const t = r / (ROWS - 1);
         const sm = this.sampleAt(this.wrapS(sA + len * t), scratch);
         const rise = smoothstep(0, 0.16, t) * smoothstep(1, 0.84, t);
+        // Transverse ribs, cut into the crown only (the chamfers keep their
+        // line so the silhouette stays a clean loaf end-on).
+        const rib = 0.5 - 0.5 * Math.cos((len * t / RIB_M) * Math.PI * 2);
         for (const p of prof) {
           const lat = side * (sm.width + p.lat);
+          const cut = 0.014 * rib * Math.min(1, p.dh * 1.6) * rise;
           tmp.copy(sm.position).addScaledVector(sm.right, lat);
-          tmp.y += this._crossSlope(sm, lat) + 0.004 + height * p.dh * rise;
+          tmp.y += this._crossSlope(sm, lat) + 0.004 + height * p.dh * rise - cut;
           sausage.pos.push(tmp.x, tmp.y, tmp.z);
-          sausage.uv.push(t * 0.5, p.v);
-          sausage.col.push(1, 1, 1);
+          sausage.uv.push((sA + len * t) / 2.6, p.v);
+          const sh = lerp(1, 0.66, rib * Math.min(1, p.dh * 1.6));
+          sausage.col.push(sh, sh, sh);
         }
       }
       for (let r = 0; r < ROWS - 1; r++) {
@@ -1843,16 +2050,20 @@ export class Circuit {
       return mat;
     });
 
-    // SHADOW BUDGET. A painted kerb is 5 cm tall and sits flush against the
-    // road, so its own cast shadow is a 5 cm line nobody can see — but at ~3 rows
-    // per metre it is the heaviest static mesh on the track, and it would be
-    // re-rasterised into all four cascades every frame. Its relief is lit
-    // correctly from the geometry normals either way. Sausages are 15 cm and do
-    // throw a real shadow, so they keep it.
+    // SHADOW BUDGET. Round 4 turned the painted kerb's shadow off on the
+    // argument that a 5 cm step throws a 5 cm shadow nobody can see. That is
+    // true of the kerb's own footprint and completely wrong about the thing that
+    // actually matters: a shadow caster SELF-shadows, and a 26 mm serration on a
+    // 150 mm pitch throws a hard black bar into every trough whenever the sun is
+    // below ~35 deg to the kerb's axis, which is most of a lap. Without it the
+    // ribs are lit purely by their facet normals under an open sky, the two
+    // flanks come out four values apart, and the whole run flattens into the
+    // painted ribbon three consecutive reviews called it. It is one extra static
+    // draw into a cascade that already gates by chunk.
     for (const m of [
-      finish(painted, kerbMat, 'KerbsPainted', false),
+      finish(painted, kerbMat, 'KerbsPainted', true),
       finish(sausage, sausageMat, 'KerbsSausage', true),
-      finish(negative, negMat, 'KerbsNegative', false),
+      finish(negative, negMat, 'KerbsNegative', true),
       finish(astro, astroMat, 'KerbsAstroturf', false),
     ]) if (m) group.add(m);
 

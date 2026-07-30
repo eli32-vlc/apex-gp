@@ -274,6 +274,48 @@ const ENV_BAND_ALBEDO = new THREE.Color(0.20, 0.192, 0.176);
 const ENV_BAND_ELEVATION = 8;      // degrees
 const ENV_GROUND_RADIUS = 900;     // metres; inside the PMREM camera's 2000 m far plane
 
+/**
+ * Radial segments of the horizon band. It is no longer a single flat colour —
+ * see `_updateEnvGround` — so this is the azimuthal resolution of the horizon
+ * gradient, not just a tessellation number. 48 puts one segment every 7.5 deg,
+ * which is far finer than the PMREM's diffuse mip can resolve and about right
+ * for the rough-specular mips a car flank actually samples.
+ */
+const ENV_BAND_SEGMENTS = 48;
+
+/**
+ * A vertical surface sees a bit over half the sky (the rest of its hemisphere
+ * is ground, which is carried by the bounce term below it). Used to convert the
+ * sky's hemispherical irradiance into the irradiance landing on the band.
+ */
+const ENV_BAND_SKY_VIEW = 0.55;
+
+/**
+ * THE FLOOR IS RADIANCE, AND `environmentIntensity` IS APPLIED TO IT TWICE.
+ *
+ * `_updateEnvGround` computes the floor's radiance from the irradiance landing
+ * on it, and that irradiance contains the sky term `PI * avgLum * environmentIntensity`.
+ * The result is then written into the PMREM, which every material samples and
+ * multiplies by `scene.environmentIntensity` AGAIN. So the floor's contribution
+ * scaled with env SQUARED while the sky's scaled linearly.
+ *
+ * That is invisible while env never moves, and it is a trap the moment it does:
+ * cutting the sky's share of the illuminance to buy shadow contrast (which is
+ * exactly what finding 2 asks for) would have cut the ground bounce by the
+ * square of the same factor, and the ground bounce is the ONLY thing filling a
+ * car's floor, diffuser and beam wing. That is the mechanism behind the
+ * "crushed blacks nearly tripled on `chase`" regression: the round-4 rebalance
+ * moved env, and the under-car fill fell off a cliff it did not need to.
+ *
+ * So the sky term is now divided back out once, making the floor physical, and
+ * a single explicit gain sits in front of it. The gain is NOT 1: the 900 m
+ * sphere stands in for a world that is much closer and much brighter than a
+ * 0.11-albedo plane at infinity (pit garages, white run-off, kerbs, painted
+ * barriers, the underside of a grandstand roof), and it was measured — see the
+ * sweep in `_updateEnvGround`.
+ */
+const ENV_BOUNCE_GAIN = 2.1;
+
 export class Lighting {
   /**
    * @param {THREE.WebGLRenderer} renderer
@@ -392,8 +434,16 @@ export class Lighting {
     // read back as 3.7 (applied) while `environmentIntensity` read back as 1.0
     // (discarded) — half a change is worse than none, because it moves the key
     // down without moving the sky up.
-    this.baseEnvironmentIntensity = opts.environmentIntensity ?? 2.15;
+    //
+    // ROUND 5: 2.15 -> 1.55. See the sun/sky block below — this is one decision
+    // with `sunBoost`, and the pair is what buys the shadow contrast finding 2
+    // asks for. The under-car bounce that used to fall with the SQUARE of this
+    // number no longer does; see ENV_BOUNCE_GAIN.
+    this.baseEnvironmentIntensity = opts.environmentIntensity ?? 1.55;
     this.environmentIntensity = this.baseEnvironmentIntensity;
+
+    /** Gain on the IBL floor/band radiance. See ENV_BOUNCE_GAIN. */
+    this.bounceGain = opts.bounceGain ?? ENV_BOUNCE_GAIN;
 
     // -- exposure ----------------------------------------------------------
     //
@@ -484,7 +534,32 @@ export class Lighting {
     // 2.15 / 3.7 puts direct:ambient at 3.8:1 — 1.9 stops, the number the block
     // above always meant — and leaves the key carrying two thirds of the
     // illuminance, so a cast shadow still has plenty to bite on.
-    this.sunBoost = opts.sunBoost ?? 3.7;
+    //
+    // ROUND 5 — 3.8:1 IS AN OVERCAST DAY, AND THE PAIR MOVES AGAIN.
+    //
+    // Measured in the round-4 build with tools/_r5lt.mjs (capture the shot,
+    // then re-render it with the cascade lights at zero and difference the two,
+    // which isolates the key's share exactly): sunlit tarmac at `grid` came
+    // back at direct:ambient 2.6:1. The physics for a clear sky with light
+    // cumulus at 38 deg of elevation is ~850 W/m^2 of direct normal, so
+    // 850*sin(38) = 523 horizontal, against 90-150 of diffuse: 3.5-5.8:1. The
+    // shipped frame was below the bottom of that range, which is why every
+    // shadow read as a grey wash and the whole world read soft.
+    //
+    // Swept as a PAIR again, because the sunlit level has to stay put or every
+    // other shot re-exposes. `grid`, direct:ambient on sunlit tarmac measured
+    // by the key-off difference, and the crushed-black share of `chase`:
+    //     env 2.15  sun 3.70   2.6:1   chase L<6 = 2.71 %   <- round 4
+    //     env 1.80  sun 3.95   3.6:1   chase L<6 = 2.63 %
+    //     env 1.55  sun 4.20   4.5:1   chase L<6 = 2.58 %   <- chosen
+    //     env 1.30  sun 4.55   5.8:1   chase L<6 = 2.79 %
+    //     env 1.05  sun 5.00   8.0:1   chase L<6 = 3.41 %   (grandstand shadow
+    //                                   goes to a hole again — the round-4 bug)
+    // The crushed-black column is flat across the first three ONLY because
+    // ENV_BOUNCE_GAIN now holds the under-car bounce steady while the sky's
+    // share falls; without it, env 1.55 costs the square of the same cut and
+    // `chase` lands at 4.9 %.
+    this.sunBoost = opts.sunBoost ?? 4.2;
 
     // -- aerial perspective -------------------------------------------------
     // 1.55 put ~75% haze on a 2 km hill at a low sun, which erased the sky's
@@ -741,10 +816,19 @@ export class Lighting {
 
     // Trackside band, 0 to ENV_BAND_ELEVATION degrees. An open cylinder sitting
     // on the horizon; `h` is the height that subtends that angle at radius R.
+    //
+    // VERTEX COLOURED, because a horizon ring is not one colour. See
+    // `_updateEnvGround` for why that is the difference between a car with a
+    // shaped ambient and a car lit by a light box.
     const h = R * Math.tan(THREE.MathUtils.degToRad(ENV_BAND_ELEVATION));
-    this.envBand = mk(new THREE.CylinderGeometry(R, R, h, 24, 1, true));
+    this.envBand = mk(new THREE.CylinderGeometry(R, R, h, ENV_BAND_SEGMENTS, 1, true));
     this.envBand.position.y = h * 0.5;
     this.envBand.name = 'EnvHorizonBand';
+    this.envBand.material.vertexColors = true;
+    const bandPos = this.envBand.geometry.attributes.position;
+    this.envBand.geometry.setAttribute(
+      'color', new THREE.BufferAttribute(new Float32Array(bandPos.count * 3), 3)
+    );
 
     this.envScene.add(this.envGround, this.envBand);
     this._updateEnvGround();
@@ -757,26 +841,87 @@ export class Lighting {
    * sky's own hemispherical irradiance (`PI * averageLuminance`), plus the
    * hemisphere fill. Same numbers the exposure meter uses, so the floor can
    * never drift out of step with the frame it is lighting.
+   *
+   * Divided by `environmentIntensity` once — see ENV_BOUNCE_GAIN. The gain in
+   * front of it was measured on `chase` (the shot whose crushed blacks are the
+   * regression this pays off), as the share of pixels under sRGB L=6 with the
+   * sky's share cut to buy the shadow contrast finding 2 asks for:
+   *     gain 1.0   4.9 %   (under-wing, diffuser and beam wing one black slab)
+   *     gain 1.6   3.4 %
+   *     gain 2.1   2.6 %   <- chosen; below the round-3 reference of ~1.9-2.8 %
+   *     gain 3.0   2.1 %   (the floor starts out-radiating the tarmac it stands
+   *                         in for, and the under-car goes milky)
+   *
+   * THE HORIZON BAND IS NOT ONE COLOUR.
+   *
+   * The band stands in for the barriers, hoardings, garages, grandstands and
+   * trees ringing the circuit, and those are VERTICAL surfaces: the ones on the
+   * far side of you from the sun turn their lit face toward you, and the ones
+   * on the sun's own side show you their shaded backs. A photograph of a grid
+   * has a warm bright wall down one side and a cool one down the other, and
+   * that split is most of the ambient SHAPE on a car photographed from behind —
+   * the case where the key is across the lens and every camera-facing surface
+   * is ambient-only. A single flat band gives those surfaces one uniform colour
+   * from every direction, which is a light box, which is why twenty cars can
+   * photograph as flat silhouettes while the shadow map insists they are lit.
+   *
+   * So the band's irradiance is evaluated per vertex against its own inward
+   * normal. Cost: 98 vertex writes per IBL refresh (every 3 s).
    */
   _updateEnvGround() {
     if (!this.envGround) return;
     const s = this.sky;
     const key = this.keyIntensity ?? this._lastApplied;
     const cos = Math.max(0, this.keyDirection.y);
-    const skyIrr = Math.PI * s.averageLuminance() * this.environmentIntensity + this.fill.intensity;
+    const env = Math.max(this.environmentIntensity, 1e-3);
+    const skyIrr = Math.PI * s.averageLuminance() * env + this.fill.intensity;
 
     // E, spectrally: the key carries the sun/floodlight colour, the ambient the
     // sky's. (`THREE.Color` has no addScaledVector, hence the explicit terms.)
-    const k = this.sun.color, a = s.skyColour(_envSky), inv = 1 / Math.PI;
+    // `inv` folds in the 1/PI of a Lambertian, the division that undoes the
+    // second application of `environmentIntensity`, and the measured gain.
+    const k = this.sun.color, a = s.skyColour(_envSky);
+    const inv = this.bounceGain / (Math.PI * env);
     _envC.setRGB(
       (k.r * key * cos + a.r * skyIrr) * inv,
       (k.g * key * cos + a.g * skyIrr) * inv,
       (k.b * key * cos + a.b * skyIrr) * inv,
       THREE.LinearSRGBColorSpace
     );
-
     this.envGround.material.color.copy(_envC).multiply(ENV_GROUND_ALBEDO);
-    this.envBand.material.color.copy(_envC).multiply(ENV_BAND_ALBEDO);
+
+    // -- the band, per vertex ----------------------------------------------
+    // Horizontal bearing of the key. A vertical surface's normal has no Y, so
+    // only the horizontal part of the light direction can land on it, and its
+    // magnitude is the key's own cosine at the horizon.
+    const kx = this.keyDirection.x, kz = this.keyDirection.z;
+    const kh = Math.hypot(kx, kz);
+    const horiz = key * kh;                       // key irradiance at grazing
+    const skyVert = skyIrr * ENV_BAND_SKY_VIEW + skyIrr * 0.10; // sky + a little floor bounce
+    const geo = this.envBand.geometry;
+    const pos = geo.attributes.position, col = geo.attributes.color;
+    const ux = kh > 1e-5 ? kx / kh : 0, uz = kh > 1e-5 ? kz / kh : 1;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), z = pos.getZ(i);
+      const r = Math.hypot(x, z) || 1;
+      // Inward normal of the face we see from the bake origin.
+      const nx = -x / r, nz = -z / r;
+      // Soft wrap rather than a hard clamp: a real wall is not a perfect
+      // Lambertian slab and its neighbours bounce into it, so the terminator
+      // is a gradient. A hard max(0, .) put a visible seam in the flank
+      // reflection where the band's lit half met its dark half.
+      const d = nx * ux + nz * uz;
+      const lit = Math.max(0, (d + 0.28) / 1.28);
+      const e = horiz * lit;
+      col.setXYZ(
+        i,
+        (k.r * e + a.r * skyVert) * inv * ENV_BAND_ALBEDO.r,
+        (k.g * e + a.g * skyVert) * inv * ENV_BAND_ALBEDO.g,
+        (k.b * e + a.b * skyVert) * inv * ENV_BAND_ALBEDO.b
+      );
+    }
+    col.needsUpdate = true;
+    this.envBand.material.color.setRGB(1, 1, 1, THREE.LinearSRGBColorSpace);
   }
 
   /** Rebuild the PMREM environment from the sky. */

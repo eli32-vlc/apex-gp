@@ -1945,7 +1945,17 @@ export class RaceSession {
       // Publish to the HUD.
       const tel = v.telemetry;
       if (tel) {
-        tel.fuelKg = st.fuel;
+        // `st.fuel` is a 0–103 LOAD, not a mass — publishing it straight as
+        // `fuelKg` put "103.0 KG" on a dashboard whose tank the mass model
+        // itself values at ~44 kg. Both numbers are now published under names
+        // that mean what they say, plus the only fuel figure a pit wall
+        // actually says out loud: laps in hand.
+        tel.fuelLoad = st.fuel;
+        tel.fuelKg = st.fuel * (this._fuelKgPerUnit ?? 0.45);
+        tel.fuelLaps = this._fuelPerLap > 0 ? st.fuel / this._fuelPerLap : NaN;
+        tel.fuelLapsMargin = this._fuelPerLap > 0
+          ? st.fuel / this._fuelPerLap - Math.max(0, this.totalLaps - st.lapsDone)
+          : NaN;
         tel.compound = st.compound;
         tel.tyreAge = st.tyreAge;
         tel.tyreLife = st.tyreLife;

@@ -910,6 +910,13 @@ export class Engine {
       this._weatherFlag = q.get('weather');
       this.weather.setState(this._weatherFlag, { immediate: true });
     }
+    // `?sunover=el,side,skew[,hour]` — override the key-light bearing a capture
+    // shot authors through `stageSun`, so the directorial choice can be swept
+    // from the harness. `-` keeps the authored field.
+    if (q.has('sunover')) {
+      const f = q.get('sunover').split(',');
+      this._sunOverride = [0, 1, 2, 3].map((i) => (f[i] === undefined || f[i] === '-' ? null : parseFloat(f[i])));
+    }
   }
 
   _bindEvents() {
@@ -1403,6 +1410,15 @@ export class Engine {
      * out from under the car where the lens can see it.
      */
     const stageSun = (hour, atS, side = 1, elevationDeg = null, skewDeg = 0) => {
+      // `?sunover=el,side,skew[,hour]` — sweep a shot's key light without an
+      // edit/rebuild cycle. Any field may be `-` to keep the authored value.
+      const ov = this._sunOverride;
+      if (ov) {
+        if (ov[0] !== null) elevationDeg = ov[0];
+        if (ov[1] !== null) side = ov[1];
+        if (ov[2] !== null) skewDeg = ov[2];
+        if (ov[3] !== null) hour = ov[3];
+      }
       this.sky.setTimeOfDay(hour);
       const sm = c.sampleAt(atS);
       const k = THREE.MathUtils.degToRad(skewDeg) * side;

@@ -96,6 +96,21 @@ const C = {
   amber: '#ff9a17',
 };
 
+/**
+ * PANEL MATERIAL — three numbers, and they are a set.
+ *   PANEL_R     softens every corner the chamfer does not claim. 3 px: enough
+ *               that a panel is not a stamped rectangle, not enough to read as
+ *               a rounded button.
+ *   PANEL_BLUR  backdrop blur, design px. 13 was a frost you could not see
+ *               through at all; 6 leaves the world legible behind the glass.
+ *   PANEL_DIM   the brightness the backdrop is knocked down to. This, not the
+ *               ink alpha, is what gives white numerals their contrast over a
+ *               sunlit sky — which is the whole reason the ink can be light.
+ */
+const PANEL_R = 3;
+const PANEL_BLUR = 6;
+const PANEL_DIM = 0.52;
+
 /** 8 px base unit, one safe-area inset, one chamfer. Everything derives here. */
 const LAYOUT = {
   U: 8,
@@ -108,7 +123,7 @@ const LAYOUT = {
   towerRows: 5,              // window of rows around the player (+ the leader)
   timingW: 252,
   timingH: 160,
-  barW: 576,
+  barW: 660,
   barH: 88,
   mini: 168,
   tyreW: 188,
@@ -213,20 +228,43 @@ export class HUD {
   /** Snap a design coordinate to a device-pixel boundary. */
   _snap(v) { const s = this.dpr * this.k; return Math.round(v * s) / s; }
 
-  /** Chamfered rectangle path. `cut` = { tl, tr, br, bl } in design px. */
-  _shape(x, y, w, h, cut = {}) {
-    const c = this.ctx;
+  /**
+   * Chamfered rectangle. `cut` = { tl, tr, br, bl } in design px; `r` softens
+   * every corner that carries NO chamfer.
+   *
+   * The chamfer is still the signature — `r` is 3 px, a bevel you read as
+   * "not stamped out of card" rather than as a rounded button. Traced into an
+   * abstract sink so the identical geometry can go into the live path
+   * (`_shape`) or into a `Path2D` (`_path`) for clip/fill reuse.
+   */
+  _trace(p, x, y, w, h, cut = {}, r = 0) {
     const tl = cut.tl || 0, tr = cut.tr || 0, br = cut.br || 0, bl = cut.bl || 0;
-    c.beginPath();
-    c.moveTo(x + tl, y);
-    c.lineTo(x + w - tr, y);
-    if (tr) c.lineTo(x + w, y + tr);
-    c.lineTo(x + w, y + h - br);
-    if (br) c.lineTo(x + w - br, y + h);
-    c.lineTo(x + bl, y + h);
-    if (bl) c.lineTo(x, y + h - bl);
-    c.lineTo(x, y + tl);
-    c.closePath();
+    const R = Math.max(0, Math.min(r, w / 2, h / 2));
+    p.moveTo(x + Math.max(tl, R), y);
+    if (tr) { p.lineTo(x + w - tr, y); p.lineTo(x + w, y + tr); }
+    else if (R) { p.lineTo(x + w - R, y); p.arcTo(x + w, y, x + w, y + R, R); }
+    else p.lineTo(x + w, y);
+    if (br) { p.lineTo(x + w, y + h - br); p.lineTo(x + w - br, y + h); }
+    else if (R) { p.lineTo(x + w, y + h - R); p.arcTo(x + w, y + h, x + w - R, y + h, R); }
+    else p.lineTo(x + w, y + h);
+    if (bl) { p.lineTo(x + bl, y + h); p.lineTo(x, y + h - bl); }
+    else if (R) { p.lineTo(x + R, y + h); p.arcTo(x, y + h, x, y + h - R, R); }
+    else p.lineTo(x, y + h);
+    if (tl) { p.lineTo(x, y + tl); p.lineTo(x + tl, y); }
+    else if (R) { p.lineTo(x, y + R); p.arcTo(x, y, x + R, y, R); }
+    else p.lineTo(x, y);
+    p.closePath();
+  }
+
+  _shape(x, y, w, h, cut = {}, r = 0) {
+    this.ctx.beginPath();
+    this._trace(this.ctx, x, y, w, h, cut, r);
+  }
+
+  _path(x, y, w, h, cut = {}, r = 0) {
+    const p = new Path2D();
+    this._trace(p, x, y, w, h, cut, r);
+    return p;
   }
 
   /**
@@ -245,7 +283,7 @@ export class HUD {
     c.fillRect(this._snap(x), this._snap(y), w > h ? w : this._dev(1), h > w ? h : this._dev(1));
   }
 
-  _glass(id, x, y, w, h, cut = {}, blur = 13) {
+  _glass(id, x, y, w, h, cut = {}, blur = PANEL_BLUR, r = 0) {
     if (!this.glassOn) return;
     let el = this._glassPool.get(id);
     if (!el) {
@@ -265,7 +303,12 @@ export class HUD {
     el.style.transform = `translate(${(x * k).toFixed(1)}px,${(y * k).toFixed(1)}px)`;
     el.style.width = `${(w * k).toFixed(1)}px`;
     el.style.height = `${(h * k).toFixed(1)}px`;
-    const f = `blur(${(blur * k).toFixed(1)}px) saturate(1.3) brightness(0.72)`;
+    el.style.borderRadius = r ? `${(r * k).toFixed(1)}px` : '0';
+    // `brightness` is what buys the type its contrast, so the CANVAS ink above
+    // can stay genuinely translucent. Dropping the ink alone would have put
+    // white numerals on a sunlit sky; darkening the plate behind them instead
+    // keeps the contrast and still lets the world read through.
+    const f = `blur(${(blur * k).toFixed(1)}px) saturate(1.16) brightness(${PANEL_DIM})`;
     el.style.backdropFilter = f;
     el.style.webkitBackdropFilter = f;
     el.style.display = 'block';
@@ -273,43 +316,60 @@ export class HUD {
   }
 
   /**
-   * A frosted panel: DOM blur behind, gradient tint + hairline edge on the
+   * A frosted panel: DOM blur behind, translucent tint + hairline edge on the
    * canvas, optional coloured accent rule along the top.
+   *
+   * WHY THE SHADOW IS MASKED. A canvas shadow is painted behind the WHOLE
+   * shape, not just outside it — so the old single shadowed fill stacked 0.55
+   * of flat black *under* an already 0.70-alpha wash, and every panel came out
+   * effectively opaque (measured: the timing block over open sky and the
+   * minimap over dark tarmac landed within 0.5 L of each other, which is the
+   * definition of "pasted on"). The shadow is now drawn through an even-odd
+   * clip of (bleed rect XOR body), so only the halo outside the panel survives
+   * and the body's own alpha is the alpha you asked for.
    */
   _panel(id, x, y, w, h, o = {}) {
     const c = this.ctx;
     const cut = o.cut ?? { br: LAYOUT.cut };
     const alpha = o.alpha ?? 1;
-    this._glass(id, x, y, w, h, cut, o.blur ?? 13);
+    const r = o.radius ?? PANEL_R;
+    this._glass(id, x, y, w, h, cut, o.blur ?? PANEL_BLUR, r);
+    const body = this._path(x, y, w, h, cut, r);
     c.save();
     c.globalAlpha = alpha;
-    this._shape(x, y, w, h, cut);
+
+    // ── cast shadow, outside the silhouette only
+    const ring = new Path2D();
+    ring.rect(x - 24, y - 24, w + 48, h + 48);
+    ring.addPath(body);
+    c.save();
+    c.clip(ring, 'evenodd');
+    c.shadowColor = 'rgba(0,0,0,0.52)';
+    c.shadowBlur = 8;
+    c.shadowOffsetY = 2;
+    c.fillStyle = '#000';
+    c.fill(body);
+    c.restore();
+
+    // ── body
     if (o.flat) {
-      c.fillStyle = o.fill ?? 'rgba(16,20,26,0.85)';
+      c.fillStyle = o.fill ?? 'rgba(13,17,24,0.72)';
     } else {
       const g = c.createLinearGradient(0, y, 0, y + h);
-      g.addColorStop(0, o.top ?? 'rgba(16,21,30,0.62)');
-      g.addColorStop(1, o.bottom ?? 'rgba(5,8,13,0.78)');
+      g.addColorStop(0, o.top ?? 'rgba(14,19,28,0.60)');
+      g.addColorStop(1, o.bottom ?? 'rgba(4,7,12,0.76)');
       c.fillStyle = g;
     }
-    // The cast shadow is what stops the overlay looking pasted on. Kept tight:
-    // a wide blur is invisible ink that still counts as screen coverage.
-    c.shadowColor = 'rgba(0,0,0,0.55)';
-    c.shadowBlur = 13;
-    c.shadowOffsetY = 4;
-    c.fill();
-    c.shadowColor = 'transparent';
-    c.shadowBlur = 0;
-    c.shadowOffsetY = 0;
+    c.fill(body);
+
     // Inner top highlight: a 1px lift that reads as a bevelled edge. A `flat`
     // panel skips it AND the gradient — a bevel plus a light-to-dark wash is the
     // one treatment this HUD does not otherwise use anywhere, so a panel wearing
     // it reads as a button from a different game.
     c.save();
-    this._shape(x, y, w, h, cut);
-    c.clip();
+    c.clip(body);
     if (!o.flat) {
-      c.fillStyle = 'rgba(255,255,255,0.10)';
+      c.fillStyle = 'rgba(255,255,255,0.13)';
       c.fillRect(x, y, w, this._dev(1));
     }
     if (o.accent) {
@@ -320,8 +380,7 @@ export class HUD {
     c.restore();
     c.strokeStyle = o.edge ?? C.edge;
     c.lineWidth = this._dev(1);
-    this._shape(x + this._dev(0.5), y + this._dev(0.5), w - this._dev(1), h - this._dev(1), cut);
-    c.stroke();
+    c.stroke(this._path(x + this._dev(0.5), y + this._dev(0.5), w - this._dev(1), h - this._dev(1), cut, r));
     c.restore();
   }
 
@@ -424,8 +483,11 @@ export class HUD {
     this._panel('tower', x, y, w, headH + colH + bodyH, { cut, top: 'rgba(15,20,28,0.60)', bottom: 'rgba(5,8,13,0.78)' });
 
     // Header — the lap counter lives HERE and nowhere else on the HUD.
+    // Clipped to a region that runs PAST the header's bottom edge, so the panel
+    // radius rounds the two corners it shares with the panel and the two that
+    // are interior stay square.
     c.save();
-    this._shape(x, y, w, headH, {});
+    this._shape(x, y, w, headH + 20, {}, PANEL_R);
     c.clip();
     const hg = c.createLinearGradient(x, 0, x + w, 0);
     hg.addColorStop(0, 'rgba(196,32,44,0.92)');
@@ -467,7 +529,7 @@ export class HUD {
     });
 
     c.save();
-    this._shape(x, y + headH + colH, w, bodyH, { br: LAYOUT.cut });
+    this._shape(x, y + headH + colH - 20, w, bodyH + 20, { br: LAYOUT.cut }, PANEL_R);
     c.clip();
 
     const top = y + headH + colH + 3;
@@ -646,16 +708,21 @@ export class HUD {
     }
     rule(barX + 124);
 
-    // ── pedals: two 10 px bars flush against the speed cluster
-    const pedX = barX + 138;
-    this._pedal(pedX, barY + 22, 10, barH - 44, tel.throttle ?? 0, C.green);
-    this._pedal(pedX + 14, barY + 22, 10, barH - 44, tel.brake ?? 0, C.red);
-    this._label('T', pedX + 5, barY + barH - 14, { align: 'center', colour: hexA(C.green, 0.85) });
-    this._label('B', pedX + 19, barY + barH - 14, { align: 'center', colour: hexA(C.red, 0.85) });
+    // ── pedals ───────────────────────────────────────────────────────────────
+    // Two labelled horizontal traces, the way a pit-wall trace and every
+    // broadcast telemetry inset draw them. The previous pair of 10 px vertical
+    // slivers under a single-letter T / B carried the same information in about
+    // a tenth of the readable area: at 1080p the fill was six pixels across and
+    // the letters were the smallest ink in the frame, so nobody parsed either.
+    // The word sits INSIDE the track's left end, which costs no extra width.
+    const pedX = barX + 138, pedW = 78;
+    this._pedalBar(pedX, barY + 24, pedW, 17, tel.throttle ?? 0, C.green, 'THR');
+    this._pedalBar(pedX, barY + 47, pedW, 17, tel.brake ?? 0, C.red, 'BRK');
+    rule(barX + 228);
 
     // ── speed: the cyan group starts here and ends at the gear box
     this._shownSpeed = approach(this._shownSpeed, tel.speedKph ?? 0, 22, dt);
-    const spdX = barX + 292;
+    const spdX = barX + 350;
     this._text(String(Math.round(this._shownSpeed)), spdX, barY + 60, {
       size: 58, weight: 700, align: 'right', font: F_NUM, slant: 11,
       baseline: 'alphabetic', spacing: -0.5, shadow: 'rgba(0,0,0,0.6)', shadowBlur: 10,
@@ -665,7 +732,7 @@ export class HUD {
     // ── gear
     const gear = tel.gear ?? 0;
     const gearStr = gear <= 0 ? (gear === 0 ? 'N' : 'R') : String(gear);
-    const gx = barX + 304, gw = 74;
+    const gx = barX + 362, gw = 74;
     c.save();
     this._shape(gx, barY + 12, gw, barH - 24, { tl: LAYOUT.cut, br: LAYOUT.cut });
     const gg = c.createLinearGradient(0, barY, 0, barY + barH);
@@ -680,11 +747,11 @@ export class HUD {
       baseline: 'alphabetic', colour: limiter ? '#ffffff' : C.text,
       glow: limiter ? C.cyan : 'rgba(0,0,0,0.55)', glowBlur: limiter ? 20 : 10,
     });
-    rule(barX + 390);
+    rule(barX + 448);
 
-    // ── DRS + ERS
-    const rX = barX + 404;
-    const rW = barW - (rX - barX) - 24;
+    // ── DRS + ERS + FUEL
+    const rX = barX + 462;
+    const rW = barW - (rX - barX) - 22;
     // DRS is disabled the moment the race is not green, so the pill must go dark
     // under a yellow / SC / VSC even while the entitlement is still latched — an
     // armed DRS pill under a safety car is a rules error on screen. It reads the
@@ -697,7 +764,7 @@ export class HUD {
     const drsAvail = !!tel.drsAvailable && racing;
     this._drsGlow = approach(this._drsGlow, drsActive ? 1 : 0, 12, dt);
     c.save();
-    this._chip(rX, barY + 18, 66, 26);
+    this._chip(rX, barY + 14, 58, 24);
     if (drsActive) {
       c.fillStyle = hexA(C.green, 0.92);
       c.shadowColor = C.green; c.shadowBlur = 18 * this._drsGlow;
@@ -710,37 +777,84 @@ export class HUD {
     c.strokeStyle = drsActive ? '#ffffff' : drsAvail ? hexA(C.green, 0.75) : 'rgba(255,255,255,0.13)';
     c.stroke();
     c.restore();
-    this._text('DRS', rX + 33, barY + 31, {
+    this._text('DRS', rX + 29, barY + 27, {
       size: 16, weight: 700, align: 'center', spacing: 0.8,
       colour: drsActive ? C.ink : drsAvail ? C.green : 'rgba(230,240,250,0.30)',
     });
 
-    // ERS store + deployment state. Steel, not cyan: cyan is the speed group's.
+    // ── ERS: mode, store, and the per-lap deployment allowance ──────────────
+    // Steel, not cyan: cyan is the speed group's. #8fd0ff was a light cyan
+    // sitting 40 px from the reserved speed/gear cyan and eating its priority.
+    // Deploy is the BRIGHT end of the slate ramp, not a second accent hue;
+    // harvest is the one green; holding is steel.
+    //
+    // The MODE is a real state read off the car, not a driver-selected map this
+    // sim does not have: `ersPower` is the MGU-K actually pushing, the harvest
+    // test is the same one `vehicle.js` uses, and `ersDeployedLap` is the
+    // regulation 4 MJ per lap — which is why the store bar alone was never the
+    // whole story and a full battery can still read HOLD.
     const ers = clamp(tel.ers ?? 0, 0, 1);
     this._shownErs = approach(this._shownErs, ers, 10, dt);
-    const harvesting = (tel.brake ?? 0) > 0.12;
-    const deploying = !harvesting && (tel.throttle ?? 0) > 0.85 && ers > 0.02;
-    // #8fd0ff was a light cyan sitting 40 px from the reserved speed/gear cyan
-    // and eating its priority. Deploy is the BRIGHT end of the slate ramp, not a
-    // second accent hue; harvest is the one green; idle is steel.
+    const harvesting = (tel.brake ?? 0) > 0.12 && (tel.speedKph ?? 0) > 45 && ers < 0.995;
+    const deploying = !harvesting && ((tel.ersPower ?? 0) > 1000
+      || ((tel.throttle ?? 0) > 0.85 && ers > 0.02));
     const ersCol = deploying ? '#a9c6dc' : harvesting ? C.green : C.steel;
-    const eX = rX, eY = barY + 52, eW = rW, eH = 12;
+    const mode = deploying ? 'DEPLOY' : harvesting ? 'HARVEST' : 'HOLD';
+
+    const mX = rX + 64, mW = rW - 64;
+    c.save();
+    this._chip(mX, barY + 14, mW, 24);
+    c.fillStyle = deploying || harvesting ? hexA(ersCol, 0.14) : 'rgba(255,255,255,0.04)';
+    c.fill();
+    c.lineWidth = this._dev(1);
+    c.strokeStyle = deploying || harvesting ? hexA(ersCol, 0.62) : 'rgba(255,255,255,0.13)';
+    c.stroke();
+    c.restore();
+    this._label('ERS', mX + 10, barY + 27, { colour: C.faint });
+    this._text(mode, mX + mW - 9, barY + 27, {
+      size: 15, weight: 700, align: 'right', spacing: 0.7,
+      colour: deploying || harvesting ? ersCol : hexA(C.slate, 0.62),
+    });
+
+    const eX = rX, eY = barY + 46, eW = rW, eH = 12;
     c.fillStyle = 'rgba(0,0,0,0.35)';
     c.fillRect(eX, eY, eW, eH);
     this._bar(eX + 1.5, eY + 1.5, eW - 3, eH - 3, this._shownErs, ersCol, {
       glow: deploying || harvesting, track: 'rgba(255,255,255,0.07)',
     });
+    // The per-lap deployment allowance, as a lit ceiling INSIDE the store bar:
+    // a hairline at how much of this lap's 4 MJ has already gone.
+    const used = clamp(tel.ersDeployedLap ?? 0, 0, 1);
+    if (used > 0.01) this._hair(eX + 1.5 + (eW - 3) * used, eY + 1.5, this._dev(1.5), eH - 3, hexA(C.amber, 0.85));
     c.strokeStyle = 'rgba(255,255,255,0.20)'; c.lineWidth = this._dev(1);
     c.strokeRect(eX + 0.5, eY + 0.5, eW - 1, eH - 1);
     for (let i = 1; i < 4; i++) this._hair(eX + (eW * i) / 4, eY + 1.5, this._dev(1), eH - 3, 'rgba(5,8,13,0.85)');
-    // The bar is obviously the ERS store, so its own label carries the state
-    // instead of a third word fighting for the same 40 px.
-    this._label(deploying ? 'DEPLOY' : harvesting ? 'HARVEST' : 'ERS', eX, barY + barH - 16, {
-      colour: deploying || harvesting ? ersCol : C.faint,
+    this._text(`${Math.round(this._shownErs * 100)}%`, eX, barY + barH - 16, {
+      size: 15, weight: 700, font: F_NUM, colour: ersCol,
     });
-    this._text(`${Math.round(this._shownErs * 100)}%`, eX + eW, barY + barH - 16, {
-      size: 15, weight: 700, align: 'right', font: F_NUM, colour: ersCol,
-    });
+
+    // ── FUEL. Kilograms is what a pit wall says on the radio; the colour is the
+    // margin, so the number carries its own verdict without a second field.
+    const fuelKg = tel.fuelKg;
+    const margin = tel.fuelLapsMargin;
+    const short = isFinite(margin) && margin < 0;
+    let fx = rX + rW;
+    if (isFinite(fuelKg) && fuelKg > 0) {
+      this._label('KG', fx, barY + barH - 16, { size: 11, align: 'right', colour: C.faint });
+      fx -= this._labelW('KG', { size: 11 }) + 4;
+      const fstr = fuelKg.toFixed(1);
+      this._text(fstr, fx, barY + barH - 16, {
+        size: 17, weight: 700, align: 'right', font: F_NUM,
+        colour: short ? C.amber : C.text,
+      });
+      fx -= this._measure(fstr, { size: 17, weight: 700, font: F_NUM }) + 6;
+    } else {
+      this._text('--', fx, barY + barH - 16, {
+        size: 17, weight: 700, align: 'right', font: F_NUM, colour: C.faint,
+      });
+      fx -= this._measure('--', { size: 17, weight: 700, font: F_NUM }) + 6;
+    }
+    this._label('FUEL', fx, barY + barH - 16, { align: 'right', colour: C.faint });
   }
 
   /**
@@ -815,21 +929,35 @@ export class HUD {
     c.restore();
   }
 
-  _pedal(x, y, w, h, t, colour) {
+  /**
+   * One labelled pedal trace. The word is set INSIDE the left end of the track,
+   * in the tyre panel's dark ink where the fill has reached it and in the
+   * pedal's own colour where it has not — so the label is legible against both
+   * states without a second swatch of screen area.
+   */
+  _pedalBar(x, y, w, h, t, colour, label) {
     const c = this.ctx;
+    const v = clamp(t, 0, 1);
     c.fillStyle = 'rgba(255,255,255,0.07)';
     c.fillRect(x, y, w, h);
-    const fh = clamp(t, 0, 1) * h;
-    if (fh > 0.5) {
+    const fw = v * w;
+    if (fw > 0.5) {
       c.save();
       c.shadowColor = colour; c.shadowBlur = 8;
       c.fillStyle = colour;
-      c.fillRect(x, y + h - fh, w, fh);
+      c.fillRect(x, y, fw, h);
       c.restore();
     }
+    // Quarter ticks, so a partial pedal is readable as a fraction.
+    for (let i = 1; i < 4; i++) this._hair(x + (w * i) / 4, y + 1, this._dev(1), h - 2, 'rgba(5,8,13,0.45)');
     c.strokeStyle = 'rgba(255,255,255,0.16)'; c.lineWidth = this._dev(1);
     c.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-    for (let i = 1; i < 4; i++) this._hair(x, y + (h * i) / 4, w, this._dev(1), 'rgba(5,8,13,0.55)');
+    const lw = this._labelW(label, { size: 11 });
+    const covered = fw > lw + 8;
+    this._text(label, x + 5, y + h / 2 + 0.5, {
+      size: 11, weight: 700, spacing: 0.5,
+      colour: covered ? C.ink : hexA(colour, 0.95),
+    });
   }
 
   // ── timing block (lap / sectors / delta) ──────────────────────────────────
@@ -853,11 +981,20 @@ export class HUD {
 
     // ── sector strip ────────────────────────────────────────────────────────
     // ONE LAP RECORD, and it is the lap in progress. Splits already banked read
-    // in their status colour; the sector being driven runs live in white; the
-    // ones still to come are dashes. That is the only arrangement in which the
-    // three cells add up to the big numeral directly above them — mixing in the
-    // previous lap's splits (which is what used to happen) put three numbers on
-    // screen whose sum matched neither LAST nor BEST.
+    // in their status colour; the sector being driven runs live; the ones still
+    // to come are dashes. That is the only arrangement in which the three cells
+    // add up to the big numeral directly above them — mixing in the previous
+    // lap's splits (which is what used to happen) put three numbers on screen
+    // whose sum matched neither LAST nor BEST.
+    //
+    // A RUNNING SECTOR IS NOT A SECTOR TIME, and it must never be able to read
+    // as one. A live S2 of 15.594 beside a banked S1 of 28.237 is an impossible
+    // *timesheet* and a perfectly ordinary *stopwatch*; drawn in the same white
+    // at the same weight, a reader has no way to tell which they are looking at.
+    // So the live cell now differs on four axes at once — its tag is lit and
+    // carries a running caret, its numeral is dim slate instead of white, its
+    // bar is a hollow outline with a bright leading edge rather than a solid
+    // fill, and it is the only cell that moves. Banked cells alone are solid.
     //
     // Every cell that HAS a time gets a bar, filled against the longest sector
     // of the lap, so a bar length is a real comparison between sectors rather
@@ -874,20 +1011,51 @@ export class HUD {
     for (let i = 0; i < 3; i++) if (isFinite(times?.[i]) && times[i] > 0) ref = Math.max(ref, times[i]);
     if (ref <= 0) ref = liveIdx >= 0 ? val(liveIdx) : 0;
     const cell = (w - 24 - U) / 3;
+    const sby = y + 71;
     for (let i = 0; i < 3; i++) {
       const sx = x + 12 + i * (cell + U / 2);
       const banked = isFinite(times?.[i]) && times[i] > 0;
       const running = !banked && i === liveIdx && liveT > 0.05;
       const t = val(i);
-      const col = banked ? sectorColour(st[i]) : running ? 'rgba(255,255,255,0.82)' : C.faint;
-      this._text(t > 0 ? t.toFixed(3) : '--.---', sx + cell / 2, y + 66, {
-        size: 14, weight: 700, align: 'center', font: F_NUM, baseline: 'alphabetic', colour: col,
+
+      // Tag. The live one is white with a caret; everything else is faint or
+      // carries its banked status colour.
+      const tagCol = banked ? sectorColour(st[i]) : running ? 'rgba(255,255,255,0.92)' : C.faint;
+      let tagX = sx + 1;
+      if (running) {
+        c.save();
+        c.fillStyle = tagCol;
+        c.globalAlpha = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(this.time * 5.2));
+        c.beginPath();
+        c.moveTo(tagX, y + 58.5); c.lineTo(tagX + 4.4, y + 62); c.lineTo(tagX, y + 65.5);
+        c.closePath(); c.fill();
+        c.restore();
+        tagX += 6.5;
+      }
+      this._text(`S${i + 1}`, tagX, y + 62, {
+        size: 11, weight: 700, spacing: 0.4, colour: tagCol, baseline: 'middle',
       });
+
+      // Numeral. Slate for the stopwatch, status colour for a banked split.
+      this._text(t > 0 ? t.toFixed(3) : '--.---', sx + cell - 2, y + 66, {
+        size: 14, weight: 700, align: 'right', font: F_NUM, baseline: 'alphabetic',
+        colour: banked ? sectorColour(st[i]) : running ? hexA(C.slate, 0.78) : C.faint,
+      });
+
       c.fillStyle = 'rgba(255,255,255,0.10)';
-      c.fillRect(sx, y + 71, cell, 4);
+      c.fillRect(sx, sby, cell, 4);
       if (t > 0 && ref > 0) {
-        c.fillStyle = banked ? sectorColour(st[i]) : 'rgba(255,255,255,0.45)';
-        c.fillRect(sx, y + 71, cell * clamp(t / ref, 0.02, 1), 4);
+        const fw = cell * clamp(t / ref, 0.02, 1);
+        if (banked) {
+          c.fillStyle = sectorColour(st[i]);
+          c.fillRect(sx, sby, fw, 4);
+        } else {
+          // Hollow + a lit leading edge: a bar that is still being drawn.
+          c.fillStyle = hexA(C.slate, 0.20);
+          c.fillRect(sx, sby, fw, 4);
+          c.fillStyle = 'rgba(255,255,255,0.85)';
+          c.fillRect(this._snap(sx + fw - 1.5), sby, 1.5, 4);
+        }
       }
     }
 

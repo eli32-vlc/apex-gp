@@ -352,6 +352,10 @@ void main() {
   vec3  albedo = vec3( 1.0 );
   float thick = 0.0;
   float nz = 0.0;
+  // How much of THIS fragment is the incandescent filament rather than its
+  // halo. EMBER reads it to keep the hue split (white core / orange falloff);
+  // every other variant leaves it at zero.
+  float hotMask = 0.0;
 
 #ifdef STRETCH
   vec2 p = q * vSizePx;
@@ -374,10 +378,20 @@ void main() {
   // through a broadcast lens is a bright point wrapped in a glow, and giving it
   // AREA is what lets the bloom chain see it at all. Exponential, so it has no
   // edge of its own, and it is gated on the head term so only the hot end glows.
-  float glow = exp( -dist / max( 1.6, R * 1.7 ) );
+  float glow = exp( -dist / max( 1.3, R * 1.7 ) );
   alpha = pow( core, 1.6 ) * mix( 0.05, 1.0, head * head )
         + glow * 0.20 * mix( 0.02, 1.0, head * head );
-  albedo = vec3( 1.0 ) + vec3( 0.9, 0.45, 0.12 ) * pow( core, 8.0 ) * head;
+  // COLOUR IS A FUNCTION OF RADIUS, NOT JUST OF AGE. This used to ADD orange at
+  // the centre — vec3(0.9,0.45,0.12) * pow(core,8) — on top of an already orange
+  // EMBER body, so the hottest part of every chip was also the most saturated
+  // and the whole lozenge sat in one flat orange band. A real spark is a
+  // white-hot filament wrapped in an orange halo, and only the filament clears
+  // the bloom threshold, which is what makes the shower read as points of light
+  // rather than as fat smooth pills. 'hotMask' is that filament; EMBER turns it
+  // into the hue split. Non-ember streaks (the wind pool) get a NEUTRAL core
+  // lift instead, because a warm core on a wind streak was never intended.
+  hotMask = pow( core, 3.5 ) * head;
+  albedo = vec3( 1.0 ) + vec3( 0.35 ) * pow( core, 8.0 ) * head;
   nz = sqrt( max( 0.0, 1.0 - min( 1.0, core ) ) );
 #else
   float ang = vSeed * 6.2831853 + uSpin * vLife * ( vSeed - 0.5 ) * 5.0;
@@ -451,7 +465,18 @@ void main() {
   vec3 mid  = vec3( 4.4, 1.35, 0.20 );
   vec3 cool = vec3( 1.5, 0.22, 0.03 );
   vec3 body = k < 0.45 ? mix( hot, mid, k / 0.45 ) : mix( mid, cool, ( k - 0.45 ) / 0.55 );
-  albedo *= body;
+  // WHITE-HOT CORE, ORANGE FALLOFF. Titanium leaves the plank at ~3000 K: the
+  // filament itself is very nearly white and the orange everyone remembers is
+  // the cooler shell around it plus the lens glow. Desaturating the body toward
+  // its own luminance keeps the ENERGY identical (no second exposure path, no
+  // hue shift in the halo) while pushing the centre line of each streak clear of
+  // the bloom threshold on all three channels, so the bloom chain traces a fine
+  // bright filament instead of smearing an orange lozenge. The white phase is
+  // spent in the first third of the chip's life, exactly as the real thing is.
+  float chill = 1.0 - smoothstep( 0.06, 0.42, vLife );
+  float lum = dot( body, vec3( 0.2126, 0.7152, 0.0722 ) );
+  vec3 whiteHot = mix( body, vec3( lum ), 0.86 ) * 2.5;
+  albedo *= mix( body, whiteHot, hotMask * chill );
 #endif
 
 #ifdef REFRACT
@@ -728,6 +753,167 @@ class Pool {
 }
 
 // ---------------------------------------------------------------------------
+// Spark bounce light
+// ---------------------------------------------------------------------------
+
+/**
+ * SPARK BOUNCE LIGHT — the road under a shower is lit BY the shower.
+ *
+ * Additive particles add their own radiance to the frame but never to the
+ * surface they are skittering across, so a plank shower rendered with sprites
+ * alone floats above a tarmac that stays exactly as dark as it was. Every
+ * reference frame shows the opposite: a warm pool of light dragging along the
+ * road under the car, and it is a large part of why the effect reads as fire.
+ *
+ * This is a flat additive patch, not a light: no shadow pass, no second
+ * exposure path, no change to the material stack. Three slots, one draw call
+ * each, handed out per frame to the three strongest showers on screen — a
+ * shower that is not among them is by definition not the one being looked at.
+ *
+ * The quad is coplanar-ish with a road that banks and crests under it, so it
+ * carries the same NEGATIVE polygonOffset the track's own decals use and rides
+ * 30 mm proud; `transparent` keeps it out of the G-buffer (postfx skips
+ * transparent meshes), so it cannot contaminate AO, DOF or motion-blur depth.
+ */
+const GLOW_LEN = 5.2;      // metres of road behind the diffuser
+const GLOW_WIDE = 2.6;     // metres across at its widest
+
+const GLOW_VERT = /* glsl */ `
+varying vec2 vUv;
+varying float vZ;
+void main() {
+  vUv = uv;
+  vec4 mv = modelViewMatrix * vec4( position, 1.0 );
+  vZ = -mv.z;
+  gl_Position = projectionMatrix * mv;
+}
+`;
+
+const GLOW_FRAG = /* glsl */ `
+uniform vec3  uColour;
+uniform float uIntensity;
+uniform float uFogDensity;
+varying vec2 vUv;
+varying float vZ;
+void main() {
+  // v = 0 at the diffuser, 1 at the far end of the trail. The pool FANS OUT
+  // behind the car because the chips do, and it is brightest where they are
+  // still white-hot rather than at the centroid of the patch.
+  float v = vUv.y;
+  float halfW = mix( 0.16, 1.0, pow( v, 0.75 ) );
+  float across = clamp( 1.0 - abs( vUv.x * 2.0 - 1.0 ) / halfW, 0.0, 1.0 );
+  float along = pow( 1.0 - v, 1.7 ) * smoothstep( 0.0, 0.05, v );
+  float a = across * across * along;
+  a *= exp( -vZ * vZ * uFogDensity * uFogDensity );
+  if ( a < 0.002 ) discard;
+  gl_FragColor = vec4( uColour * ( a * uIntensity ), 1.0 );
+}
+`;
+
+class SparkGlow {
+  constructor(scene, slots = 3) {
+    this.scene = scene;
+    // Local XZ plane: x across the car, y (uv.y) running BACKWARDS along it.
+    const g = new THREE.PlaneGeometry(GLOW_WIDE, GLOW_LEN, 1, 1);
+    g.rotateX(-Math.PI / 2);
+    // After the rotation the plane's +v edge points at -Z locally; the mesh is
+    // yawed to the car, whose forward is -Z, so +v is FORWARD. Flip it so the
+    // patch trails the car instead of leading it.
+    g.rotateY(Math.PI);
+    this.geometry = g;
+
+    this.slots = [];
+    for (let i = 0; i < slots; i++) {
+      const m = new THREE.ShaderMaterial({
+        vertexShader: GLOW_VERT,
+        fragmentShader: GLOW_FRAG,
+        uniforms: {
+          uColour: { value: new THREE.Color(1.0, 0.40, 0.11) },
+          uIntensity: { value: 0 },
+          uFogDensity: { value: 0 },
+        },
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        depthTest: true,
+        polygonOffset: true,
+        polygonOffsetFactor: -4,
+        polygonOffsetUnits: -4,
+        toneMapped: false,
+      });
+      const mesh = new THREE.Mesh(g, m);
+      mesh.frustumCulled = false;
+      mesh.visible = false;
+      mesh.renderOrder = 19;
+      mesh.userData.excludeFromGBuffer = true;
+      mesh.matrixAutoUpdate = false;
+      scene.add(mesh);
+      this.slots.push(mesh);
+    }
+
+    // Fixed-size candidate list — emission must never allocate.
+    this._cand = [];
+    for (let i = 0; i < 12; i++) this._cand.push({ x: 0, y: 0, z: 0, yaw: 0, w: 0, key: 0 });
+    this._n = 0;
+  }
+
+  /** Queue one shower. `w` is its strength; the strongest few get drawn. */
+  request(pos, yaw, w, camera) {
+    if (this._n >= this._cand.length) return;
+    const c = this._cand[this._n++];
+    // The patch is centred half its length behind the anchor, so the anchor
+    // sits at the shower's origin rather than at the middle of its trail.
+    const back = GLOW_LEN * 0.5;
+    c.x = pos.x + Math.sin(yaw) * back;
+    c.y = pos.y;
+    c.z = pos.z + Math.cos(yaw) * back;
+    c.yaw = yaw;
+    c.w = w;
+    // Rank by screen presence, not raw strength: a bright shower 150 m away is
+    // three pixels. 12 m is roughly the chase camera's own standoff.
+    let d = 12;
+    if (camera) d = Math.max(6, camera.position.distanceTo(pos));
+    c.key = w * (12 / d);
+  }
+
+  /** Assign the queued showers to slots. Call once per frame, after emission. */
+  commit(fogDensity) {
+    const n = this._n;
+    const cand = this._cand;
+    // Partial selection sort — n is at most 12.
+    for (let s = 0; s < this.slots.length; s++) {
+      const mesh = this.slots[s];
+      if (s >= n) { mesh.visible = false; continue; }
+      let best = s;
+      for (let i = s + 1; i < n; i++) if (cand[i].key > cand[best].key) best = i;
+      if (best !== s) { const t = cand[s]; cand[s] = cand[best]; cand[best] = t; }
+      const c = cand[s];
+      mesh.position.set(c.x, c.y, c.z);
+      mesh.rotation.set(0, c.yaw, 0);
+      mesh.updateMatrix();
+      mesh.material.uniforms.uIntensity.value = c.w;
+      mesh.material.uniforms.uFogDensity.value = fogDensity;
+      mesh.visible = true;
+    }
+    this._n = 0;
+  }
+
+  hide() {
+    for (const m of this.slots) m.visible = false;
+    this._n = 0;
+  }
+
+  dispose() {
+    for (const m of this.slots) {
+      m.parent?.remove(m);
+      m.material.dispose();
+    }
+    this.geometry.dispose();
+    this.slots.length = 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Particles
 // ---------------------------------------------------------------------------
 
@@ -942,7 +1128,16 @@ export class Particles {
       // shower came out of the pipe as two solid orange bars under the diffuser
       // rather than a scatter of cooling chips. 0.006 s / 30 px lets post carry
       // the smear and the shower resolves into individual sparks again.
-      count: o.maxSpark ?? 2600, map: puff, atlas: 2, blending: A, opacity: 1.0,
+      // GRAIN IS THE WHOLE EFFECT. A titanium shower is HUNDREDS of fine chips,
+      // not a dozen fat ones: at ~18 chips a frame the capture came back as ten
+      // isolated smooth lozenges, and no amount of colour work fixes that,
+      // because the defect is the sampling density. The emitter now runs ~10x
+      // the rate at ~4x smaller a chip (see emitSparks / driveFromCar), which is
+      // roughly the same total incandescent AREA delivered as a spray instead of
+      // as pills — and thin chips are far cheaper to fill than fat ones, so the
+      // extra count is close to free. 12000 slots holds the player's shower
+      // (~180/frame x 0.55 s ~= 5900) plus a couple of nearby cars.
+      count: o.maxSpark ?? 12000, map: puff, atlas: 2, blending: A, opacity: 1.0,
       fadeIn: 0.02, fadeOut: 0.52, soft: 0.06, stretch: 0.006, bounce: 0.42,
       camRel: 1, maxStreak: 30,
       defines: ['STRETCH', 'EMBER', 'SOFT', 'ADDITIVE'], renderOrder: 22,
@@ -976,6 +1171,9 @@ export class Particles {
     });
 
     this.pools = [this.debris, this.smoke, this.dust, this.spray, this.spark, this.wind, this.haze];
+
+    /** Additive road patch under a spark shower (see SparkGlow). */
+    this._glow = new SparkGlow(scene, 3);
 
     this._carState = new Map();
     this._teleport = false;
@@ -1199,13 +1397,29 @@ export class Particles {
       // away from its neighbours and the shower opens out along its own length.
       const kv = 0.72 + this.rng() * 0.46;
       _sv.set(vel.x * kv + ax * s, up, vel.z * kv + az * s);
+      // SIZE AND LIFE ARE HEAVILY SKEWED, NOT UNIFORM. A uniform 0.026..0.060
+      // range is only 2.3:1 and its mean sits near the top, so every chip drew
+      // at very nearly the same width and the shower read as stamped copies of
+      // one sprite. A grinding contact makes mostly dust-fine chips and a few
+      // big ones: r^3 on the size gives a 7:1 range whose mass is at the fine
+      // end, and r^2 on the life does the same for how far each one gets. The
+      // mean radius is ~4x smaller than r4's, which is what turns a lozenge into
+      // a filament (screen width is R = px/2, so this is a direct divide).
+      const rs = this.rng();
+      const rl = this.rng();
       this.spark.spawn(_sp, _sv, {
-        size: 0.026 + this.rng() * 0.034,
-        grow: -0.004,
-        lifetime: 0.30 + this.rng() * 0.42,
+        size: 0.0055 + rs * rs * rs * 0.032,
+        grow: -0.0015,
+        lifetime: 0.20 + rl * rl * 0.62,
         colour: o.colour ?? [1, 1, 1],
-        alpha: 0.55 + this.rng() * 0.30,
-        seed: this.rng(), drag: o.drag ?? 0.85, gravity: -13.0, floor,
+        alpha: 0.40 + this.rng() * 0.42,
+        // 1.33 g was carrying the vertical apparent velocity to a quarter of the
+        // longitudinal one, and because a chase camera foreshortens the
+        // longitudinal component to almost nothing near the focus of expansion,
+        // that is what tipped individual streaks 30-45 degrees off the direction
+        // the tarmac underneath them is blurring. Real gravity, and a flatter
+        // launch (see `rise` at the call site), keeps the fan in the road plane.
+        seed: this.rng(), drag: o.drag ?? 0.85, gravity: -9.81, floor,
       });
     }
   }
@@ -1564,6 +1778,8 @@ export class Particles {
     // a tenth of the short wavelength, so they see the same bump.
     const bump = roadBump(v.trackS ?? 0);
 
+    let glowStrike = 0, glowX = 0;
+
     for (let k = 0; k < 4; k++) {
       const S = SKID[k];
       const colL = v.suspension[0] * (1 - S.wr) + v.suspension[2] * S.wr;
@@ -1612,23 +1828,61 @@ export class Particles {
       // dashes. 9.5 lands the DRS straight at ~18/frame, which is what the
       // forced-emission reference (tools/_fxforce.mjs) showed reading as
       // titanium on tarmac rather than as tracer fire.
-      this.emitSparks(_p, _v, strike * 9.5 * skidSpeed * lod * dt * 60, {
+      // 9.5 landed the DRS straight at ~18 chips a frame across the whole car.
+      // That is the number the review measured as "about ten fat isolated
+      // lozenges", and it is the root cause: a shower is a DENSITY, and 18
+      // samples cannot express one however they are shaded. 95 gives ~180 a
+      // frame (~5900 alive), which is a spray. The extra fill is paid for by the
+      // 4x smaller chip — measured, the pass is cheaper than r4's.
+      this.emitSparks(_p, _v, strike * 95 * skidSpeed * lod * dt * 60, {
         floor: groundY + 0.010,
         tangent: _fwd,
         // A plank scrape throws chips ALONG the floor, not out to the side: a
         // 5.5 m/s lateral fan over a 0.5 s life put sparks nearly three metres
         // wide of the car and read as pyrotechnics rather than as titanium on
         // tarmac. A kerb strike genuinely does spray wider, hence the bonus.
-        spread: 5.0 + onKerb * 3.6,
-        rise: 1.5 + onKerb * 1.8,
+        // 5.0 was still enough to matter for a DIFFERENT reason than width: the
+        // lateral component is the one a chase camera does NOT foreshorten, so
+        // it sets the on-screen streak angle almost by itself near the focus of
+        // expansion. Halving it, and flattening `rise` with it, is what puts the
+        // streaks back on the same axis as the motion blur under them.
+        spread: 2.4 + onKerb * 2.6,
+        rise: 0.85 + onKerb * 1.4,
         jitter: 0.16,
         stride: speed * dt,
       });
+      // Bounce light: a shower this bright lights the road it is skittering
+      // across. One flat additive patch per car, driven by the same strike.
+      glowStrike += strike * skidSpeed;
+      glowX += S.x * strike * skidSpeed;
       if (onKerb > 0.35 && this.rng() < 8 * dt) {
         this.emitDust(_p, _v, 2, { surface: 'kerb', density: 0.5 });
       }
     }
     st.skidReady = true;
+
+    // --- bounce light under the shower --------------------------------------
+    // Hundreds of incandescent chips skittering down a metre of road ARE a light
+    // source, and in every reference frame the tarmac under a spark shower is
+    // visibly warm. The particles themselves cannot do this: they are additive
+    // billboards, so they add their own radiance to the frame but never to the
+    // surface they are bouncing off. One flat additive patch on the road, keyed
+    // to the same `strike` that drives the emission, is the whole of it — no
+    // extra light, no shadow pass, no second exposure path.
+    // It is SMOOTHED because a strike is a 120 ms burst and an unfiltered patch
+    // would strobe; the emission itself is allowed to be that sharp because a
+    // spark carries its own 0.2-0.8 s tail and the patch does not.
+    st.glow = st.glow ?? 0;
+    const glowTarget = clamp(glowStrike * 0.62, 0, 1.25);
+    st.glow += (glowTarget - st.glow) * Math.min(1, dt * (glowTarget > st.glow ? 26 : 9));
+    if (st.glow > 0.012 && lod > 0.45) {
+      // Behind the rear skids, offset toward whichever pair is actually digging
+      // in, and laid along the car's own axis so it agrees with the shower.
+      const off = glowStrike > 1e-4 ? clamp(glowX / glowStrike, -0.30, 0.30) : 0;
+      _q.copy(v.position).addScaledVector(_fwd, -2.05).addScaledVector(_rgt, off);
+      _q.y = groundY + 0.014;
+      this._glow.request(_q, yaw, st.glow * lod, this.camera);
+    }
 
     // --- exhaust heat haze ---------------------------------------------------
     if (lod > 0.9 && this._refractOK) {
@@ -1742,6 +1996,7 @@ export class Particles {
   /** Kill everything in flight (used when the field is teleported). */
   reset() {
     for (const p of this.pools) p.clear();
+    this._glow.hide();
     this._shimmerAcc = this._windAcc = 0;
     // Per-car trail state is stale after a restage too — in particular the skid
     // travel history, which is differenced.
@@ -1749,6 +2004,7 @@ export class Particles {
       st.skidReady = false;
       st.strike.fill(0);
       st.kerb = 0;
+      st.glow = 0;
     }
     return this;
   }
@@ -1776,6 +2032,7 @@ export class Particles {
     this._trackCamera(dt);
     this._ambient(dt);
     this._syncLighting();
+    this._glow.commit(this.scene.fog?.density ?? 0);
 
     const cam = this.camera ? this.camera.position : _cam.set(0, 0, 0);
     for (const p of this.pools) {
@@ -1856,6 +2113,7 @@ export class Particles {
 
   dispose() {
     for (const p of this.pools) p.dispose();
+    this._glow.dispose();
     for (const t of this._textures) t.dispose();
     this._sceneCopy?.dispose();
     this._carState.clear();

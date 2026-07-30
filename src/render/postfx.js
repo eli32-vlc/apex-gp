@@ -167,13 +167,98 @@ const RESOLVE_FRAG = /* glsl */ `
   uniform sampler2D tHistory;
   uniform sampler2D tVelocity;
   uniform sampler2D tAO;
+  uniform sampler2D tNormal;
   uniform vec2  uTexel;
   uniform float uBlend;       // 0 = no history (TAA off)
   uniform float uAO;          // AO intensity
   uniform float uClampScale;  // variance clip gamma
+  uniform vec2  uProjXY;      // tan(fov/2) * aspect, tan(fov/2)
+  uniform float uContactRadius;    // metres
+  uniform float uContactStrength;
+  uniform float uContactMaxPx;
+  uniform float uContactFar;       // metres; past this the gap is sub-pixel
+  uniform float uShadowGuard;      // how much AO is held back in the deep shadows
+  uniform float uDither;           // per-frame rotation for the contact spiral
+  uniform mat4  uInvViewProj;      // unjittered, this frame
+  uniform mat4  uPrevVP;           // unjittered, last frame
+  uniform vec3  uCamPos;
   varying vec2 vUv;
   ${DEPTH_GLSL}
   ${LUMA_GLSL}
+
+  vec3 viewPos( vec2 uv, float z ) { return vec3( ( uv * 2.0 - 1.0 ) * uProjXY * z, -z ); }
+
+  /**
+   * THE SKY HAS NO VELOCITY, AND ZERO IS THE ONE ANSWER THAT IS ALWAYS WRONG.
+   *
+   * The sky mesh carries userData.excludeFromGBuffer (it is a 128-step cloud
+   * march; running it a second time for a prepass is not affordable), so every
+   * sky pixel reads a CLEARED velocity of exactly 0. Under a yawing onboard
+   * camera that tells the temporal filter the cumulus is nailed to the screen,
+   * so it accumulates the same cloud across a pan and the result is the ~200 px
+   * horizontal smear over the halo that no onboard camera has ever produced.
+   *
+   * A point at infinity needs no depth: take the view ray for this pixel, push
+   * it 100 km out and project it with LAST frame's view-projection. The
+   * translation term vanishes at that distance, so what survives is exactly the
+   * camera's rotation — which is the only thing that can move the sky.
+   */
+  vec2 skyVelocity( vec2 uv ) {
+    vec4 h = uInvViewProj * vec4( uv * 2.0 - 1.0, 1.0, 1.0 );
+    vec3 dir = normalize( h.xyz / h.w - uCamPos );
+    vec4 p = uPrevVP * vec4( uCamPos + dir * 1.0e5, 1.0 );
+    return ( ( uv * 2.0 - 1.0 ) - p.xy / max( abs( p.w ), 1e-6 ) * sign( p.w ) ) * 0.5;
+  }
+
+  /**
+   * CONTACT OCCLUSION — Alchemy AO (McGuire 2011), 8 taps, ~0.3 m.
+   *
+   * GTAO here runs at a 0.9 m world radius. That is the right scale for a wheel
+   * arch, a sidepod undercut and a cockpit surround, and the WRONG scale for the
+   * 50-70 mm of air between an F1 floor and the road: at 0.9 m the horizon search
+   * averages the gap into a broad ambient term spread over the whole underbody,
+   * and the tarmac directly beneath the plank comes out at the same luminance as
+   * tarmac three metres behind it. The car reads as a sticker. Every Codemasters
+   * title has a tight contact term here and it is the cheapest grounding cue
+   * there is; a second 8-tap pass at a tenth of the radius costs a few hundred
+   * microseconds and is the whole of it.
+   *
+   * It runs in the RESOLVE, i.e. before the near-field smear, so what the motion
+   * blur gathers is an already-occluded surface — the shadow smears with the
+   * road instead of being erased by it.
+   */
+  float contactAO( vec2 uv, float zC, float dither ) {
+    float R = uContactRadius;
+    float radPx = R / ( max( zC, 0.2 ) * max( uProjXY.y, 1e-4 ) ) * 0.5 / uTexel.y;
+    // THE SCREEN RADIUS IS CAPPED AND THE WORLD RADIUS FOLLOWS IT DOWN.
+    // 0.30 m lands on ~47 px at the 7 m a chase camera sits from the floor, and
+    // on 800 px at the 0.35 m a cockpit camera sits from the driver's gloves —
+    // at which point it stops being a contact term, doubles up with the 0.9 m
+    // GTAO underneath it and simply crushes the whole near field. Shrinking the
+    // world radius by the same factor keeps the falloff honest, so the term
+    // degrades into a genuinely tight one instead of into a dark blob.
+    if ( radPx > uContactMaxPx ) { R *= uContactMaxPx / radPx; radPx = uContactMaxPx; }
+    if ( radPx < 2.0 ) return 1.0;
+    vec3 nV = texture( tNormal, uv ).xyz * 2.0 - 1.0;
+    if ( dot( nV, nV ) < 0.1 ) return 1.0;      // sky / cleared g-buffer
+    nV = normalize( nV );
+    vec3 pC = viewPos( uv, zC );
+    float occ = 0.0;
+    const float GA = 2.39996323;
+    for ( int i = 0; i < 8; i++ ) {
+      float t = ( float( i ) + 0.5 ) / 8.0;
+      float a = ( float( i ) + dither ) * GA;
+      vec2 o = vec2( cos( a ), sin( a ) ) * ( radPx * sqrt( t ) ) * uTexel;
+      float zS = linearDepth( uv + o );
+      vec3 v = viewPos( uv + o, zS ) - pC;
+      float vv = dot( v, v );
+      // Falloff by world distance, so a far occluder found at a near screen
+      // offset (the classic halo) contributes nothing.
+      float fall = clamp( 1.0 - vv / ( R * R ), 0.0, 1.0 );
+      occ += fall * max( 0.0, dot( v, nV ) - 0.02 * zC ) / ( vv + 0.02 );
+    }
+    return clamp( 1.0 - uContactStrength * occ * 0.125, 0.0, 1.0 );
+  }
 
   // Tone-mapped-space weighting keeps a single hot pixel from strobing.
   vec3 tm( vec3 c ) { return c / ( 1.0 + luma( c ) ); }
@@ -226,10 +311,32 @@ const RESOLVE_FRAG = /* glsl */ `
   void main() {
     vec3 c = texture( tCurrent, vUv ).rgb;
 
+    /*
+     * AO IS FOLDED INTO THE NEIGHBOURHOOD, NOT JUST INTO THE CENTRE PIXEL.
+     *
+     * The variance clip builds its bounds from tCurrent, which is the raw scene
+     * with no AO on it, while the history it clips carries last frame's AO. An
+     * occluded pixel therefore looked like a rejected sample: 'rejected' went
+     * large, the blend collapsed to ~0 and the temporal filter stopped
+     * accumulating AO altogether. Multiplying the moment taps by the same factor
+     * puts both sides in the same space, which both stops the rejection and lets
+     * TAA denoise the 8-tap contact term for free.
+     */
+    float aoT = 1.0;
     #ifdef USE_AO
-      float ao = texture( tAO, vUv ).r;
-      c *= mix( 1.0, ao, uAO );
+      aoT = texture( tAO, vUv ).r;
     #endif
+    #ifdef USE_CONTACT
+      float zAO = linearDepth( vUv );
+      if ( zAO < uContactFar ) aoT = min( aoT, contactAO( vUv, zAO, uDither ) );
+    #endif
+
+    // AO NEVER DEEPENS AN ALREADY-BLACK PIXEL. Occlusion is a bound on incoming
+    // ambient light; a face that is receiving almost none has nothing left to
+    // occlude, and multiplying it again is exactly how a sunlit chase car's
+    // beam wing, crash structure and diffuser collapse into one form-free slab.
+    float aoMul = mix( 1.0, aoT, uAO * mix( uShadowGuard, 1.0, smoothstep( 0.012, 0.11, luma( c ) ) ) );
+    c *= aoMul;
 
     if ( uBlend <= 0.001 ) { gl_FragColor = vec4( c, 1.0 ); return; }
 
@@ -248,6 +355,9 @@ const RESOLVE_FRAG = /* glsl */ `
       if ( d < dBest ) { dBest = d; vel = texture( tVelocity, u ).xy; }
     }
 
+    // Sky pixels are at the cleared far plane and carry no velocity of their own.
+    if ( dBest >= 0.999999 ) vel = skyVelocity( vUv );
+
     vec2 prevUv = vUv - vel;
     if ( prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0 ) {
       gl_FragColor = vec4( c, 1.0 );
@@ -259,7 +369,7 @@ const RESOLVE_FRAG = /* glsl */ `
     vec3 nmin = vec3( 1e9 ), nmax = vec3( -1e9 );
     for ( int y = -1; y <= 1; y++ ) {
       for ( int x = -1; x <= 1; x++ ) {
-        vec3 s = tm( texture( tCurrent, vUv + vec2( float( x ), float( y ) ) * uTexel ).rgb );
+        vec3 s = tm( texture( tCurrent, vUv + vec2( float( x ), float( y ) ) * uTexel ).rgb * aoMul );
         m1 += s; m2 += s * s;
         nmin = min( nmin, s ); nmax = max( nmax, s );
       }
@@ -491,10 +601,13 @@ const MOTION_BLUR_FRAG = /* glsl */ `
   uniform float uJitter;
   uniform float uEgoVel;        // px/frame below which a near pixel is "locked"
   uniform float uEgoNear;       // metres; only this close can a pixel be the subject
+  uniform float uDepthGuard;    // silhouette test, as a FRACTION of the centre depth
+  uniform float uSpinMaxPx;     // gather ceiling for a near, rotation-dominated pixel
+  uniform float uPreserve;      // low-frequency restore, ACROSS the streak only
   varying vec2 vUv;
   ${DEPTH_GLSL}
 
-  #define TAPS 24
+  #define TAPS 32
   const float SOFT_Z = 0.6;   // metres of depth "thickness" for the comparison
 
   float coneWeight( float dist, float len ) { return clamp( 1.0 - dist / max( len, 1e-4 ), 0.0, 1.0 ); }
@@ -502,6 +615,40 @@ const MOTION_BLUR_FRAG = /* glsl */ `
     return 1.0 - smoothstep( 0.95 * len, 1.05 * len, dist );
   }
   float softDepth( float za, float zb ) { return clamp( 1.0 - ( za - zb ) / SOFT_Z, 0.0, 1.0 ); }
+
+  /** Interleaved gradient noise (Jimenez). Screen-space, so it dithers per PIXEL. */
+  float ign( vec2 p ) {
+    return fract( 52.9829189 * fract( dot( p, vec2( 0.06711056, 0.00583715 ) ) ) );
+  }
+
+  /**
+   * THE SILHOUETTE GUARD — A LOCAL PLANE FIT IN INVERSE DEPTH.
+   *
+   * A flat depth tolerance cannot separate 'the same surface, further along'
+   * from 'a different object': the tarmac under the front wing changes several
+   * metres of depth across a 30 px gather, while the tyre standing on it is
+   * only centimetres away from the road it touches. Comparing a tap against the
+   * surface EXTRAPOLATED from the centre pixel separates them exactly. Inverse
+   * depth is the right space to extrapolate in because 1/z is linear in screen
+   * space for any plane, so a grazing ground ramp fits with zero residual at any
+   * gather length while a wheel standing on it does not.
+   *
+   * The one-sided differences are taken on BOTH sides and the smaller-magnitude
+   * one wins: on a silhouette pixel the other side belongs to the other object
+   * and its slope is meaningless.
+   *
+   * Returns ( 1/z, d(1/z)/dx, d(1/z)/dy ), the derivatives per PIXEL.
+   */
+  vec3 planeFit( vec2 uv, float zC ) {
+    float iz = 1.0 / max( zC, 1e-3 );
+    float ixp = 1.0 / max( linearDepth( uv + vec2( uTexel.x, 0.0 ) ), 1e-3 ) - iz;
+    float ixm = iz - 1.0 / max( linearDepth( uv - vec2( uTexel.x, 0.0 ) ), 1e-3 );
+    float iyp = 1.0 / max( linearDepth( uv + vec2( 0.0, uTexel.y ) ), 1e-3 ) - iz;
+    float iym = iz - 1.0 / max( linearDepth( uv - vec2( 0.0, uTexel.y ) ), 1e-3 );
+    return vec3( iz,
+      abs( ixp ) < abs( ixm ) ? ixp : ixm,
+      abs( iyp ) < abs( iym ) ? iyp : iym );
+  }
 
   /**
    * THE SMEAR CEILING IS DEPTH-GRADED, AND RELATIVE TO THE FRAME.
@@ -608,49 +755,134 @@ const MOTION_BLUR_FRAG = /* glsl */ `
     if ( egoC > 0.995 ) { gl_FragColor = vec4( centre, 1.0 ); return; }
     float maxC = maxPxAt( zC ) * ( 1.0 - 0.96 * egoC );
 
+    vec2 rawC = texture( tVelocity, vUv ).xy * uScale;
+    vec2 rawN = texture( tNeighbour, vUv ).xy * uScale;
+
+    /*
+     * A SPINNING WHEEL IS NOT A TRANSLATING OBJECT.
+     *
+     * The spin group is its own node, so uPrevModelMatrix gives the tread a real
+     * surface velocity — 60+ px/frame on 'chase'. That is correct and it is what
+     * smears the sidewall lettering into a spun ring. What it must NOT do is move
+     * the tyre's OUTLINE: a rotation maps a circle onto itself, so the boundary
+     * of a spinning wheel is invariant no matter how fast it turns. The gather
+     * was being handed the tarmac's 226 px/frame by neighbour-max and walking it
+     * straight through the silhouette, which is why the left rear read as a
+     * formless olive ellipse with tarmac colour inside it.
+     *
+     * A rotation-dominated pixel is identified by what it is not: NEAR, carrying
+     * real surface velocity, and pointing somewhere other than its tile does.
+     * Those pixels gather along their OWN (tangential) axis and are capped at
+     * uSpinMaxPx, so the tread band spins and the edge stays hard.
+     */
+    float lenC0 = length( rawC * uResolution );
+    float lenN0 = length( rawN * uResolution );
+    float nearW = 1.0 - smoothstep( uEgoNear, uEgoNear * 1.8, zC );
+    float agree = ( lenC0 * lenN0 > 1e-3 )
+      ? abs( dot( rawC * uResolution, rawN * uResolution ) ) / ( lenC0 * lenN0 ) : 1.0;
+    float spin = nearW * smoothstep( 3.0, 12.0, lenC0 ) * ( 1.0 - smoothstep( 0.45, 0.92, agree ) );
+    maxC = mix( maxC, min( maxC, uSpinMaxPx ), spin );
+
     vec2 rad = radialAt( vUv, zC ) * ( 1.0 - egoC );
-    vec2 vn = clampVel( texture( tNeighbour, vUv ).xy * uScale, maxC ) + rad;
+    vec2 vn = clampVel( rawN, maxC ) + rad;
     float lenN = length( vn * uResolution );
 
-    if ( lenN < 1.2 ) { gl_FragColor = vec4( centre, 1.0 ); return; }
-
-    vec2 vc = clampVel( texture( tVelocity, vUv ).xy * uScale, maxC ) + rad;
+    vec2 vc = clampVel( rawC, maxC ) + rad;
     float lenC = length( vc * uResolution );
+    if ( lenN < 1.2 && lenC < 1.2 ) { gl_FragColor = vec4( centre, 1.0 ); return; }
     if ( lenC < 0.5 ) { vc = vn * ( 0.5 / max( lenN, 1e-4 ) ); lenC = 0.5; }
 
-    float jitter = ( fract( sin( dot( vUv, vec2( 12.9898, 78.233 ) ) + uJitter ) * 43758.5453 ) - 0.5 );
+    // Tile motion is only trusted where the pixel is not rotating.
+    vec2 vAlt = mix( vn, vc, spin );
+
+    // Per-PIXEL dither, not a per-frame constant: an evenly spaced 32-tap gather
+    // over a 30 px streak leaves 1 px hard steps, which is exactly the 'parallel
+    // ghost lines from an undersampled gather' on the near tarmac. Interleaved
+    // gradient noise turns the steps into grain the temporal filter then eats.
+    float jitter = ign( gl_FragCoord.xy + vec2( uJitter * 37.0, uJitter * 17.0 ) ) - 0.5;
+
+    vec3 fit = planeFit( vUv, zC );
 
     vec3 sum = centre * ( 1.0 / max( lenC, 1.0 ) );
     float wsum = 1.0 / max( lenC, 1.0 );
 
+    // TAP COUNT FOLLOWS THE STREAK LENGTH. The ghost banding is a sampling-rate
+    // artefact — it appears when the tap spacing exceeds ~1 px — so what matters
+    // is pixels per tap, not taps. A 30 px near-field streak gets the full 32; a
+    // 4 px barrier 90 m away gets 8, and spending 32 on it was most of the cost
+    // of this pass across most of the frame.
+    int taps = int( clamp( max( lenN, lenC ) * 1.1, 8.0, float( TAPS ) ) );
+    float invT = 1.0 / float( taps + 1 );
+
     for ( int i = 0; i < TAPS; i++ ) {
-      float t = mix( -1.0, 1.0, ( float( i ) + jitter + 1.0 ) / float( TAPS + 1 ) );
+      if ( i >= taps ) break;
+      float t = mix( -1.0, 1.0, ( float( i ) + jitter + 1.0 ) * invT );
       // Alternate between the tile's dominant motion and this pixel's own.
-      vec2 v = ( i % 2 == 0 ) ? vn : vc;
+      vec2 v = ( i % 2 == 0 ) ? vAlt : vc;
       vec2 suv = vUv + v * t * 0.5;
       float zS = linearDepth( suv );
       vec2 vS = clampVel( texture( tVelocity, suv ).xy * uScale, maxPxAt( zS ) ) + radialAt( suv, zS );
       float lenS = length( vS * uResolution );
       float dist = abs( t ) * 0.5 * length( v * uResolution );
 
+      // Where the centre pixel's own surface would be at this tap.
+      vec2 oPx = ( suv - vUv ) * uResolution;
+      float zPred = 1.0 / max( fit.x + fit.y * oPx.x + fit.z * oPx.y, 1e-5 );
+      float rel = ( zS - zPred ) / max( zC, 1.0 );   // +ve: the tap is BEHIND our surface
+
+      // same  : the tap lies on the surface we are standing on
+      // ahead : the tap is a genuinely separate object IN FRONT of that surface
+      float same  = 1.0 - smoothstep( uDepthGuard, uDepthGuard * 2.4, abs( rel ) );
+      float ahead = smoothstep( uDepthGuard * 1.6, uDepthGuard * 4.0, -rel );
+
       // McGuire 2012 classification. softDepth(a, b) is ~1 when a is CLOSER
       // than b, so the sample-in-front term must be weighted by the SAMPLE's
       // velocity and the sample-behind term by OURS. These two were swapped,
-      // which is why a chase-locked car and a 30 cm halo hoop came out soft:
-      // a fast, far background was being smeared forward over near static
-      // geometry at full cone weight. With the pairing right, a static
-      // foreground pixel scores zero on every tap and stays pin sharp while
-      // the ground it sits against dissolves.
-      float front = softDepth( zS, zC );        // the sample is in front of us
-      float behind = softDepth( zC, zS );       // we are in front of the sample
-      float w = front * coneWeight( dist, lenS )
+      // which is why a chase-locked car and a 30 cm halo hoop came out soft.
+      //
+      // Both terms are now gated by the plane fit. Only a genuine occluder may
+      // smear ONTO us, and we may only smear ourselves using colour taken from
+      // our OWN surface — background that we are standing in front of is
+      // occluded for the whole shutter and can never enter the silhouette,
+      // however fast our own surface is moving underneath us.
+      float behind = softDepth( zC, zS ) * same;
+      float w = ahead * coneWeight( dist, lenS )
               + behind * coneWeight( dist, lenC )
-              + cylinderWeight( dist, lenS ) * cylinderWeight( dist, lenC ) * 2.0;
+              + cylinderWeight( dist, lenS ) * cylinderWeight( dist, lenC ) * 2.0
+                * max( same, ahead );
 
       sum += texture( tDiffuse, suv ).rgb * w;
       wsum += w;
     }
-    gl_FragColor = vec4( sum / max( wsum, 1e-4 ), 1.0 );
+    vec3 blurred = sum / max( wsum, 1e-4 );
+
+    /*
+     * MOTION BLUR IS A 1-D INTEGRAL *ALONG* THE VELOCITY.
+     *
+     * It must not low-pass across it: F1 25 keeps the racing line, the aggregate
+     * patches and the rubber marbles legible THROUGH the smear, because a streak
+     * only destroys the frequencies parallel to itself. The reconstruction filter
+     * leaks across because its taps carry a cone weight in every direction, and
+     * the result was a flat purple-grey gradient where the asphalt used to be.
+     *
+     * Four taps strung ALONG the streak are smooth along it and untouched across
+     * it. Folding a fifth of that back in returns the low frequencies without
+     * returning any along-streak sharpness — the dissolve is unchanged, the road
+     * is legible again.
+     */
+    vec2 dPx = vc * uResolution;
+    float dLen = length( dPx );
+    vec2 stepUv = ( dLen > 1e-4 ? dPx / dLen : vec2( 1.0, 0.0 ) ) * uTexel;
+    vec3 lowF = ( texture( tDiffuse, vUv + stepUv * 1.5 ).rgb
+                + texture( tDiffuse, vUv - stepUv * 1.5 ).rgb
+                + texture( tDiffuse, vUv + stepUv * 4.0 ).rgb
+                + texture( tDiffuse, vUv - stepUv * 4.0 ).rgb ) * 0.25;
+    // A rotating surface gets MORE of it back: the tread bands and the sidewall
+    // arc run across the circumferential streak, and they are the whole read.
+    float keep = mix( uPreserve, min( uPreserve * 2.1, 0.5 ), spin )
+      * ( 1.0 - egoC ) * smoothstep( 2.0, 9.0, lenC );
+
+    gl_FragColor = vec4( mix( blurred, lowF, keep ), 1.0 );
   }
 `;
 
@@ -952,7 +1184,13 @@ export function makeLookLUT(size = 32, o = {}) {
   const {
     contrast = 1.22,
     pivot = 0.40,
-    shadowTint = [-0.020, -0.004, 0.034],
+    // THE SHADOW TINT USED TO CARRY 34 POINTS OF BLUE AGAINST -4 OF GREEN.
+    // On the biggest surface in every frame that is what made dry asphalt read
+    // violet: measured on 'chase', mid tarmac sat at G 3.3 below R and 6.6 below
+    // B. Some of that IS physical (asphalt in open shade is lit by a blue sky)
+    // but the grade was doubling it. Halved, and green brought back to neutral,
+    // the cast is a cool grey instead of a colour.
+    shadowTint = [-0.016, 0.000, 0.020],
     highlightTint = [0.034, 0.011, -0.028],
     saturation = 1.24,
     // LIFT IS ZERO ON PURPOSE. A positive lift plus the aerial-perspective fog
@@ -1116,7 +1354,19 @@ export class PostFX {
         enabled: true, strength: 0.80, radius: 0.85,
         threshold: 1.25, knee: 0.55, clamp: 6.0, scatter: 0.70, dirt: 0.10,
       },
-      ao: { enabled: true, intensity: 0.85, radius: 0.9, samples: 11, thickness: 0.55, distanceFallOff: 0.9 },
+      // `contact` is a SECOND, much tighter AO that runs alongside GTAO in the
+      // resolve — see contactAO(). `radius` is world metres (the floor-to-road
+      // gap is 50-70 mm, so 0.30 m is the scale that reads as contact rather
+      // than as ambient), `far` is where the gap goes sub-pixel and the term is
+      // skipped, `maxPx` caps the screen-space search so a wing 40 cm from the
+      // lens cannot cost a 900 px spiral. `shadowGuard` is how much of the AO
+      // survives in a pixel that is already almost black: 1.0 = full AO
+      // everywhere (which is what turns a shadowed diffuser into a slab).
+      ao: {
+        enabled: true, intensity: 0.85, radius: 0.9, samples: 11, thickness: 0.55, distanceFallOff: 0.9,
+        contact: { enabled: true, radius: 0.40, strength: 2.2, far: 40, maxPx: 56 },
+        shadowGuard: 0.45,
+      },
       // `farField` runs even when the thin lens is off — see COC_FRAG. `coc` is
       // in full-res pixels at/after `end` metres; `nearGuard` forces anything
       // closer than that many metres to be in focus (the cockpit halo).
@@ -1174,6 +1424,16 @@ export class PostFX {
         gradeNear: 4.0, gradeFar: 60.0,
         radialMaxFrac: 0.012, radialFarFactor: 0.10,
         egoVel: 4.0, egoNear: 14.0,
+        // depthGuard  the silhouette test, as a FRACTION of the centre pixel's
+        //   depth: a tap whose depth differs from the LOCAL PLANE FIT by more
+        //   than this much of the distance to it belongs to another object.
+        //   0.055 is ~0.39 m at the 7 m the hero's rear tyre sits at, which is
+        //   the ~0.4 m the review asked for, expressed so it also holds at 60 m.
+        // spinMaxPx   the ceiling a rotation-dominated pixel (a tyre) gathers
+        //   at. The tread has to spin; the outline has to stay.
+        // preserve    how much of an along-streak-only sample is folded back in
+        //   so the asphalt keeps its low frequencies ACROSS the smear.
+        depthGuard: 0.055, spinMaxPx: 24.0, preserve: 0.18,
         maxPixels: 8,   // legacy absolute hint; see setShutter()
       },
       taa: { enabled: true, blend: 0.90, jitter: 1.0, clampScale: 1.25 },
@@ -1192,7 +1452,10 @@ export class PostFX {
       // bottom of the histogram back on zero once the fog has lifted the toe.
       // Slope stays within a couple of percent of unity — this is a contrast
       // move, not an exposure move, and exposure has exactly one owner.
-      cdl: { slope: [1.02, 1.015, 1.025], offset: [-0.0085, -0.0075, -0.0035], power: [1.04, 1.02, 0.99] },
+      // Slope had green LOWEST of the three and power had blue LOWEST, i.e. the
+      // CDL was itself a magenta/violet push on the midtones. Both are now
+      // within 0.5% of each other; the contrast move survives, the cast does not.
+      cdl: { slope: [1.020, 1.019, 1.020], offset: [-0.0085, -0.0075, -0.0035], power: [1.035, 1.020, 1.005] },
       highlightRolloff: 0.35,
     };
     this.quality = 'ultra';
@@ -1323,11 +1586,18 @@ export class PostFX {
     this.resolveMat = mat(RESOLVE_FRAG, {
       tCurrent: { value: null }, tHistory: { value: null },
       tVelocity: { value: this.velocityTexture }, tAO: { value: null },
+      tNormal: { value: this.normalTexture },
       tDepth: { value: this.depthTexture },
       uNear: { value: 0.25 }, uFar: { value: 6000 },
       uTexel: { value: new THREE.Vector2(1 / w, 1 / h) },
       uBlend: { value: 0.9 }, uAO: { value: 0.85 }, uClampScale: { value: 1.25 },
-    }, { defines: { USE_AO: '' } });
+      uProjXY: { value: new THREE.Vector2(1, 1) },
+      uContactRadius: { value: 0.30 }, uContactStrength: { value: 1.0 },
+      uContactMaxPx: { value: 48 }, uContactFar: { value: 30 },
+      uShadowGuard: { value: 0.45 }, uDither: { value: 0 },
+      uInvViewProj: { value: new THREE.Matrix4() }, uPrevVP: { value: new THREE.Matrix4() },
+      uCamPos: { value: new THREE.Vector3() },
+    }, { defines: { USE_AO: '', USE_CONTACT: '' } });
 
     this.cocMat = mat(COC_FRAG, {
       tDiffuse: { value: null }, tDepth: { value: this.depthTexture },
@@ -1383,6 +1653,8 @@ export class PostFX {
       // written. A missing uniform is silent in three.js — it simply never gets
       // uploaded — which is why the code read as correct and the frame did not.
       uEgoVel: { value: 4.0 }, uEgoNear: { value: 14.0 },
+      uDepthGuard: { value: 0.055 }, uSpinMaxPx: { value: 24.0 },
+      uPreserve: { value: 0.18 },
     });
 
     this.bloomPreMat = mat(BLOOM_PREFILTER_FRAG, {
@@ -1526,6 +1798,24 @@ export class PostFX {
       this.resolveMat.needsUpdate = true;
     }
 
+    // Contact AO.
+    const ct = s.ao.contact ?? {};
+    const ctOn = (ct.enabled !== false) && this._enabled.ao;
+    const ru = this.resolveMat.uniforms;
+    ru.uContactRadius.value = Math.max(0.05, ct.radius ?? 0.30);
+    ru.uContactStrength.value = Math.max(0, ct.strength ?? 1.15);
+    ru.uContactFar.value = Math.max(1, ct.far ?? 30);
+    ru.uContactMaxPx.value = Math.max(4, ct.maxPx ?? 48);
+    ru.uShadowGuard.value = clamp(s.ao.shadowGuard ?? 0.45, 0, 1);
+    const hasCT = this.resolveMat.defines.USE_CONTACT !== undefined;
+    if (hasCT !== ctOn) {
+      if (ctOn) this.resolveMat.defines.USE_CONTACT = '';
+      else delete this.resolveMat.defines.USE_CONTACT;
+      this.resolveMat.needsUpdate = true;
+    }
+    // `uAO` scales both terms, so with GTAO off the contact term still needs it.
+    if (!this.aoPass.enabled && ctOn) ru.uAO.value = s.ao.intensity;
+
     this._updateDof();
 
     // Motion blur.
@@ -1542,6 +1832,9 @@ export class PostFX {
     m.uRadial.value = mb.enabled ? mb.strength : 0;
     m.uEgoVel.value = Math.max(0.5, mb.egoVel ?? 4.0);
     m.uEgoNear.value = Math.max(1.0, mb.egoNear ?? 14.0);
+    m.uDepthGuard.value = Math.max(0.005, mb.depthGuard ?? 0.055);
+    m.uSpinMaxPx.value = Math.max(2.0, mb.spinMaxPx ?? 24.0);
+    m.uPreserve.value = clamp(mb.preserve ?? 0.18, 0, 0.6);
 
     // TAA.
     this.resolveMat.uniforms.uBlend.value =
@@ -1828,6 +2121,10 @@ export class PostFX {
     if (!this.historyValid) this._prevViewProj.copy(this._currViewProj);
     this._sharedGB.uCurrViewProj.value.copy(this._currViewProj);
     this._sharedGB.uPrevViewProj.value.copy(this._prevViewProj);
+    // Infinite-distance reprojection for the sky (see skyVelocity()).
+    this.resolveMat.uniforms.uInvViewProj.value.copy(this._currViewProj).invert();
+    this.resolveMat.uniforms.uPrevVP.value.copy(this._prevViewProj);
+    this.resolveMat.uniforms.uCamPos.value.setFromMatrixPosition(cam.matrixWorld);
 
     if (taaOn) {
       const j = JITTER[this.frameIndex % JITTER.length];
@@ -1840,6 +2137,14 @@ export class PostFX {
     const nearFar = (m) => { m.uniforms.uNear.value = cam.near; m.uniforms.uFar.value = cam.far; };
     nearFar(this.resolveMat); nearFar(this.cocMat); nearFar(this.motionMat);
     nearFar(this.compositeMat); nearFar(this.dofCompMat);
+
+    // View-ray scale for the contact AO's position reconstruction. Read from the
+    // UNJITTERED lens: a TAA jitter here would wobble the occlusion field.
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(cam.fov ?? 50) * 0.5);
+    this.resolveMat.uniforms.uProjXY.value.set(tanHalf * (cam.aspect ?? w / h), tanHalf);
+    // Rotate the 8-tap spiral every frame so TAA integrates it into a smooth
+    // term instead of freezing one sampling pattern into the image.
+    this.resolveMat.uniforms.uDither.value = (this.frameIndex % 6) * 0.61803399;
 
     // --- 1. geometry prepass ------------------------------------------------
     this._renderGBuffer();

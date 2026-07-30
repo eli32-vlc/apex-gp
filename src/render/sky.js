@@ -215,6 +215,33 @@ vec3 atmosphereRadiance( vec3 ro, vec3 rd, vec3 sun, float tMaxLimit, out vec3 o
   // band and desaturates it. Weighting it down keeps the isotropic fill that
   // stops the sky reading black without bleaching the blue out of it.
   vec3 multi = ( sumR * BETA_R + sumM * BETA_M_S * 0.5 ) * ( uMultiScatter / ( 4.0 * PI ) );
+
+  // THE MILKY HORIZON BAND — a SPECTRALLY FLAT aerosol multiple-scattering term.
+  //
+  // Down-weighting the coloured Mie share above (x0.5) is what stopped the
+  // horizon bleaching to a grey wash, but taken alone it also deleted the pale
+  // band a real summer afternoon has between the blue and the skyline: the sky
+  // then runs full-saturation cyan straight down into the landscape and the
+  // frame loses its depth cue. The two are not the same quantity. What has to
+  // come back is achromatic, and it has to be confined to LOW ELEVATIONS.
+  //
+  // Both fall out of using the MIE column, sumM, as the carrier and a single
+  // grey coefficient as the cross-section. Aerosol sits in the bottom kilometre
+  // (H_MIE = 1200 m), so a zenith ray integrates about 1.2 km of it and a ray
+  // at the horizon integrates two hundred: the term is ~30x stronger along the
+  // skyline than overhead and has faded out by 25 degrees of elevation on its
+  // own, with no elevation ramp anywhere in the expression. And because sumM
+  // carries the per-channel transmittance already accumulated along that path,
+  // the band warms with distance exactly the way haze does instead of being a
+  // flat white lift.
+  //
+  // This is the ONLY place the band is generated. Everything downstream — the
+  // horizon probe, the aerial-perspective in-scatter colour, the ambient
+  // reference the cloud deck fades into — reads it from the same model through
+  // sampleSkyRadiance(), so there is no second, hand-tuned haze to drift out of
+  // sync with this one.
+  multi += sumM * ( BETA_M_S.g * uHazeMulti / ( 4.0 * PI ) );
+
   vec3 L = ( single + multi ) * uSunIrradiance;
 
   if ( hitGround ) {
@@ -333,6 +360,7 @@ varying vec3 vDir;
 uniform vec3  uSunDir;
 uniform float uSunIrradiance;
 uniform float uMultiScatter;
+uniform float uHazeMulti;
 uniform float uMieG;
 uniform float uTurbidity;
 uniform vec3  uGroundColour;
@@ -1140,6 +1168,13 @@ export class Sky {
       uSunDir: { value: new THREE.Vector3(0.3, 0.55, -0.78).normalize() },
       uSunIrradiance: { value: opts.sunIrradiance ?? 22.0 },
       uMultiScatter: { value: opts.multiScatter ?? 1.35 },
+      /**
+       * Achromatic aerosol multiple scattering — THE MILKY HORIZON BAND.
+       * Carried by the Mie column, so it is ~30x stronger along the skyline than
+       * at the zenith and needs no elevation ramp of its own. See the note in
+       * atmosphereRadiance(); the JS twin defaults to the same number.
+       */
+      uHazeMulti: { value: opts.hazeMulti ?? 1.6 },
       uMieG: { value: opts.mieG ?? 0.76 },
       /** Aerosol loading; 2.4 = clean air and is the normalisation reference. */
       uTurbidity: { value: opts.turbidity ?? 2.7 },
@@ -1400,7 +1435,8 @@ export class Sky {
     const irr = this.uniforms.uSunIrradiance.value;
     const ms = this.uniforms.uMultiScatter.value;
     const g = this.uniforms.uMieG.value;
-    const opts = { altitude: alt, irradiance: irr, multiScatter: ms, mieG: g, turbidity: this.turbidity };
+    const haze = this.uniforms.uHazeMulti.value;
+    const opts = { altitude: alt, irradiance: irr, multiScatter: ms, mieG: g, turbidity: this.turbidity, hazeMulti: haze };
 
     sampleSkyRadiance(_v3.set(0, 1, 0), sun, opts, this.zenithRadiance);
 
@@ -1610,9 +1646,15 @@ export function sampleSkyRadiance(dir, sun, opts = {}, target = new THREE.Color(
   }
 
   const out = [0, 0, 0];
+  // Same spectrally flat aerosol multiple-scattering term as the GLSL — see the
+  // long note at `multi` in atmosphereRadiance(). It has to be here too or the
+  // horizon PROBE (and therefore the fog colour, the cloud ambient reference and
+  // the exposure meter) would describe a sky the camera is not looking at.
+  const haze = opts.hazeMulti ?? 1.6;
   for (let c = 0; c < 3; c++) {
     const single = sumR[c] * BETA_R[c] * pr + sumM[c] * BETA_M_S[c] * pm;
-    const multi = (sumR[c] * BETA_R[c] + sumM[c] * BETA_M_S[c] * 0.5) * (ms / (4 * Math.PI));
+    const multi = (sumR[c] * BETA_R[c] + sumM[c] * BETA_M_S[c] * 0.5) * (ms / (4 * Math.PI))
+      + sumM[c] * (BETA_M_S[1] * haze / (4 * Math.PI));
     out[c] = (single + multi) * irr;
   }
   return target.setRGB(out[0], out[1], out[2], THREE.LinearSRGBColorSpace);
