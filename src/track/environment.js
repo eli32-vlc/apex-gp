@@ -511,40 +511,145 @@ function drawUtilityPanel(ctx, x, y, w, h, kind, rng) {
  * panels and a bg/fg swap instead.
  */
 function boardTexture(key, opts = {}) {
-  const { panels = 8, aspect = 4, seed = 7, height = 128, mix = 0 } = opts;
-  const pw = Math.round(height * aspect);
-  const rngW = makeRng(hashSeed(`${key}-widths`, seed));
-  const mult = [];
-  let total = 0;
-  for (let i = 0; i < panels; i++) {
-    const m = mix ? [0.62, 1.0, 1.0, 1.42][Math.floor(rngW() * 4)] : 1;
-    mult.push(m); total += m;
-  }
-  for (let i = 0; i < panels; i++) mult[i] *= panels / total;
-  return canvasTexture(key, pw * panels, height, (ctx, w, h) => {
-    const rng = makeRng(hashSeed(key, seed));
-    const order = SPONSORS.map((s, i) => ({ s, k: rng() + i * 1e-4 }))
-      .sort((a, b) => a.k - b.k).map((o) => o.s);
-    const used = [];
-    let x = 0, adIdx = 0;
+  return boardTextures(key, opts).map;
+}
+
+/**
+ * ADVERT BOARDS AND THEIR DISTANCE LOD.
+ *
+ * Measured failure (`r3-world-wide.png`): the ribbon is ~8 screen pixels tall
+ * for a 144-texel board, i.e. ~18 texels per pixel, so every board resolves at
+ * mip 4–5. A sponsor panel is a mid ground with LARGE near-white type on it, and
+ * the mean of that is *lighter than the ground* — several panels averaged past
+ * 0.86 and read as blank white slabs with a smear where the wordmark was. The
+ * same texture is perfect in `tv` at 1.6 texels per pixel, which is why the
+ * review called it a mip problem and not an art problem.
+ *
+ * The fix is an explicit LOD target rather than "whatever the box filter does".
+ * A second, tiny texture carries ONE flat colour per panel — the panel's own
+ * measured mean pushed back toward its dominant hue and clamped in value — and
+ * the material cross-fades to it as texel density rises. Close up nothing
+ * changes; far away the ribbon is a dense row of saturated colour bands, which
+ * is exactly what an advertising hoarding looks like from a helicopter.
+ */
+function boardTextures(key, opts = {}) {
+  return assets.get(`${key}::boards`, () => {
+    const { panels = 8, aspect = 4, seed = 7, height = 128, mix = 0 } = opts;
+    const pw = Math.round(height * aspect);
+    const rngW = makeRng(hashSeed(`${key}-widths`, seed));
+    const mult = [];
+    let total = 0;
     for (let i = 0; i < panels; i++) {
-      const pwi = mult[i] * pw;
-      // `mix` is the probability that this slot is NOT an advert.
-      if (mix && rng() < mix && i > 0 && i < panels - 1) {
-        drawUtilityPanel(ctx, x, 0, pwi, h, Math.floor(rng() * 4), rng);
-        used.push(-1);
-        x += pwi;
-        continue;
-      }
-      const sp = order[adIdx++ % order.length];
-      // Never repeat a layout back-to-back — that is what made the old strip
-      // read as one texture tiled, rather than as a row of hired boards.
-      let lay = Math.floor(rng() * 6);
-      if (lay === used[i - 1]) lay = (lay + 1 + Math.floor(rng() * 5)) % 6;
-      used.push(lay);
-      drawSponsorPanel(ctx, x, 0, pwi, h, sp, lay, rng);
-      x += pwi;
+      const m = mix ? [0.62, 1.0, 1.0, 1.42][Math.floor(rngW() * 4)] : 1;
+      mult.push(m); total += m;
     }
+    for (let i = 0; i < panels; i++) mult[i] *= panels / total;
+
+    const W = pw * panels;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = height;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    const bounds = [];
+    {
+      const rng = makeRng(hashSeed(key, seed));
+      const order = SPONSORS.map((s, i) => ({ s, k: rng() + i * 1e-4 }))
+        .sort((a, b) => a.k - b.k).map((o) => o.s);
+      const used = [];
+      let x = 0, adIdx = 0;
+      for (let i = 0; i < panels; i++) {
+        const pwi = mult[i] * pw;
+        // `mix` is the probability that this slot is NOT an advert.
+        if (mix && rng() < mix && i > 0 && i < panels - 1) {
+          drawUtilityPanel(ctx, x, 0, pwi, height, Math.floor(rng() * 4), rng);
+          used.push(-1);
+          bounds.push([x, x + pwi]);
+          x += pwi;
+          continue;
+        }
+        const sp = order[adIdx++ % order.length];
+        // Never repeat a layout back-to-back — that is what made the old strip
+        // read as one texture tiled, rather than as a row of hired boards.
+        let lay = Math.floor(rng() * 6);
+        if (lay === used[i - 1]) lay = (lay + 1 + Math.floor(rng() * 5)) % 6;
+        used.push(lay);
+        drawSponsorPanel(ctx, x, 0, pwi, height, sp, lay, rng);
+        bounds.push([x, x + pwi]);
+        x += pwi;
+      }
+    }
+
+    const map = new THREE.CanvasTexture(cv);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.ClampToEdgeWrapping;
+    map.anisotropy = 16;
+    map.needsUpdate = true;
+
+    // --- the far-field twin -------------------------------------------------
+    const TW = 1024;
+    const tv = document.createElement('canvas');
+    tv.width = TW; tv.height = 4;
+    const tctx = tv.getContext('2d');
+    const col = new THREE.Color();
+    const hsl = { h: 0, s: 0, l: 0 };
+    for (let i = 0; i < bounds.length; i++) {
+      const [x0, x1] = bounds[i];
+      const sx = Math.max(0, Math.round(x0) + 2);
+      const sw = Math.max(1, Math.round(x1 - x0) - 4);
+      const d = ctx.getImageData(sx, 2, sw, height - 4).data;
+      let r = 0, g = 0, b = 0;
+      for (let p = 0; p < d.length; p += 4) { r += d[p]; g += d[p + 1]; b += d[p + 2]; }
+      const npx = d.length / 4;
+      col.setRGB(r / npx / 255, g / npx / 255, b / npx / 255, THREE.SRGBColorSpace);
+      col.getHSL(hsl);
+      // Type drags the mean toward white; put the chroma back and cap the value
+      // so no board can ever be the brightest thing in an establishing shot.
+      col.setHSL(hsl.h, Math.min(0.62, hsl.s * 1.55 + 0.05), Math.min(0.62, hsl.l * 0.90));
+      tctx.fillStyle = `#${col.getHexString(THREE.SRGBColorSpace)}`;
+      tctx.fillRect(Math.round((x0 / W) * TW), 0, Math.ceil(((x1 - x0) / W) * TW) + 1, 4);
+    }
+    const tint = new THREE.CanvasTexture(tv);
+    tint.colorSpace = THREE.SRGBColorSpace;
+    tint.wrapS = THREE.RepeatWrapping;
+    tint.wrapT = THREE.ClampToEdgeWrapping;
+    tint.generateMipmaps = false;
+    tint.minFilter = THREE.LinearFilter;
+    tint.magFilter = THREE.LinearFilter;
+    tint.needsUpdate = true;
+
+    return { map, tint, texels: W };
+  });
+}
+
+/**
+ * Standard-material board with the LOD cross-fade wired in. Every advertising
+ * surface in the world goes through this, so there is one place where the
+ * far-field behaviour of a hoarding is defined.
+ */
+function boardMaterial(matKey, texKey, opts, extra = {}) {
+  return assets.material(matKey, () => {
+    const b = boardTextures(texKey, opts);
+    const m = new THREE.MeshStandardMaterial({
+      map: b.map, roughness: 0.52, metalness: 0.02, envMapIntensity: 0.85,
+      side: THREE.FrontSide, ...extra,
+    });
+    m.onBeforeCompile = (shader) => {
+      shader.uniforms.uBoardTint = { value: b.tint };
+      shader.uniforms.uBoardTexels = { value: b.texels };
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform sampler2D uBoardTint;\nuniform float uBoardTexels;')
+        .replace('#include <map_fragment>', /* glsl */`
+          #include <map_fragment>
+          {
+            // Texels of the board covered by one screen pixel, along u.
+            float apexDens = length( vec2( dFdx( vMapUv.x ), dFdy( vMapUv.x ) ) ) * uBoardTexels;
+            float apexFar = smoothstep( 2.5, 9.0, apexDens );
+            vec4 apexTint = texture2D( uBoardTint, vec2( vMapUv.x, 0.5 ) );
+            diffuseColor.rgb = mix( diffuseColor.rgb, apexTint.rgb, apexFar );
+          }`);
+    };
+    m.customProgramCacheKey = () => 'apex-board-lod';
+    return m;
   });
 }
 
@@ -1563,7 +1668,17 @@ function spriteMaterial(map, uTime, light = 1.18) {
  * marshal signalling).
  */
 const SKIN_TONES = [0xc59a74, 0x9a6a45, 0xe0b491, 0x74492c, 0xb07f55];
-const FIGURE_POSES = 3;
+/**
+ * SIX POSES, NOT THREE.
+ *
+ * The review's crop of the pit lane showed every orange marshal in an identical
+ * crouch and every blue crew member in an identical stand — two silhouettes
+ * copy-pasted down the whole lane. Yaw was already jittered ±68°, which does
+ * nothing when the silhouette itself is the tell, so the fix is more chains:
+ * 3 walking, 4 arms-folded/leaning, 5 kneeling at the wheel. Each is one extra
+ * ~430-triangle instanced draw, and every placement site now picks from a set.
+ */
+const FIGURE_POSES = 6;
 function figureGeometry(pose) {
   return assets.geometry(`env/figure-${pose}`, () => {
     const k = new Kit(1.1);
@@ -1594,12 +1709,28 @@ function figureGeometry(pose) {
         elbow: [0.94, 0.42], wrist: [0.72, 0.58], foot: 0.035 },
       { ankle: [0.075, 0.02], knee: [0.49, 0.03], hip: [0.92, 0.00], sh: [1.50, -0.02],
         elbow: [1.74, 0.10], wrist: [1.99, 0.04], foot: 0.035 },
+      // 3 — walking: legs split fore/aft, opposite arm swing, slight forward lean.
+      { ankle: [0.075, -0.30], knee: [0.47, -0.14], hip: [0.90, 0.02], sh: [1.48, -0.06],
+        elbow: [1.19, -0.20], wrist: [0.96, -0.34], foot: 0.035,
+        split: [0.30, -0.26], armSplit: [-0.34, 0.30] },
+      // 4 — stood with arms folded, weight on one hip.
+      { ankle: [0.075, 0.02], knee: [0.49, 0.05], hip: [0.92, 0.02], sh: [1.50, -0.04],
+        elbow: [1.24, 0.20], wrist: [1.19, -0.02], foot: 0.035, lean: 0.06 },
+      // 5 — kneeling at the wheel: one knee down, torso upright, hands forward.
+      { ankle: [0.075, 0.10], knee: [0.30, -0.16], hip: [0.60, 0.10], sh: [1.16, 0.02],
+        elbow: [0.96, 0.24], wrist: [0.86, 0.50], foot: 0.035, split: [0.0, -0.30] },
     ][pose];
-    for (const sx of [-1, 1]) {
+    const split = J.split ?? [0, 0];
+    const armSplit = J.armSplit ?? [0, 0];
+    for (let li = 0; li < 2; li++) {
+      const sx = li ? 1 : -1;
       const lx = sx * 0.115;
-      k.box(0.115, 0.075, 0.28, { x: lx, y: J.foot, z: J.ankle[1] + 0.06, colour: dark });
-      limb(lx, J.ankle, J.knee, 0.062, 0.055, 0xffffff, MKIT);
-      limb(lx, J.knee, J.hip, 0.080, 0.070, 0xe2e2e2, MKIT);
+      const dz = split[li];
+      const ank = [J.ankle[0], J.ankle[1] + dz];
+      const kne = [J.knee[0], J.knee[1] + dz * 0.55];
+      k.box(0.115, 0.075, 0.28, { x: lx, y: J.foot, z: ank[1] + 0.06, colour: dark });
+      limb(lx, ank, kne, 0.062, 0.055, 0xffffff, MKIT);
+      limb(lx, kne, J.hip, 0.080, 0.070, 0xe2e2e2, MKIT);
     }
     // Torso: hips block, then the spine as one tapered barrel to the shoulders.
     k.box(0.325, 0.20, 0.215, { y: J.hip[0] + 0.04, z: J.hip[1], colour: 0xd2d2d2, mask: MKIT });
@@ -1613,13 +1744,17 @@ function figureGeometry(pose) {
     k.sph(0.105, 7, { y: hy, z: hz - 0.01, scale: [1, 1.12, 1.05], colour: 0xffffff, mask: MSKIN });
     k.sph(0.108, 7, { y: hy + 0.035, z: hz - 0.01, scale: [1, 0.62, 1.02], colour: 0xffffff, mask: MKIT });
     k.box(0.17, 0.024, 0.10, { y: hy + 0.025, z: hz + 0.11, colour: 0xe8e8e8, mask: MKIT });
-    // Arms.
-    for (const sx of [-1, 1]) {
+    // Arms. `armSplit` swings them out of phase for the walking chain.
+    for (let ai = 0; ai < 2; ai++) {
+      const sx = ai ? 1 : -1;
       const ax = sx * 0.225;
-      limb(ax, J.sh, J.elbow, 0.054, 0.047, 0xe6e6e6, MKIT);
-      limb(ax, J.elbow, J.wrist, 0.047, 0.042, 0xdadada, MKIT);
-      const gy = J.wrist[0] + (J.wrist[0] - J.elbow[0]) * 0.20;
-      const gz = J.wrist[1] + (J.wrist[1] - J.elbow[1]) * 0.20;
+      const dz = armSplit[ai];
+      const elb = [J.elbow[0], J.elbow[1] + dz];
+      const wri = [J.wrist[0], J.wrist[1] + dz * 1.25];
+      limb(ax, J.sh, elb, 0.054, 0.047, 0xe6e6e6, MKIT);
+      limb(ax, elb, wri, 0.047, 0.042, 0xdadada, MKIT);
+      const gy = wri[0] + (wri[0] - elb[0]) * 0.20;
+      const gz = wri[1] + (wri[1] - elb[1]) * 0.20;
       k.box(0.078, 0.115, 0.078, { x: ax, y: gy, z: gz, colour: dark });
     }
     return k.build();
@@ -2541,13 +2676,9 @@ varying vec4 vBlend;`)
     // ADVERTISING BAND. HOARD_H metres tall, panels of HOARD_H * 4 metres, so
     // the 4:1 texture panels land unstretched. `1 / HOARD_REPEAT` is the only u
     // scale allowed to touch this texture.
-    const hoardMat = assets.material('env/hoardingMat', () => new THREE.MeshStandardMaterial({
-      map: boardTexture('env/boardTrack', {
-        panels: HOARD_PANELS, aspect: 4, seed: 7, height: 144, mix: 0.17,
-      }),
-      roughness: 0.52, metalness: 0.02, envMapIntensity: 0.85,
-      side: THREE.FrontSide,
-    }));
+    const hoardMat = boardMaterial('env/hoardingMat', 'env/boardTrack', {
+      panels: HOARD_PANELS, aspect: 4, seed: 7, height: 192, mix: 0.17,
+    });
     // The BACK of the advertising band. It cannot be the same material — the
     // artwork would read mirrored — and it cannot be nothing, or the barrier
     // vanishes when a camera sits outside the corner (see `railMat`). What a
@@ -3118,18 +3249,42 @@ varying vec4 vBlend;`)
     });
   }
 
+  /**
+   * WHERE THE STANDS GO.
+   *
+   * The r3 layout put its two biggest runs at 0.955 L and 0.045 L — 180 m short
+   * of the line on one side and 190 m past it on the other — which left a
+   * ~370 m hole centred exactly on start/finish. That hole is the entire right
+   * third of the `grid` frame, and it is the one frame the product is sold on.
+   *
+   * A grand prix main straight is walled: the pit building runs one side and an
+   * unbroken tiered stand runs the other, from well before the line to well
+   * after it. So the main stand is now placed by ARC LENGTH, not by a fraction,
+   * as one 12-module 365 m run on the non-pit side straddling s = 0, with a
+   * shorter opposing run on the pit side past the end of the garages. `side` is
+   * explicit where it matters: deriving it from curvature on a straight always
+   * returned +1, which is why nothing ever landed opposite the pits.
+   */
   _standPlacements() {
     const c = this.circuit;
+    const L = c.length;
     const spots = [
-      { f: 0.955, mods: 6 }, { f: 0.045, mods: 5 },
+      // Main grandstand: 12 modules on the outside of the pit straight, centred
+      // 30 m before the line so it fills frame from the back of the grid.
+      { s: -30, mods: 12, side: 1 },
+      // Opposite the pits, past the garage row — the "paddock club" end.
+      { s: 300, mods: 4, side: 1 },
+      // Pit-side stand ahead of the garages, so the left of frame is not just
+      // the pit building fading into a field.
+      { s: 268, mods: 3, side: -1 },
       { f: 0.155, mods: 4 }, { f: 0.335, mods: 3 },
       { f: 0.505, mods: 4 }, { f: 0.665, mods: 3 }, { f: 0.845, mods: 4 },
     ];
     const out = [];
     for (const spot of spots) {
-      const s0 = spot.f * c.length;
+      const s0 = c.wrapS(spot.s !== undefined ? spot.s : spot.f * L);
       const sm0 = c.sampleAt(s0);
-      const side = Math.abs(sm0.curvature) > 0.001 ? -Math.sign(sm0.curvature) : 1;
+      const side = spot.side ?? (Math.abs(sm0.curvature) > 0.001 ? -Math.sign(sm0.curvature) : 1);
       for (let m = 0; m < spot.mods; m++) {
         const s = c.wrapS(s0 + (m - (spot.mods - 1) / 2) * 30.4);
         const i = c.sampleIndex(s);
@@ -3148,32 +3303,74 @@ varying vec4 vBlend;`)
     group.name = 'Grandstands';
     const geo = this._standModuleGeometry();
     const concreteMaps = assets.get('env/concreteMaps', () => setRepeat(cloneMaps(concrete({ stain: 0.55 })), 1, 1));
-    const mat = assets.material('env/stand', () => new THREE.MeshStandardMaterial({
-      ...mapsToMaterial(concreteMaps),
-      vertexColors: true,
-      color: 0xffffff, roughness: 1, metalness: 0, envMapIntensity: 0.75,
-    }));
+    /**
+     * A DEEP STAND IS A CAVE, AND A CAVE NEEDS A BOUNCE TERM.
+     *
+     * Twenty rows under a 20 m roof see almost no sky and no sun at all on the
+     * morning `grid` clock, so the concrete rendered at near-black and the whole
+     * structure read as a void with confetti in it. There is no local light in
+     * the scene to put there, and adding one costs a shadow-casting light per
+     * stand, so the inter-reflection between deck, riser and soffit is stood in
+     * for the same way `garage` does it: a fixed fraction of the surface's own
+     * albedo, plus a floor. 0.115 puts a shaded riser around 0.09 scene-referred
+     * — an f-stop and a half under the sunlit apron, which is what a photograph
+     * of a shaded terrace actually measures, and three stops under the bloom
+     * threshold so it can never bloom.
+     */
+    const mat = assets.material('env/stand', () => {
+      const m = new THREE.MeshStandardMaterial({
+        ...mapsToMaterial(concreteMaps),
+        vertexColors: true,
+        color: 0xffffff, roughness: 1, metalness: 0, envMapIntensity: 0.75,
+        emissive: 0xffffff, emissiveIntensity: 1.0,
+      });
+      m.onBeforeCompile = (shader) => {
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <emissivemap_fragment>', /* glsl */`
+            #include <emissivemap_fragment>
+            totalEmissiveRadiance = diffuseColor.rgb * vec3( 0.115, 0.116, 0.121 )
+                                  + vec3( 0.0085, 0.0090, 0.0102 );`);
+      };
+      m.customProgramCacheKey = () => 'apex-stand-bounce';
+      return m;
+    });
 
     this._stands = this._standPlacements();
-    for (const st of this._stands) {
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.copy(st.p);
-      this._faceTrack(st.sm, st.side, mesh.quaternion);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      group.add(mesh);
-      this.grandstands.push(mesh);
-    }
+    /**
+     * ONE DRAW CALL FOR THE WHOLE RING. The main straight needs a dozen modules
+     * on its own and the row was one `Mesh` each. `environment.grandstands` is a
+     * documented contract (`audio/engine.js` builds its occlusion boxes off it),
+     * so the list survives as invisible proxies carrying the same geometry and
+     * world matrix — `Box3.setFromObject` does not test visibility, and an
+     * invisible child costs nothing to render.
+     */
+    const stands = new THREE.InstancedMesh(geo, mat, this._stands.length);
+    stands.name = 'StandModules';
+    stands.castShadow = true;
+    stands.receiveShadow = true;
+    this._stands.forEach((st, i) => {
+      this._faceTrack(st.sm, st.side, _q);
+      _m.compose(st.p, _q, _one);
+      stands.setMatrixAt(i, _m);
+      const proxy = new THREE.Object3D();
+      proxy.position.copy(st.p);
+      proxy.quaternion.copy(_q);
+      proxy.visible = false;
+      const shell = new THREE.Mesh(geo, mat);
+      shell.visible = false;
+      proxy.add(shell);
+      group.add(proxy);
+      this.grandstands.push(proxy);
+    });
+    stands.instanceMatrix.needsUpdate = true;
+    group.add(stands);
 
     const ROWS = 20, RISE = 0.48;
     const roofY = 2.2 + ROWS * RISE * 1.5 + 1.4 + 0.95;
     // 30 m of fascia = 5 panels of 6.0 m on a 1.6 m board -> panel aspect 3.75.
     const bannerGeo = new THREE.PlaneGeometry(30, 1.6);
-    const bannerMat = assets.material('env/standBanner', () => new THREE.MeshStandardMaterial({
-      map: boardTexture('env/boardStand', { panels: 5, aspect: 3.75, seed: 19, height: 160 }),
-      roughness: 0.55, metalness: 0.02,
-      side: THREE.FrontSide, envMapIntensity: 0.85,
-    }));
+    const bannerMat = boardMaterial('env/standBanner', 'env/boardStand',
+      { panels: 5, aspect: 3.75, seed: 19, height: 192 }, { roughness: 0.55 });
     const banners = new THREE.InstancedMesh(bannerGeo, bannerMat, this._stands.length);
     this._stands.forEach((st, i) => {
       this._faceTrack(st.sm, st.side, _q);
@@ -3186,10 +3383,8 @@ varying vec4 vBlend;`)
 
     // Advertising band on the front debris wall of every stand.
     const frontGeo = new THREE.PlaneGeometry(30, 0.86);
-    const frontMat = assets.material('env/standFront', () => new THREE.MeshStandardMaterial({
-      map: boardTexture('env/boardStandFront', { panels: 7, aspect: 4.3, seed: 53, height: 128, mix: 0.14 }),
-      roughness: 0.55, metalness: 0.02, side: THREE.FrontSide, envMapIntensity: 0.85,
-    }));
+    const frontMat = boardMaterial('env/standFront', 'env/boardStandFront',
+      { panels: 7, aspect: 4.3, seed: 53, height: 160, mix: 0.14 }, { roughness: 0.55 });
     const fronts = new THREE.InstancedMesh(frontGeo, frontMat, this._stands.length);
     this._stands.forEach((st, i) => {
       this._faceTrack(st.sm, st.side, _q);
@@ -3251,8 +3446,10 @@ varying vec4 vBlend;`)
         roughness: 0.42, metalness: 0.0, envMapIntensity: 0.3,
       });
     });
-    const screenSpots = [this._stands[0], this._stands[Math.floor(this._stands.length * 0.42)]]
-      .filter(Boolean);
+    // One screen inside the main-straight run (the one a grid shot sees) and one
+    // out at a corner stand; indices, not fractions, so re-laying the ring does
+    // not silently move them.
+    const screenSpots = [this._stands[11], this._stands[24]].filter(Boolean);
     for (const st of screenSpots) {
       const q = this._faceTrack(st.sm, st.side, new THREE.Quaternion());
       _v.copy(st.p).addScaledVector(st.sm.right, -st.side * 26);
@@ -3558,24 +3755,106 @@ varying vec4 vBlend;`)
       group.add(new THREE.Mesh(lg, lineMat));
     }
 
-    // Painted pit boxes.
-    const boxMat = assets.material('env/pitbox', () => new THREE.MeshStandardMaterial({
-      color: 0xecece6, roughness: 0.68, metalness: 0, transparent: true, opacity: 0.88,
-      polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
-    }));
-    const boxGeo = new THREE.PlaneGeometry(3.6, 7.4);
-    const boxes = new THREE.InstancedMesh(boxGeo, boxMat, nBoxes);
-    const flat = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
+    /**
+     * PIT BOXES.
+     *
+     * These were a 0.88-alpha plane of flat 0xecece6 — a solid, untextured,
+     * near-white rectangle, and measured off `r3-world-grid.png` the brightest
+     * thing in the entire frame. Ten sheets of paper laid on the tarmac.
+     *
+     * A real pit box is a *worn* painted outline, not a filled slab: two thick
+     * side lines and a stop line, the box number and the team name stencilled
+     * inside it, and the enclosed asphalt only lightly greyed by overspray and
+     * bleached rubber. So the box is now an ALPHA-MAPPED decal — the tarmac
+     * shows through the middle — with the paint itself at ~0.55 linear rather
+     * than 1.0, and one atlas row per team so no two boxes are identical.
+     */
+    const BOX_ROWS = 10;
+    const boxMat = assets.material('env/pitbox', () => {
+      const tex = canvasTexture('env/pitboxTex', 512, 256 * BOX_ROWS, (ctx, w, h) => {
+        const RH = h / BOX_ROWS;
+        const rng = makeRng(hashSeed('pitbox'));
+        for (let i = 0; i < BOX_ROWS; i++) {
+          const t = TEAMS[i % TEAMS.length];
+          const y0 = i * RH;
+          ctx.save();
+          ctx.beginPath(); ctx.rect(0, y0, w, RH); ctx.clip();
+          ctx.translate(0, y0);
+          // Interior: the apron itself, only faintly ghosted by overspray.
+          ctx.fillStyle = 'rgba(196,198,192,0.20)';
+          ctx.fillRect(w * 0.06, RH * 0.05, w * 0.88, RH * 0.90);
+          // Painted outline. 0.55 linear ~ sRGB 0xc3 — worn white, not paper.
+          const paint = '#c3c2ba';
+          ctx.fillStyle = paint;
+          const lw = w * 0.055;
+          ctx.fillRect(w * 0.055, RH * 0.04, lw, RH * 0.92);           // left line
+          ctx.fillRect(w * 0.89, RH * 0.04, lw, RH * 0.92);            // right line
+          ctx.fillRect(w * 0.055, RH * 0.86, w * 0.89, RH * 0.10);     // stop line
+          // Team band and stencilled identity, read from the garage side.
+          ctx.fillStyle = t.primary;
+          ctx.globalAlpha = 0.62;
+          ctx.fillRect(w * 0.11, RH * 0.08, w * 0.78, RH * 0.055);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = 'rgba(206,206,198,0.88)';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.save();
+          ctx.translate(w * 0.5, RH * 0.30);
+          fitFont(ctx, t.name.toUpperCase(), w * 0.70, 800, RH * 0.115, 0.10);
+          ctx.fillText(t.name.toUpperCase(), 0, 0);
+          ctx.letterSpacing = '0px';
+          ctx.restore();
+          ctx.fillStyle = 'rgba(200,200,192,0.72)';
+          ctx.font = `800 ${RH * 0.30}px ${DISPLAY}`;
+          ctx.fillText(String(i + 1), w * 0.5, RH * 0.52);
+          // Chew the paint: scrub marks, tyre rubber, patchy edges.
+          ctx.globalCompositeOperation = 'destination-out';
+          for (let k = 0; k < 260; k++) {
+            ctx.globalAlpha = 0.05 + rng() * 0.45;
+            ctx.beginPath();
+            ctx.arc(rng() * w, rng() * RH, 2 + rng() * 13, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.restore();
+        }
+      }, { wrapS: THREE.ClampToEdgeWrapping });
+      return new THREE.MeshStandardMaterial({
+        // The map's OWN alpha carries the cut-out. `alphaMap` would not: three
+        // reads its green channel, and the ghosted interior fill is as green as
+        // the paint is, so the whole box would come back as a solid slab.
+        map: tex, transparent: true, alphaTest: 0.02,
+        color: 0xffffff, roughness: 0.86, metalness: 0,
+        depthWrite: false, envMapIntensity: 0.4,
+        polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+      });
+    });
+    // One atlas row per box, so the geometry cannot be instanced: 10 quads
+    // merged into a single buffer instead, which is still one draw call.
+    const bp = [], buv = [], bidx = [];
     for (let i = 0; i < nBoxes; i++) {
       const sm = c.sampleAt(boxS(i));
       const lat = inner - 4.8;
-      _v.copy(sm.position).addScaledVector(sm.right, lat);
-      _v.y = pitY(sm, lat) + 0.02;
-      this._alongTrack(sm, _q);
-      _m.compose(_v, _q, _one).multiply(flat);
-      boxes.setMatrixAt(i, _m);
+      const v0 = 1 - (i + 1) / BOX_ROWS, v1 = 1 - i / BOX_ROWS;
+      const b = bp.length / 3;
+      for (const [dS, vv] of [[-3.7, v0], [3.7, v1]]) {
+        const smj = c.sampleAt(boxS(i) + dS);
+        for (const [dL, uu] of [[-1.8, 0], [1.8, 1]]) {
+          _v.copy(smj.position).addScaledVector(smj.right, lat + dL);
+          _v.y = pitY(smj, lat + dL) + 0.02;
+          bp.push(_v.x, _v.y, _v.z);
+          buv.push(uu, vv);
+        }
+      }
+      bidx.push(b, b + 1, b + 2, b + 1, b + 3, b + 2);
     }
-    boxes.instanceMatrix.needsUpdate = true;
+    const bg = new THREE.BufferGeometry();
+    bg.setAttribute('position', new THREE.Float32BufferAttribute(bp, 3));
+    bg.setAttribute('uv', new THREE.Float32BufferAttribute(buv, 2));
+    bg.setIndex(bidx);
+    bg.computeVertexNormals();
+    const boxes = new THREE.Mesh(bg, boxMat);
+    boxes.name = 'PitBoxes';
     group.add(boxes);
 
     // ---------------------------------------------------------------------
@@ -3902,11 +4181,8 @@ varying vec4 vBlend;`)
     // wore all eight sponsors squeezed into 6.1 m. Merged, each 6.1 m segment
     // gets its own panel of the 6.42:1 atlas at exactly 1:1 scale.
     const PW_PANELS = 8;
-    const pwAdMat = assets.material('env/pitwallAd', () => new THREE.MeshStandardMaterial({
-      map: boardTexture('env/boardPitwall', { panels: PW_PANELS, aspect: 6.1 / 0.95, seed: 41, height: 160 }),
-      roughness: 0.52, metalness: 0.02,
-      side: THREE.FrontSide, envMapIntensity: 0.85,
-    }));
+    const pwAdMat = boardMaterial('env/pitwallAd', 'env/boardPitwall',
+      { panels: PW_PANELS, aspect: 6.1 / 0.95, seed: 41, height: 176 });
     const apos = [], auv = [], aidx = [];
     wall.castShadow = wall.receiveShadow = true;
     for (let i = 0; i < wallCount; i++) {
@@ -4047,11 +4323,9 @@ varying vec4 vBlend;`)
       vertexColors: true, color: 0xd2d6da, roughness: 0.8, metalness: 0.85, envMapIntensity: 1.2,
     }));
     const bannerW = span - 5, bannerH = 2.1;
-    const bannerMat = assets.material('env/gantryBanner', () => new THREE.MeshStandardMaterial({
-      map: boardTexture('env/boardGantry', { panels: 8, aspect: (bannerW / 8) / bannerH, seed: 88, height: 160 }),
-      roughness: 0.5, metalness: 0.02,
-      side: THREE.DoubleSide, envMapIntensity: 0.9,
-    }));
+    const bannerMat = boardMaterial('env/gantryBanner', 'env/boardGantry',
+      { panels: 8, aspect: (bannerW / 8) / bannerH, seed: 88, height: 176 },
+      { roughness: 0.5, side: THREE.DoubleSide, envMapIntensity: 0.9 });
     const bannerGeo = new THREE.PlaneGeometry(bannerW, bannerH);
 
     const place = (s) => {

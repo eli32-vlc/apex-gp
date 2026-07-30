@@ -148,9 +148,19 @@ function carbonWeaveMaps() {
         // well under a pixel each, and a lobe that tight turns golden-hour sun into
         // a shimmering tan basketwork — an undersampled specular, not a weave.
         // 0.26 keeps the shade/highlight swing and stops the aliasing.
+        //
+        // ROUND 4 adds the low-frequency term the review asked for. The weave
+        // was still reading BIMODAL — near-black in shade, one flat value when
+        // lit — because both the albedo and the roughness were periodic at the
+        // 5 mm tow pitch and nothing else. Two tows away is the same surface, so
+        // a whole panel switches between two states together as the view moves.
+        // `sheenBreak` is a 0.15 m feature (freq 1.7 against a 0.25 m tile), i.e.
+        // the scale of a real lay-up's resin richness and autoclave bag print,
+        // and it makes the sheen TRAVEL across a panel instead of flicking.
         const edge = 1 - bulge;
+        const sheenBreak = (fbm(u, v, { freq: 1.7, octaves: 2, seed: 401 }) - 0.5) * 0.13;
         orm[i] = clamp(0.42 + bulge * 0.58, 0, 1) * 255;
-        orm[i + 1] = clamp(0.26 + edge * 0.36 - fil * 0.06 + grain * 0.05, 0.12, 0.85) * 255;
+        orm[i + 1] = clamp(0.28 + edge * 0.34 - fil * 0.06 + grain * 0.05 + sheenBreak, 0.12, 0.85) * 255;
         orm[i + 2] = clamp(0.10 + bulge * 0.16, 0, 1) * 255;
         orm[i + 3] = 255;
 
@@ -317,11 +327,169 @@ function brushDirectionMap() {
 // hands the coat most of the sky. Cutting the DIFFUSE term would have crushed
 // the shadow side; cutting the SPECULAR term alone gives the paint its colour
 // back and leaves the ambient fill intact.
-const ENV_PARS = THREE.ShaderChunk.envmap_physical_pars_fragment
+//
+// ---------------------------------------------------------------------------
+// THE PROBE HAS NO GROUND, WHICH IS WHY NOTHING ON THIS CAR REFLECTS ANYTHING
+// ---------------------------------------------------------------------------
+//
+// `render/lighting.js` builds the PMREM with `envScene = { sky.envMesh }` and
+// nothing else. `sky.envMesh` is a SPHERE, so the lower hemisphere of the probe
+// is not the ground — it is the sky, mirrored. Measured off the live `tv` frame
+// by rendering the PMREM to a lat-long strip (linear radiance, one row per 11
+// degrees of elevation):
+//
+//     +87  0.774    +42  0.193     -3  0.205    -48  0.370
+//     +76  0.650    +31  0.152    -14  0.087    -59  0.338
+//     +65  0.433    +20  0.222    -25  0.139    -70  0.535
+//     +53  0.331     +8  0.215    -37  0.136    -82  0.888
+//
+// The brightest cell in the entire probe is 82 degrees BELOW the horizon. A
+// sidepod is a convex mirror: as its normal rotates through ~120 degrees across
+// the flank the reflection vector sweeps most of the sphere, and if every
+// direction returns the same 0.2-0.8 there is no image in it — just a flat
+// sheen that adds to the diffuse and reads as more diffuse. That is the whole
+// defect. It is not a missing binding (scene.environment is live, 768x1024, and
+// the gain uniform below demonstrably reaches it), it is not envMapIntensity,
+// and it is not roughness: `livery.js` already floors the coat at 0.030, which
+// is a genuine mirror. There was simply nothing to see.
+//
+// The same fact explains the pale block under the nose that has been logged
+// twice: the two `carbonMatte` plates at the nose/wing joint face DOWN-forward,
+// so they reflect the brightest part of the probe. Setting `envGain.y = 0` on
+// carbonMatte alone makes the block vanish (measured on `front`), which is what
+// identified it — it was never an untextured material, it was a mirror pointed
+// at a fake sky.
+//
+// FIX, and why it lives here. Adding a ground plane and the trackside band to
+// `Lighting.envScene` is the physical fix and it is one line, but it is in a
+// file I do not own. What I can do is composite the ground into the probe at
+// the point of use: `getIBLRadiance` already has the reflection vector in WORLD
+// space (`transformDirectionByInverseViewMatrix`), so everything needed to draw
+// a horizon is in hand. Below the horizon the sky sample is replaced by tarmac
+// radiance, with a narrow brighter band right under the line for barriers,
+// hoardings and grandstands. The transition half-width scales with the lobe's
+// own roughness, so the clearcoat gets a hard line and a satin surface gets a
+// gradient — which is exactly the difference between a lacquered flank and a
+// matte one.
+//
+// The ground's BRIGHTNESS is taken from the probe itself (the fully-blurred mip
+// in the +Y direction, i.e. the sky's own average radiance) rather than from a
+// constant, so it tracks time of day, cloud cover and weather with no CPU hook
+// and nothing to keep in sync. One extra `textureCubeUV` fetch per IBL radiance
+// evaluation; the top mip is 1x1-ish and always in cache.
+//
+// `getIBLAnisotropyRadiance` calls `getIBLRadiance`, so the weave gets the
+// horizon for free.
+//
+// NOT applied to `getIBLIrradiance`. That term is the ambient fill, it is
+// cosine-weighted over a hemisphere and mostly upward, and cutting the bounce
+// off downward-facing normals is what crushes the shadow side of `wheel`. The
+// image lives in the SPECULAR; leave the fill alone.
+
+/**
+ * The synthetic lower hemisphere, as fractions of the sky's own average
+ * radiance (so all four numbers are exposure-, weather- and time-of-day-free).
+ *   rgb  tarmac reflectance. Dry asphalt is ~7% and slightly warm; 13% here
+ *        because the probe average is a hemisphere mean and the road the car
+ *        actually sits on is the SUNLIT part of it.
+ *   a    the trackside band: Armco, hoardings, marshal posts and the lower
+ *        grandstand. Roughly half the radiance of the horizon sky behind them.
+ */
+const ENV_GROUND = { value: new THREE.Vector4(0.130, 0.124, 0.118, 0.40) };
+
+/**
+ * Probe contrast: [pedestal as a fraction of the sky average, gain, knee].
+ *
+ * A GAIN ON ITS OWN DOES NOT BUY BANDING — measured, and this is the single most
+ * useful number in the file. Sweeping `PAINT_ENV[1]` at 0.42 / 1.00 / 1.60 /
+ * 2.40 on `tv` and reading a 20-row luminance profile down the sidepod flank:
+ *
+ *     row (px)   35 (shoulder)   45 (flank)   peak:trough   flank saturation
+ *     0.42            122            69           1.77            0.34
+ *     1.00            165            93           1.77            0.27
+ *     1.60            189           108           1.75            0.24
+ *     2.40            207           119           1.74            0.21
+ *
+ * The ratio never moves. Multiplying the probe multiplies the band AND the
+ * pedestal under it, so all a gain does is add grey and wash the livery out —
+ * which is exactly what the `front` capture showed (a pink-silver nose from
+ * ~0.7 upward, the failure this file already logged once).
+ *
+ * The reason is in the probe. Measured elevations 20-53 deg all sit inside
+ * 0.15..0.33 linear, and a vertical flank viewed from a broadcast tower
+ * reflects precisely that band — the flattest 1.3:1 slice of the whole sphere.
+ * There is no image in it to amplify.
+ *
+ * So: expand the sky about its own mean instead of scaling it. Subtract a
+ * pedestal, apply a modest gain, and the dull mid-sky a nose-on view samples
+ * gets DARKER while the high sky a shoulder samples gets brighter — structure
+ * without a wash.
+ *
+ * THIS IS NOT A SECOND EXPOSURE PATH. It is a bounded remap of one texture
+ * fetch, its slope is 1.6, and anything already above the knee (sunlit cumulus
+ * at ~1.35, the sun disc at ~19) passes through IDENTICALLY, so the brightest
+ * thing the car can reflect is unchanged and bloom sees exactly what it saw
+ * before. Re-captured `chase` after this landed; no blowout.
+ */
+const ENV_SKY_CURVE = { value: new THREE.Vector3(0.45, 1.60, 0.90) };
+
+const APEX_ENV_GROUND = /* glsl */`
+uniform vec2 apexEnvGain;
+uniform vec4 apexGround;
+uniform vec3 apexSkyCurve;
+
+vec3 apexSkyContrast( const in vec3 rad, const in vec3 avg ) {
+  vec3 e = max( vec3( 0.0 ), ( rad - avg * apexSkyCurve.x ) * apexSkyCurve.y );
+  float k = smoothstep( apexSkyCurve.z, apexSkyCurve.z * 2.5, dot( rad, vec3( 0.2126, 0.7152, 0.0722 ) ) );
+  return mix( e, rad, k );
+}
+
+vec3 apexGroundProbe( const in vec3 rawSky, const in vec3 skyAvg, const in vec3 dir, const in float rough ) {
+  vec3 skyRad = apexSkyContrast( rawSky, skyAvg );
+  // A polished coat resolves a LINE; a satin surface resolves a gradient. The
+  // square keeps the clearcoat (rough ~0.03) at well under a degree of arc while
+  // matte carbon (~0.45) softens across a quarter of the hemisphere.
+  float soft = 0.014 + rough * rough * 1.35;
+
+  // 1. Below the horizon: tarmac. Dark, slightly warm, and lit by the same sky
+  //    the probe already measured, so it needs no CPU-side upkeep.
+  float below = smoothstep( -soft, soft, -dir.y );
+  vec3 env = mix( skyRad, skyAvg * apexGround.rgb, below );
+
+  // 2. ACROSS the horizon: the trackside furniture. This band is the reason the
+  //    number is not simply "sky above, road below". Armco is ~1 m and the
+  //    hoardings ~2 m, so from a car's own eye level they cover the first few
+  //    degrees ABOVE the horizon as well as hiding the road immediately behind
+  //    them — and they are dark. Without it, every near-grazing reflection on
+  //    the car returns bright horizon sky, and since Schlick hands a clearcoat
+  //    almost all of the environment at grazing incidence, a nose cone seen
+  //    head-on turns into the silver-pink smear this file has fought twice. The
+  //    band widens with the lobe so a rough surface averages across it.
+  float band = exp2( -pow2( ( dir.y - 0.015 ) / max( 0.075, soft ) ) );
+#ifdef APEX_ENV_DEBUG
+  // ?envdbg=1 — false-colour what each pixel's reflection actually SEES.
+  // RED = tarmac, GREEN = the trackside band, BLUE = open sky. Use it before
+  // believing anything about this function: "the nose is too bright" looks
+  // identical whether the nose is mirroring the sky, the horizon or the sun.
+  return vec3( below, band * 0.72, max( 0.0, 1.0 - below - band * 0.72 ) ) * 0.5;
+#endif
+  return mix( env, skyAvg * apexGround.a, band * 0.72 );
+}
+`;
+
+/** `?envdbg=1` paints the reflection classification. See `apexGroundProbe`. */
+const ENV_DEBUG = (() => {
+  if (typeof location === 'undefined') return 0;
+  const v = new URLSearchParams(location.search).get('envdbg');
+  return v ? parseInt(v, 10) : 0;
+})();
+
+const ENV_PARS = APEX_ENV_GROUND + THREE.ShaderChunk.envmap_physical_pars_fragment
   .replace('return PI * envMapColor.rgb * envMapIntensity;',
     'return PI * envMapColor.rgb * envMapIntensity * apexEnvGain.x;')
   .replace('return envMapColor.rgb * envMapIntensity;',
-    'return envMapColor.rgb * envMapIntensity * apexEnvGain.y;');
+    'vec3 apexSkyAvg = textureCubeUV( envMap, vec3( 0.0, 1.0, 0.0 ), 1.0 ).rgb * envMapIntensity;\n'
+    + '\t\t\treturn apexGroundProbe( envMapColor.rgb * envMapIntensity, apexSkyAvg, reflectVec, roughness ) * apexEnvGain.y;');
 
 /**
  * Give `mat` a real, live environment response.
@@ -341,10 +509,16 @@ function envResponse(mat, diffuse, specular) {
   mat.userData.envGain = gain;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.apexEnvGain = { value: gain };
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <envmap_physical_pars_fragment>',
-      `uniform vec2 apexEnvGain;\n${ENV_PARS}`,
-    );
+    // ONE shared uniform object for every patched material on all twenty cars,
+    // the same trick `lighting.js` uses for the cascade breaks: retuning the
+    // horizon is a single write.
+    shader.uniforms.apexGround = ENV_GROUND;
+    shader.uniforms.apexSkyCurve = ENV_SKY_CURVE;
+    shader.fragmentShader = (ENV_DEBUG ? '#define APEX_ENV_DEBUG\n' : '')
+      + shader.fragmentShader.replace(
+        '#include <envmap_physical_pars_fragment>',
+        ENV_PARS,
+      );
   };
   mat.customProgramCacheKey = () => 'apexEnvGain';
   // Other modules legitimately clone these (`wheels.js` derives the aero-cover
@@ -379,8 +553,18 @@ function envResponse(mat, diffuse, specular) {
  * number — 0.72 ambient still had it, 0.40 reflection did not — so the ambient
  * stays high enough to keep the shadow side of `wheel` off the floor and the
  * reflection takes the cut.
+ *
+ * ROUND 4. 0.42 was the right answer against an UNGROUNDED probe and the wrong
+ * one now. Two things changed under it: the lower hemisphere is no longer a
+ * mirrored sky (so the grazing directions a nose-on view samples are trackside
+ * and tarmac, not the brightest cell in the sphere), and the sky is expanded
+ * about its own mean (so the dull 20-50 degree band a nose-on view samples came
+ * DOWN while the high sky a shoulder samples went up). Re-swept on the live
+ * frame at 0.42 / 0.75 / 1.05 with both in place: 0.42 now under-reads, 1.05
+ * puts the pink back on the tub, 0.75 is where the sidepod carries a legible
+ * sky band and `front` still photographs as a black-and-red F1 nose.
  */
-const PAINT_ENV = [0.94, 0.42];
+const PAINT_ENV = [0.94, 0.75];
 
 /**
  * @param {object} team          entry from car/livery.js TEAMS
@@ -420,10 +604,16 @@ export function createCarMaterials(team, liveryMap) {
     // Raised from 0.85/0.55: the albedo is now near-uniform, so the anisotropic
     // streak along the tows is what has to carry the weave. Matte stops at 0.65
     // rather than the reviewed 0.75 — see the roughness note in carbonWeaveMaps.
-    anisotropy: gloss ? 0.95 : 0.65,
+    anisotropy: gloss ? 0.95 : 0.82,
     anisotropyMap: maps.anisotropyMap,
-    clearcoat: gloss ? 1.0 : 0.35,
-    clearcoatRoughness: gloss ? 0.055 : 0.32,
+    // Matte carbon's coat goes 0.35 -> 0.55 at 0.32 -> 0.20 roughness. This is
+    // the "lost trailing-edge highlight": an aero element's edge is a 2 mm
+    // radius seen at 80-plus degrees of incidence, where a coat's Schlick term
+    // is near unity — so the crisp bright line r2 had along every element edge
+    // is a CLEARCOAT product, and thinning the coat to 0.35 is what erased it.
+    // Bumping the base lobe instead would have lit the whole panel.
+    clearcoat: gloss ? 1.0 : 0.55,
+    clearcoatRoughness: gloss ? 0.055 : 0.20,
     clearcoatNormalMap: flakeMetric,
     clearcoatNormalScale: new THREE.Vector2(0.10, 0.10),
     specularIntensity: 1.0,
@@ -437,8 +627,24 @@ export function createCarMaterials(team, liveryMap) {
   // satin coat is darker than that and gets its read from the anisotropic streak,
   // not from ambient.
   const carbon = envResponse(makeCarbon(wingWeave, true), 1.0, 1.15);
-  const carbonMatte = envResponse(makeCarbon(floorWeave, false), 0.92, 0.80);
-  carbonMatte.color = new THREE.Color(0xdad8d6);
+  const carbonMatte = envResponse(makeCarbon(floorWeave, false), 1.00, 0.85);
+  // The light-grey block dead-centre in `front`, logged in round 2 and round 3
+  // and blamed both times on a missing texture. It is the FLOOR — raycast at
+  // (770, 522) hits car-local (0.16, 0.03, -0.25) with normal (0, 1, 0), i.e.
+  // the plank, seen through the gap under the nose — and it is textured. It was
+  // a pale mirror pointed straight up at a probe whose lower hemisphere WAS the
+  // sky, at `envGain.y` 0.80. Setting that gain to 0 alone made the block vanish
+  // on the live frame, which is what identified it.
+  //
+  // Grounding the probe does most of the work; the rest is here. Both numbers
+  // were swept together on `beauty` (front-wing legibility) and `front` (the
+  // block), because a horizontal carbon panel is the same shading problem in
+  // both: albedo 0.42/0.63/0.79 linear moved the wing barely at all — this
+  // bucket is almost entirely specular-lit at golden hour — while the reflection
+  // gain moved both hard. 0.85 is where the wing elements get their form and
+  // their trailing-edge line back and the block still measures 44 against the
+  // 120 that was logged.
+  carbonMatte.color = new THREE.Color(0xcfcdcb);
 
   // --- painted bodywork ----------------------------------------------------
   //
@@ -705,9 +911,9 @@ export function createCarMaterials(team, liveryMap) {
       paintSecondary.userData.envGain.copy(paint.userData.envGain);
       carbon.clearcoatRoughness = lerp(baseRough.carbonCC, 0.02, x);
       carbon.userData.envGain.set(1.0, lerp(1.15, 1.85, x));
-      carbonMatte.clearcoat = lerp(0.35, 0.95, x);
-      carbonMatte.clearcoatRoughness = lerp(0.32, 0.06, x);
-      carbonMatte.userData.envGain.set(0.92, lerp(0.80, 1.50, x));
+      carbonMatte.clearcoat = lerp(0.55, 0.95, x);
+      carbonMatte.clearcoatRoughness = lerp(0.20, 0.06, x);
+      carbonMatte.userData.envGain.set(1.00, lerp(0.85, 1.45, x));
       tyre.roughness = lerp(baseRough.tyre, 0.42, x);
       tyre.userData.envGain.set(0.60, lerp(0.45, 1.60, x));
       metal.userData.envGain.set(1.0, lerp(1.50, 1.90, x));

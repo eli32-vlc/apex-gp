@@ -456,18 +456,18 @@ export class CameraRig {
      * a hard constraint and the horizon a soft target.
      */
     this.chase = {
-      back: 7.30, backSpeed: 1.30,        // metres behind the car, + at speed
-      height: 1.42, heightSpeed: 0.26,    // metres above the road behind the car
-      fov: 36.5, fovSpeed: 4.5,           // vertical degrees; 41 flat out
+      back: 6.05, backSpeed: 1.20,        // metres behind the car, + at speed
+      height: 0.88, heightSpeed: 0.24,    // metres above the road behind the car
+      fov: 33.5, fovSpeed: 4.0,           // vertical degrees; 37.5 flat out
       lookAhead: 0.13, lookAheadSpeed: 0.11,   // YAW ONLY (see solver)
       swing: 0.145,                       // rad of follow-yaw lag allowed
       outside: 0.90,                      // metres of outside-of-corner offset
       rollPerG: 0.0155,
       // Vertical framing, all as fractions of FRAME HEIGHT measured from the top.
-      horizon: 0.42,                      // where the true horizon wants to sit
-      floorFrac: 0.94,                    // the car's ground line may go no lower
+      horizon: 0.325,                     // where the true horizon wants to sit
+      floorFrac: 0.96,                    // the car's ground line may go no lower
       ceilFrac: 0.30,                     // the airbox crown may go no higher
-      floorZ: 2.45,                       // car-local +Z of the ground reference
+      floorZ: 2.10,                       // car-local +Z of the ground reference
       ceilY: 1.02,                        // car-local height of the crown
       maxPitch: 0.26,                     // rad, hard clamp either way
     };

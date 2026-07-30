@@ -996,7 +996,9 @@ export class RaceSession {
       this._respaceForCapture(shot);
       // Lap 3 is the lap DRS is enabled — a real race-control call, and what
       // fills the HUD's one contextual slot in the showcase frame.
-      this._say('DRS ENABLED', 'ALL CARS');
+      // No sub-line: 'ALL CARS' was filler, and the HUD's one contextual chip
+      // reads better as a single call than as a call plus a padded qualifier.
+      this._say('DRS ENABLED', '');
     }
     // The harness drops the field mid-circuit with no history: rebuild one.
     // Order matters — `seedReferenceTimes` seeds each driver's pace from where
@@ -2479,9 +2481,25 @@ export class RaceSession {
       lastLapText: formatLapTime(st.lastLap),
       bestLapText: formatLapTime(st.bestLap),
       sectorStatus: st.shownStatus,
-      // Sectors banked on this lap; the ones still to come are held from the
-      // previous lap in `prevSectorTimes`, exactly as a timing screen does.
+      // ONE LAP RECORD. The sector strip used to mix this lap's banked splits
+      // with the previous lap's held ones, which put three numbers side by side
+      // that summed to a lap time printed nowhere on the HUD — the arithmetic
+      // did not close and that is exactly the tell that makes a timing graphic
+      // read as generated. Everything below now belongs to the LAP IN PROGRESS:
+      // `sectorTimes[i]` for the splits already banked, `sectorLive` for the one
+      // being driven, zero for the ones still to come. Banked + live is the
+      // current lap time to the millisecond, so the strip and `currentLapText`
+      // agree on screen.
       sectorTimes: st.shownSectors,
+      sectorIndex: sector,
+      // NOT `sectorStart > 0`: a staged capture rebases the whole timing trace
+      // off `this.time`, which is near zero on the frame a shot is armed, so
+      // every lap and sector start is legitimately NEGATIVE. Gate on the timer
+      // being armed and on the elapsed value being a plausible sector instead.
+      sectorLive: running && st.timingArmed && this.time - st.sectorStart > 0
+        && this.time - st.sectorStart < 400 ? this.time - st.sectorStart : 0,
+      // Kept for anything that still wants the carry-forward (the front end);
+      // the HUD no longer draws it.
       prevSectorTimes: st.heldSectors,
       // Laps still to be completed INCLUDING the one in progress. One
       // definition, published once, so nothing can disagree with `lap/totalLaps`.

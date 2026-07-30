@@ -109,6 +109,66 @@ function worleyPlan(cells, seed) {
   return pts;
 }
 
+// ---------------------------------------------------------------------------
+// Chip fields — Worley with a per-cell RADIUS and TONE
+// ---------------------------------------------------------------------------
+//
+// A plain Worley grid has one feature point per cell and therefore a hard
+// spectral spike at the cell frequency. Minify that spike — which is exactly
+// what a mip chain does to a 13 mm aggregate seen from a TV tower — and it
+// beats against the texel grid into a REGULAR DIAMOND CROSSHATCH. That weave
+// was the road surface's worst artifact.
+//
+// Two things fix it at the source: give every cell its own radius so the chip
+// pitch is a distribution rather than a frequency, and give every cell its own
+// albedo so the surface still carries contrast after the relief has mipped
+// away. Real surface course is a graded mix of light quartzite and dark basalt;
+// that salt-and-pepper is most of what you actually see from three metres.
+//
+// Layout is stride 4: jitterX, jitterY, tone, 1/radius^2 (in cell units).
+
+const _chipPlan = new Map();
+function chipPlan(cells, seed) {
+  const k = cells * 1000003 + seed * 7919;
+  let p = _chipPlan.get(k);
+  if (!p) {
+    const r = makeRng((seed ^ 0x9e3779b9) >>> 0);
+    p = new Float32Array(cells * cells * 4);
+    for (let i = 0; i < p.length; i += 4) {
+      p[i] = r(); p[i + 1] = r(); p[i + 2] = r();
+      // Grading curve: mostly small chips, a long tail of big ones (0.55..1.65
+      // cells). `r()*r()` is the cheapest thing shaped like a sieve curve.
+      const rad = 0.55 + 1.10 * r() * r();
+      p[i + 3] = 1 / (rad * rad);
+    }
+    _chipPlan.set(k, p);
+  }
+  return p;
+}
+
+/** `out[0]` = normalised distance to the nearest chip, `out[1]` = its tone. */
+function chipAt(pts, cells, x, y, out) {
+  const cx = Math.floor(x * cells), cy = Math.floor(y * cells);
+  let best = 1e9, bi = 2;
+  for (let dy = -1; dy <= 1; dy++) {
+    const gy = ((cy + dy) % cells + cells) % cells;
+    const row = gy * cells;
+    for (let dx = -1; dx <= 1; dx++) {
+      const gx = ((cx + dx) % cells + cells) % cells;
+      const i = (row + gx) * 4;
+      const px = (cx + dx + pts[i]) / cells - x;
+      const py = (cy + dy + pts[i + 1]) / cells - y;
+      const d = (px * px + py * py) * pts[i + 3];
+      if (d < best) { best = d; bi = i + 2; }
+    }
+  }
+  out[0] = Math.min(1, Math.sqrt(best) * cells);
+  out[1] = pts[bi];
+}
+
+const _chipA = new Float32Array(2);
+const _chipB = new Float32Array(2);
+
 function worleyAt(pts, cells, x, y) {
   const cx = Math.floor(x * cells), cy = Math.floor(y * cells);
   let best = 1e9;

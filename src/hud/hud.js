@@ -103,6 +103,7 @@ const LAYOUT = {
   cut: 10,
   towerW: 264,
   towerHead: 26,
+  towerCol: 15,              // the POS / DRIVER / INTERVAL column header
   towerRow: 21,
   towerRows: 5,              // window of rows around the player (+ the leader)
   timingW: 252,
@@ -111,7 +112,7 @@ const LAYOUT = {
   barH: 88,
   mini: 168,
   tyreW: 188,
-  tyreH: 124,
+  tyreH: 114,
 };
 
 const COMPOUNDS = {
@@ -123,9 +124,6 @@ const COMPOUNDS = {
 };
 const COMPOUND_CYCLE = ['soft', 'medium', 'hard', 'medium', 'soft', 'hard'];
 const CORNERS = ['FL', 'FR', 'RL', 'RR'];
-
-/** Slick operating window, deg C. Drawn as a bracket on the tyre ramp legend. */
-const TYRE_WINDOW = [90, 110];
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -286,10 +284,14 @@ export class HUD {
     c.save();
     c.globalAlpha = alpha;
     this._shape(x, y, w, h, cut);
-    const g = c.createLinearGradient(0, y, 0, y + h);
-    g.addColorStop(0, o.top ?? 'rgba(16,21,30,0.62)');
-    g.addColorStop(1, o.bottom ?? 'rgba(5,8,13,0.78)');
-    c.fillStyle = g;
+    if (o.flat) {
+      c.fillStyle = o.fill ?? 'rgba(16,20,26,0.85)';
+    } else {
+      const g = c.createLinearGradient(0, y, 0, y + h);
+      g.addColorStop(0, o.top ?? 'rgba(16,21,30,0.62)');
+      g.addColorStop(1, o.bottom ?? 'rgba(5,8,13,0.78)');
+      c.fillStyle = g;
+    }
     // The cast shadow is what stops the overlay looking pasted on. Kept tight:
     // a wide blur is invisible ink that still counts as screen coverage.
     c.shadowColor = 'rgba(0,0,0,0.55)';
@@ -299,15 +301,21 @@ export class HUD {
     c.shadowColor = 'transparent';
     c.shadowBlur = 0;
     c.shadowOffsetY = 0;
-    // Inner top highlight: a 1px lift that reads as a bevelled edge.
+    // Inner top highlight: a 1px lift that reads as a bevelled edge. A `flat`
+    // panel skips it AND the gradient — a bevel plus a light-to-dark wash is the
+    // one treatment this HUD does not otherwise use anywhere, so a panel wearing
+    // it reads as a button from a different game.
     c.save();
     this._shape(x, y, w, h, cut);
     c.clip();
-    c.fillStyle = 'rgba(255,255,255,0.10)';
-    c.fillRect(x, y, w, this._dev(1));
+    if (!o.flat) {
+      c.fillStyle = 'rgba(255,255,255,0.10)';
+      c.fillRect(x, y, w, this._dev(1));
+    }
     if (o.accent) {
       c.fillStyle = o.accent;
-      c.fillRect(x, y, w, o.accentH ?? 2);
+      if (o.accentSide === 'left') c.fillRect(x, y, o.accentH ?? 3, h);
+      else c.fillRect(x, y, w, o.accentH ?? 2);
     }
     c.restore();
     c.strokeStyle = o.edge ?? C.edge;
@@ -409,10 +417,11 @@ export class HUD {
       rows = standings.slice(a, a + win);
       if (a > 0) { rows = [standings[0], ...rows]; split = a > 1 ? 0 : -1; }
     }
+    const colH = LAYOUT.towerCol;
     const bodyH = rows.length * rowH + 5;
     const cut = { br: LAYOUT.cut };
 
-    this._panel('tower', x, y, w, headH + bodyH, { cut, top: 'rgba(15,20,28,0.60)', bottom: 'rgba(5,8,13,0.78)' });
+    this._panel('tower', x, y, w, headH + colH + bodyH, { cut, top: 'rgba(15,20,28,0.60)', bottom: 'rgba(5,8,13,0.78)' });
 
     // Header — the lap counter lives HERE and nowhere else on the HUD.
     c.save();
@@ -440,11 +449,28 @@ export class HUD {
     cursor -= this._measure(lapStr, { size: 19, weight: 700, font: F_NUM }) + LAYOUT.U * 0.5;
     this._label('LAP', cursor, y + headH / 2, { align: 'right', colour: 'rgba(255,255,255,0.62)' });
 
+    // Column header. The right-hand number is the INTERVAL to the car in front,
+    // not the gap to the leader — unlabelled it reads as a gap column, and a
+    // gap column that is not monotonic is impossible, which is what made the
+    // tower look invented. One 11 px word removes the ambiguity for good.
+    c.fillStyle = 'rgba(255,255,255,0.045)';
+    c.fillRect(x + 1, y + headH, w - 2, colH);
+    this._hair(x + 1, y + headH + colH - this._dev(1), w - 2, this._dev(1), 'rgba(255,255,255,0.10)');
+    this._text('POS', x + 30, y + headH + colH / 2, {
+      size: 11, weight: 700, align: 'right', spacing: 0.6, colour: C.faint,
+    });
+    this._text('DRIVER', x + 48, y + headH + colH / 2, {
+      size: 11, weight: 700, spacing: 0.6, colour: C.faint,
+    });
+    this._text('INTERVAL', x + w - 10, y + headH + colH / 2, {
+      size: 11, weight: 700, align: 'right', spacing: 0.6, colour: C.faint,
+    });
+
     c.save();
-    this._shape(x, y + headH, w, bodyH, { br: LAYOUT.cut });
+    this._shape(x, y + headH + colH, w, bodyH, { br: LAYOUT.cut });
     c.clip();
 
-    const top = y + headH + 3;
+    const top = y + headH + colH + 3;
     const gapNums = rows.map((s) => (typeof s.gap === 'number' ? s.gap : parseGap(s.gapText)));
 
     // Row animation: rows chase their slot, and flash on a place change.
@@ -479,13 +505,13 @@ export class HUD {
     // A non-contiguous window gets an explicit break, so P1 over P6 never reads
     // as "the leader is one place ahead of me".
     if (split >= 0) {
-      const by = top + rowH - 1;
+      const by = top + rowH - 1.5;
       c.fillStyle = 'rgba(255,255,255,0.16)';
       for (let dx = 6; dx < w - 6; dx += 6) c.fillRect(x + dx, this._snap(by), 3, this._dev(1));
     }
     c.restore();
 
-    return headH + bodyH;
+    return headH + colH + bodyH;
   }
 
   _towerRow(x, { e, r, i, gap, prev }, w, rowH, playerIndex) {
@@ -821,23 +847,44 @@ export class HUD {
       baseline: 'alphabetic', shadow: 'rgba(0,0,0,0.5)',
     });
 
-    // Sector strip. Splits banked this lap read in their colour; the previous
-    // lap's carry forward at 45% white until this lap overwrites them.
+    // ── sector strip ────────────────────────────────────────────────────────
+    // ONE LAP RECORD, and it is the lap in progress. Splits already banked read
+    // in their status colour; the sector being driven runs live in white; the
+    // ones still to come are dashes. That is the only arrangement in which the
+    // three cells add up to the big numeral directly above them — mixing in the
+    // previous lap's splits (which is what used to happen) put three numbers on
+    // screen whose sum matched neither LAST nor BEST.
+    //
+    // Every cell that HAS a time gets a bar, filled against the longest sector
+    // of the lap, so a bar length is a real comparison between sectors rather
+    // than a binary "banked / not banked" that reads as broken rendering.
     const st = race.sectorStatus ?? ['', '', ''];
     const times = race.sectorTimes;
-    const prevTimes = race.prevSectorTimes;
+    const liveIdx = race.sectorIndex ?? -1;
+    const liveT = race.sectorLive ?? 0;
+    const val = (i) => (i === liveIdx && liveT > 0.05 ? liveT
+      : isFinite(times?.[i]) && times[i] > 0 ? times[i] : 0);
+    // The reference is the longest BANKED split, so the bars already on screen
+    // hold still while the live one grows past them (and clamps full).
+    let ref = 0;
+    for (let i = 0; i < 3; i++) if (isFinite(times?.[i]) && times[i] > 0) ref = Math.max(ref, times[i]);
+    if (ref <= 0) ref = liveIdx >= 0 ? val(liveIdx) : 0;
     const cell = (w - 24 - U) / 3;
     for (let i = 0; i < 3; i++) {
       const sx = x + 12 + i * (cell + U / 2);
-      const live = isFinite(times?.[i]) && times[i] > 0;
-      const old = !live && isFinite(prevTimes?.[i]) && prevTimes[i] > 0;
-      const col = live ? sectorColour(st[i]) : old ? 'rgba(255,255,255,0.45)' : C.faint;
-      this._text(live ? times[i].toFixed(3) : old ? prevTimes[i].toFixed(3) : '--.---',
-        sx + cell / 2, y + 66, {
-          size: 14, weight: 700, align: 'center', font: F_NUM, baseline: 'alphabetic', colour: col,
-        });
-      c.fillStyle = live ? sectorColour(st[i]) : old ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.10)';
+      const banked = isFinite(times?.[i]) && times[i] > 0;
+      const running = !banked && i === liveIdx && liveT > 0.05;
+      const t = val(i);
+      const col = banked ? sectorColour(st[i]) : running ? 'rgba(255,255,255,0.82)' : C.faint;
+      this._text(t > 0 ? t.toFixed(3) : '--.---', sx + cell / 2, y + 66, {
+        size: 14, weight: 700, align: 'center', font: F_NUM, baseline: 'alphabetic', colour: col,
+      });
+      c.fillStyle = 'rgba(255,255,255,0.10)';
       c.fillRect(sx, y + 71, cell, 4);
+      if (t > 0 && ref > 0) {
+        c.fillStyle = banked ? sectorColour(st[i]) : 'rgba(255,255,255,0.45)';
+        c.fillRect(sx, y + 71, cell * clamp(t / ref, 0.02, 1), 4);
+      }
     }
 
     this._hair(x + 12, y + 86, w - 24, this._dev(1));
@@ -892,12 +939,23 @@ export class HUD {
   // ── tyres ─────────────────────────────────────────────────────────────────
 
   /**
-   * Four corners, three bands each. The physics publishes ONE surface
-   * temperature per tyre, so the bands are an inference, not a lie: the shoulder
-   * loaded by the current corner runs hotter than the inner one, fronts pick up
-   * brake heat and rears traction heat, and the numeral is the CORE temperature
-   * (which is what a pit wall quotes, and what stays inside the 90-110 window on
-   * a straight while the surface cools into the airstream).
+   * Four corners. ONE tyre silhouette each — a rounded slab seen head-on, the
+   * way a tyre actually presents itself — carrying ONE temperature fill, with
+   * the wear ring stroked around its outside and the numeral set in white on the
+   * dark panel beside it.
+   *
+   * WHY IT IS NOT THREE BANDS ANY MORE. The three-band version had a 1 px seam
+   * through the middle of every corner, so a tyre read as three swatches; the
+   * digits sat in dark ink on saturated green, straddling a seam; and 4 x 74 x 32
+   * px of the most chromatic pixels in the frame made tyre temperature — the
+   * least important number on the HUD — out-shout the speed, the gear and DRS.
+   * The fill area is now ~1/6th of that and the ramp is desaturated 40 %
+   * (`TEMP_STOPS`), so it reads as a status colour rather than a highlight, and
+   * the inference the bands used to carry (camber, shoulder loading) is folded
+   * into the single surface temperature the fill shows.
+   *
+   * The numeral is the CORE temperature — what a pit wall quotes, and what stays
+   * inside the 90-110 window on a straight while the surface cools into the air.
    */
   _tyres(x, y, tel, race) {
     const c = this.ctx;
@@ -914,78 +972,97 @@ export class HUD {
     });
 
     const wear = tel.tyreWear ?? this._estimateWear(tel);
-    const cw = 74, ch = 32, gx = 12, gy = LAYOUT.U;
-    const ox = x + (w - (cw * 2 + gx)) / 2;
-    const oy = y + 30;
+    const cw = (w - 24 - LAYOUT.U) / 2, ch = 38, gy = 2;
+    const ox = x + 12;
+    const oy = y + 28;
 
     // Steering tells us which shoulder the corner is loading (positive steer =
-    // right, so a right-hander loads the car's LEFT shoulders).
+    // right, so a right-hander loads the car's LEFT shoulders); it biases the
+    // surface temperature of the corner that is doing the work.
     const shoulder = -clamp((tel.steer ?? 0) * 2.4, -1, 1);
     const work = clamp(Math.abs(tel.gLat ?? 0) / 3.2, 0, 1);
 
     for (let i = 0; i < 4; i++) {
-      const tx = ox + (i % 2) * (cw + gx);
+      const tx = ox + (i % 2) * (cw + LAYOUT.U);
       const ty = oy + (i < 2 ? 0 : ch + gy);
       const core = tel.tyreCore?.[i] ?? tel.tyreTemp?.[i] ?? 92;
       const longHeat = i < 2 ? (tel.brake ?? 0) * 5 : (tel.throttle ?? 0) * 4;
       const load = clamp(tel.tyreLoad?.[i] ?? 1, 0, 2);
-
-      // Three bands, car-left to car-right, each with its own temperature.
-      // CAMBER is what makes the bands read on a straight. A slick runs static
-      // negative camber, so the inner shoulder is 8-10 C hotter than the outer
-      // all the time, not only mid-corner — without it `work` is 0 down a
-      // straight, all three bands land on one colour and the widget reads as a
-      // compression artefact. `inner` is which SIDE OF THE BLOCK faces the car's
-      // centreline: the right for the left-hand tyres, the left for the right.
-      const inner = i % 2 === 0 ? 1 : -1;
-      const bw = (cw - 2) / 3;
-      for (let b = 0; b < 3; b++) {
-        const across = b - 1;                        // -1 left, 0 mid, +1 right
-        const t = core + longHeat
-          + across * inner * 4.6                     // static camber
-          + (across === 0 ? 2.0 : 0)                 // the crown keeps its heat
-          + across * shoulder * work * 13            // the shoulder this corner loads
-          + (load - 1) * 4;
-        const g = c.createLinearGradient(0, ty, 0, ty + ch);
-        g.addColorStop(0, hexA(tyreTempColour(t), 0.95));
-        g.addColorStop(1, hexA(tyreTempColour(t), 0.62));
-        c.fillStyle = g;
-        c.fillRect(tx + 1 + b * bw, ty, bw - this._dev(1), ch);
-      }
-      c.strokeStyle = 'rgba(0,0,0,0.5)'; c.lineWidth = this._dev(1);
-      c.strokeRect(tx + 0.5, ty + 0.5, cw - 1, ch - 1);
-
-      // Numerals in ink ON the block — the grey-on-cyan version was invisible.
-      this._text(String(Math.round(core)), tx + cw - 6, ty + ch - 8, {
-        size: 20, weight: 700, align: 'right', font: F_NUM, baseline: 'alphabetic',
-        colour: 'rgba(11,26,34,0.94)',
-      });
-      this._text(CORNERS[i], tx + 5, ty + 11, {
-        size: 13, weight: 700, spacing: 0.4, colour: 'rgba(11,26,34,0.82)',
-      });
-
-      // Wear as a bottom-edge fill INSIDE the block: slate until it matters.
+      const side = i % 2 === 0 ? 1 : -1;             // which side loads first
+      const surf = core + longHeat + (load - 1) * 4 + side * shoulder * work * 9;
       const life = 1 - clamp(wear[i] ?? 0, 0, 1);
-      c.fillStyle = 'rgba(11,26,34,0.45)';
-      c.fillRect(tx + 1, ty + ch - 4, cw - 2, 3);
-      c.fillStyle = life < 0.2 ? C.red : life < 0.4 ? C.amber : hexA(C.slate, 0.85);
-      c.fillRect(tx + 1, ty + ch - 4, (cw - 2) * life, 3);
-    }
 
-    // Temperature ramp legend with a 1 px bracket on the operating window, so
-    // blue / green / red are anchored to something.
-    const lx = x + 12, lw = w - 24, ly = y + h - 14;
-    const g = c.createLinearGradient(lx, 0, lx + lw, 0);
-    for (let i = 0; i <= 8; i++) {
-      const t = lerp(52, 138, i / 8);
-      g.addColorStop(i / 8, tyreTempColour(t));
+      this._tyreGlyph(tx + 3, ty + 2, 21, ch - 6, tyreTempColour(surf), life);
+
+      this._text(CORNERS[i], tx + 34, ty + 10, {
+        size: 12, weight: 700, spacing: 0.7, colour: C.faint,
+      });
+      const temp = String(Math.round(core));
+      this._text(temp, tx + 34, ty + 33, {
+        size: 21, weight: 700, font: F_NUM, baseline: 'alphabetic', colour: C.text,
+      });
+      const degW = this._measure(temp, { size: 21, weight: 700, font: F_NUM });
+      this._text('°', tx + 35 + degW, ty + 33, {
+        size: 13, weight: 600, font: F_NUM, baseline: 'alphabetic', colour: C.faint,
+      });
     }
+  }
+
+  /**
+   * One tyre: a rounded slab of rubber with a temperature fill, and the wear
+   * ring stroked around its outside as a dashed perimeter (dash = life, gap =
+   * the rest, so the ring literally empties as the tyre wears out).
+   */
+  _tyreGlyph(x, y, w, h, tempCol, life) {
+    const c = this.ctx;
+    const r = 6;
+    const round = (rx, ry, rw, rh, rr) => {
+      const p = new Path2D();
+      p.moveTo(rx + rr, ry);
+      p.lineTo(rx + rw - rr, ry); p.arcTo(rx + rw, ry, rx + rw, ry + rr, rr);
+      p.lineTo(rx + rw, ry + rh - rr); p.arcTo(rx + rw, ry + rh, rx + rw - rr, ry + rh, rr);
+      p.lineTo(rx + rr, ry + rh); p.arcTo(rx, ry + rh, rx, ry + rh - rr, rr);
+      p.lineTo(rx, ry + rr); p.arcTo(rx, ry, rx + rr, ry, rr);
+      p.closePath();
+      return p;
+    };
+
+    // Carcass + temperature fill. A vertical shade keeps it reading as rubber
+    // rather than as a flat swatch, without adding chroma.
+    const body = round(x, y, w, h, r);
+    const g = c.createLinearGradient(x, y, x + w, y);
+    g.addColorStop(0, hexA(tempCol, 0.55));
+    g.addColorStop(0.42, hexA(tempCol, 0.98));
+    g.addColorStop(1, hexA(tempCol, 0.62));
+    c.save();
+    c.fillStyle = 'rgba(6,9,13,0.9)';
+    c.fill(body);
     c.fillStyle = g;
-    c.fillRect(lx, ly, lw, 4);
-    const at = (t) => lx + lw * clamp((t - 52) / 86, 0, 1);
-    c.fillStyle = 'rgba(255,255,255,0.92)';
-    for (const t of TYRE_WINDOW) c.fillRect(this._snap(at(t)), ly - 3, this._dev(1), 10);
-    c.fillRect(this._snap(at(TYRE_WINDOW[0])), ly - 3, at(TYRE_WINDOW[1]) - at(TYRE_WINDOW[0]), this._dev(1));
+    c.fill(body);
+    // Tread grooves: two dark hairlines down the crown. They cost nothing and
+    // they are what stops the shape reading as a rounded rectangle.
+    c.clip(body);
+    c.fillStyle = 'rgba(6,10,14,0.30)';
+    c.fillRect(x + w * 0.36, y, this._dev(1), h);
+    c.fillRect(x + w * 0.64, y, this._dev(1), h);
+    c.restore();
+
+    // Wear ring, outside the carcass. Dash length = the tyre's remaining life
+    // along the perimeter; the rest of the ring is the dark track.
+    const ir = 2.5;
+    const ring = round(x - ir, y - ir, w + ir * 2, h + ir * 2, r + ir);
+    const perim = 2 * (w + ir * 2 - 2 * (r + ir)) + 2 * (h + ir * 2 - 2 * (r + ir)) + 2 * Math.PI * (r + ir);
+    c.save();
+    c.lineWidth = this._dev(1.6);
+    c.strokeStyle = 'rgba(255,255,255,0.10)';
+    c.stroke(ring);
+    // A fresh tyre is not news: the ring only brightens as it is used up.
+    c.strokeStyle = life < 0.2 ? C.red : life < 0.4 ? C.amber : hexA(C.slate, 0.28 + (1 - life) * 0.5);
+    c.setLineDash([perim * clamp(life, 0, 1), perim]);
+    c.lineDashOffset = 0;
+    c.stroke(ring);
+    c.setLineDash([]);
+    c.restore();
   }
 
   _estimateWear(tel) {
@@ -1005,7 +1082,7 @@ export class HUD {
    * a train of cars out perpendicular to the track instead of stacking them
    * into a bead necklace.
    */
-  _minimap(x, y, size, cars, playerIndex) {
+  _minimap(x, y, size, cars, playerIndex, race) {
     const c = this.ctx;
     const circuit = this.circuit;
     if (!circuit) return;
@@ -1017,30 +1094,55 @@ export class HUD {
     c.translate(this._snap(x), this._snap(y));
     c.lineJoin = 'round'; c.lineCap = 'round';
 
-    // Casing, DRS zones, then the trace on top: 2 device px, no shadow.
-    c.strokeStyle = 'rgba(4,7,11,0.8)'; c.lineWidth = this._dev(7); c.stroke(this._miniPath);
+    // Casing, DRS zones, then the trace on top. The DRS band is stroked from
+    // the SAME spline at a narrower width than the casing, so its edges are
+    // parallel to the road instead of overshooting it, and butt-capped so it
+    // stops exactly at the detection/end line.
+    c.strokeStyle = 'rgba(4,7,11,0.82)'; c.lineWidth = this._dev(8); c.stroke(this._miniPath);
+    c.save();
+    c.lineCap = 'butt';
     for (const path of this._miniDrs) {
-      c.strokeStyle = C.steel;
-      c.lineWidth = this._dev(7);
+      c.strokeStyle = hexA(C.steel, 0.95);
+      c.lineWidth = this._dev(6);
       c.stroke(path);
     }
-    c.strokeStyle = 'rgba(216,226,235,0.94)'; c.lineWidth = this._dev(2); c.stroke(this._miniPath);
+    c.restore();
+
+    // The trace, split at the sector boundaries and coloured by the player's
+    // sector status — which is how the map carries purple/green/yellow without
+    // a second widget. An unset sector is just the road.
+    const st = race?.sectorStatus ?? ['', '', ''];
+    for (let i = 0; i < this._miniSectorPaths.length; i++) {
+      c.strokeStyle = st[i] ? sectorColour(st[i]) : 'rgba(216,226,235,0.94)';
+      c.lineWidth = this._dev(2);
+      c.stroke(this._miniSectorPaths[i]);
+    }
 
     // Start/finish as a single bar; sector boundaries as short perpendicular
-    // ticks (the local `right` vector, which is perpendicular by construction).
+    // ticks (the local `right` vector, which is perpendicular by construction),
+    // each with its S1/S2/S3 tag set outboard of the trace.
     for (let i = 0; i < this._miniSectorMarks.length; i++) {
       const m = this._miniSectorMarks[i];
-      const len = i === 0 ? 6 : 4;
-      c.strokeStyle = i === 0 ? '#ffffff' : 'rgba(255,255,255,0.42)';
+      const len = i === 0 ? 6 : 4.5;
+      c.strokeStyle = i === 0 ? '#ffffff' : 'rgba(255,255,255,0.5)';
       c.lineWidth = this._dev(i === 0 ? 2 : 1);
       c.beginPath();
       c.moveTo(m.x - m.nx * len, m.y - m.ny * len);
       c.lineTo(m.x + m.nx * len, m.y + m.ny * len);
       c.stroke();
+      const lx = m.x + m.nx * m.out * (len + 8);
+      const ly = m.y + m.ny * m.out * (len + 8);
+      this._text(`S${i + 1}`, lx, ly, {
+        size: 10, weight: 700, align: 'center', spacing: 0.3,
+        colour: st[i] ? sectorColour(st[i]) : 'rgba(222,232,242,0.52)',
+        shadow: 'rgba(4,7,11,0.9)', shadowBlur: 3, shadowY: 0,
+      });
     }
 
     // Dots. Base positions first, then fan out any train.
     const R = 3.0;
+    const posOf = race?.standings?.length
+      ? new Map(race.standings.map((s) => [s.index, s.position ?? 99])) : null;
     const dots = [];
     for (const car of cars ?? []) {
       const p = circuit.sampleAt(car.s);
@@ -1053,6 +1155,7 @@ export class HUD {
         nx: nx / nl, ny: nz / nl,
         me: car.index === playerIndex,
         colour: car.colour,
+        pos: posOf?.get(car.index) ?? 99,
       });
     }
     dots.sort((a, b) => a.s - b.s);
@@ -1073,11 +1176,15 @@ export class HUD {
       d.y = d.by + d.ny * mag;
       prev = d;
     }
-    for (const d of dots) {
+    // Z-ORDER BY POSITION. A dozen dots in a train overlap however hard the fan
+    // works, so the one that ends up on top has to be the one that matters:
+    // draw from the back of the field forwards, and the player last of all.
+    const painted = dots.slice().sort((a, b) => b.pos - a.pos);
+    for (const d of painted) {
       if (d.me) continue;
       c.beginPath(); c.arc(d.x, d.y, R, 0, Math.PI * 2);
       c.fillStyle = d.colour; c.fill();
-      c.strokeStyle = 'rgba(4,7,11,0.9)'; c.lineWidth = this._dev(1); c.stroke();
+      c.strokeStyle = 'rgba(4,7,11,0.92)'; c.lineWidth = this._dev(1.5); c.stroke();
     }
     const meDot = dots.find((d) => d.me);
     if (meDot) {
@@ -1105,36 +1212,79 @@ export class HUD {
       ox: pad + (avail - (maxX - minX) * scale) / 2 - minX * scale,
       oy: pad + (avail - (maxZ - minZ) * scale) / 2 - minZ * scale,
     };
+    // NEVER SNAP THE VERTICES. At map scale (~0.03 px/m) consecutive circuit
+    // samples land 0.06 px apart, so rounding each one to a device pixel
+    // quantised the curve into a staircase — that, and not the sample density,
+    // is what made the outline read as a faceted polyline with straight kinks.
+    // The whole map is snapped once, at the translate in `_minimap`.
     const P = (s) => [
-      this._snap(this._mini.ox + s.position.x * this._mini.scale),
-      this._snap(this._mini.oy + s.position.z * this._mini.scale),
+      this._mini.ox + s.position.x * this._mini.scale,
+      this._mini.oy + s.position.z * this._mini.scale,
     ];
 
-    this._miniPath = new Path2D();
-    circuit.samples.forEach((s, i) => {
-      const [px, py] = P(s);
-      i ? this._miniPath.lineTo(px, py) : this._miniPath.moveTo(px, py);
-    });
-    this._miniPath.closePath();
-
-    this._miniDrs = [];
-    for (const z of circuit.drsZones ?? []) {
-      const path = new Path2D();
-      const i0 = circuit.sampleIndex(z.startS), i1 = circuit.sampleIndex(z.endS);
-      let first = true;
-      for (let i = i0; ; i = (i + 1) % circuit.samples.length) {
-        const [px, py] = P(circuit.samples[i]);
-        first ? (path.moveTo(px, py), first = false) : path.lineTo(px, py);
-        if (i === i1) break;
-      }
-      this._miniDrs.push(path);
+    // Decimate to ~0.7 px spacing (a few hundred points instead of a few
+    // thousand) and then run the stroke through midpoint quadratics, which is a
+    // C1 spline through the decimated set: no kinks, and cheap to stroke.
+    const pts = [];
+    for (const s of circuit.samples) {
+      const p = P(s);
+      p[2] = s.s;                                   // keep the arc length for idxOf
+      const q = pts[pts.length - 1];
+      if (!q || Math.hypot(p[0] - q[0], p[1] - q[1]) > 0.7) pts.push(p);
     }
+    const n = pts.length;
+    /** Smooth stroke over pts[i0..i1] (inclusive, wrapping); `loop` closes it. */
+    const spline = (i0, i1, loop) => {
+      const path = new Path2D();
+      const at = (i) => pts[((i % n) + n) % n];
+      const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      const count = ((i1 - i0 + n) % n) + 1;
+      if (count < 2) return path;
+      const start = loop ? mid(at(i0 - 1), at(i0)) : at(i0);
+      path.moveTo(start[0], start[1]);
+      for (let k = loop ? 0 : 1; k < count - 1; k++) {
+        const cur = at(i0 + k), nxt = at(i0 + k + 1);
+        const m = mid(cur, nxt);
+        path.quadraticCurveTo(cur[0], cur[1], m[0], m[1]);
+      }
+      const last = at(i1);
+      if (loop) path.closePath();
+      else path.lineTo(last[0], last[1]);
+      return path;
+    };
+    /** Circuit distance -> nearest index in the decimated point list. */
+    const idxOf = (s) => {
+      const target = circuit.wrapS(s);
+      let lo = 0, hi = n - 1;
+      while (lo < hi) {
+        const m = (lo + hi) >> 1;
+        if (pts[m][2] < target) lo = m + 1; else hi = m;
+      }
+      return lo % n;
+    };
 
-    this._miniSectorMarks = (circuit.sectorStarts ?? [0]).map((s) => {
+    this._miniPath = spline(0, n - 1, true);
+
+    this._miniDrs = (circuit.drsZones ?? []).map((z) => spline(idxOf(z.startS), idxOf(z.endS), false));
+
+    const starts = circuit.sectorStarts ?? [0];
+    this._miniSectorPaths = starts.map((s, i) => {
+      const a = idxOf(s);
+      const b = (idxOf(starts[(i + 1) % starts.length]) - 1 + n) % n;
+      return spline(a, b, false);
+    });
+
+    // The tick normal is the circuit's `right`, which points inboard on half the
+    // lap. A tag hung off it lands ON the trace (or on the dot train) whenever
+    // it does — so the LABEL always goes to the side facing away from the middle
+    // of the map, which is empty by construction.
+    this._miniSectorMarks = starts.map((s) => {
       const sm = circuit.sampleAt(s);
       const [px, py] = P(sm);
       const len = Math.hypot(sm.right.x, sm.right.z) || 1;
-      return { x: px, y: py, nx: sm.right.x / len, ny: sm.right.z / len };
+      const nx = sm.right.x / len, ny = sm.right.z / len;
+      const out = (px - size / 2) * nx + (py - size / 2) * ny >= 0 ? 1 : -1;
+      return { x: px, y: py, nx, ny, out };
     });
     this._miniSize = size;
   }
@@ -1223,7 +1373,7 @@ export class HUD {
     if (this._slotOpen < 0.01 || !item) return;
     const e = this._slotOpen;
 
-    const titleW = this._labelW(item.title, { size: 14 });
+    const titleW = this._labelW(item.title, { size: 15 });
     const valW = item.value ? this._measure(item.value, { size: 24, weight: 700, font: F_NUM }) : 0;
     const subW = item.sub ? this._labelW(item.sub) : 0;
     // The rule between title and sub is positioned from the MEASURED width of
@@ -1231,20 +1381,28 @@ export class HUD {
     // which is what drove a 1 px separator through the O of `LAPS TO GO`.
     const GUT = LAYOUT.U * 1.5;
     const inner = titleW + (subW ? subW + GUT * 2 : 0) + (valW ? valW + LAYOUT.U * 2 : 0);
-    // 2U of pad on each side — the chip used to carry 2U left and 3U right.
-    const w = Math.round(inner + LAYOUT.U * 4);
+    // 2U of pad on each side — the chip used to carry 2U left and 3U right —
+    // plus the width of the accent edge on the left.
+    const ACC = 3;
+    const w = Math.round(inner + LAYOUT.U * 4 + ACC);
     const h = 34;
     const x = Math.round((this.uw - w) / 2);
     const y = LAYOUT.inset - (1 - e) * (h + LAYOUT.U);
 
     c.save();
     c.globalAlpha = clamp(e, 0, 1);
+    // Same furniture as the tower and the timing block: flat #10141a-ish at 85%,
+    // one hairline, no gradient and no bevel. The flag / call colour rides a
+    // 3 px edge on the left — the same device the tower uses for team colour —
+    // instead of a glossy top rule, and the label is full white so it is not the
+    // lowest-contrast type in the frame.
     this._panel('slot', x, y, w, h, {
-      cut: { tl: LAYOUT.cut }, accent: item.colour, accentH: 3,
-      top: hexA(item.colour, 0.20), bottom: 'rgba(5,8,13,0.84)',
+      cut: { tl: LAYOUT.cut }, flat: true, fill: 'rgba(16,20,26,0.86)',
+      accent: item.colour, accentH: ACC, accentSide: 'left',
+      edge: hexA(item.colour, 0.34),
     });
-    let cx = x + LAYOUT.U * 2;
-    this._label(item.title, cx, y + h / 2 + 1, { size: 14, colour: hexA(item.colour, 0.98) });
+    let cx = x + LAYOUT.U * 2 + ACC;
+    this._label(item.title, cx, y + h / 2 + 1, { size: 15, colour: '#ffffff' });
     cx += titleW;
     if (item.sub) {
       this._hair(cx + GUT, y + 10, this._dev(1), h - 20, 'rgba(255,255,255,0.22)');
@@ -1283,7 +1441,7 @@ export class HUD {
 
     this._tower(L.inset, L.inset, race, playerIndex, dt);
     this._timing(this.uw - L.inset - L.timingW, L.inset, race, frame, dt);
-    this._minimap(L.inset, this.uh - L.inset - L.mini, L.mini, frame.cars, playerIndex);
+    this._minimap(L.inset, this.uh - L.inset - L.mini, L.mini, frame.cars, playerIndex, race);
     this._tyres(this.uw - L.inset - L.tyreW, this.uh - L.inset - L.tyreH, tel, race);
     this._cluster(tel, race, playerIndex, dt);
     this._slot(frame, race, dt);
@@ -1331,7 +1489,15 @@ function sectorColour(status) {
     : status === 'yellow' ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.13)';
 }
 
-/** Cold blue → working green → amber → red, keyed to real slick temperatures. */
+/**
+ * Cold blue → working green → amber → red, keyed to real slick temperatures.
+ *
+ * DESATURATED 40 % toward luminance. At full chroma these were the most
+ * saturated pixels in the entire frame, which inverted the HUD's hierarchy: the
+ * least important readout on screen was out-shouting the speed and gear group.
+ * A status colour only has to be *identifiable*, not loud.
+ */
+const DESAT = 0.40;
 const TEMP_STOPS = [
   [55, 60, 130, 235],
   [80, 62, 200, 190],
@@ -1339,7 +1505,11 @@ const TEMP_STOPS = [
   [108, 214, 196, 40],
   [118, 255, 148, 26],
   [132, 255, 58, 44],
-];
+].map(([t, r, g, b]) => {
+  const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const m = (v) => Math.round(v + (y - v) * DESAT);
+  return [t, m(r), m(g), m(b)];
+});
 function tyreTempColour(temp) {
   const s = TEMP_STOPS;
   if (temp <= s[0][0]) return `rgb(${s[0][1]},${s[0][2]},${s[0][3]})`;

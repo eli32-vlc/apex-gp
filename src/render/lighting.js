@@ -40,17 +40,41 @@
  *   and drops every one-sided aero surface out of the map entirely. See the note
  *   on that method — it is half of why contact shadows were missing.
  *
- *   `?csmdbg=1` paints which cascade each pixel selected, `?csmdbg=2` paints the
- *   shadow test itself (red = lit, blue = shadowed). Both patch the chunk at
- *   install time and cost nothing when the flag is absent. Use them before
- *   believing anything about this file: the failure that produced a shadowless
- *   grid looked identical to "shadows are broken" and was in fact a 14 cm normal
- *   offset plus back-face-only casters.
+ *   DEBUG VIEWS, AND A WARNING ABOUT THE OLD ONE. `?csmdbg=1` paints which
+ *   cascade each pixel selected. `?csmdbg=2` paints the shadow test THROUGH the
+ *   lighting, and it is the reason round 3 was diagnosed wrong: it overwrites
+ *   `directLight.color` with a debug colour of magnitude 3.0, which is ~5x
+ *   dimmer than the real key, so the sky's blue ambient swamps it and the whole
+ *   racing surface comes back a flat red-violet with no visible blue. It was
+ *   read as "the tarmac is 100 % lit"; the tarmac was in fact correctly
+ *   shadowed the whole time. Modes 3-5 (with `?fx=0`) replace `gl_FragColor`
+ *   outright and are the ones to trust:
+ *     `3` raw shadow term         red = lit, blue = shadowed
+ *     `4` selected cascade's shadow coordinate
+ *     `5` shadow-map occupancy    black = a caster was rasterised into this texel
+ *     `6` `reflectedLight.directDiffuse`   (what the key actually delivered)
+ *     `7` `reflectedLight.indirectDiffuse` (what the IBL delivered — the thing
+ *                                           a shadow has to out-shout)
+ *     `8` the shadow factor actually multiplied into the key
+ *     `9` the CSM cross-fade weight `blendRatio`
+ *   Bisecting 5 -> 3 -> 8 separates "the map is empty" from "the lookup misses"
+ *   from "the term is applied but has nothing to bite on", which are three
+ *   completely different bugs that all photograph identically.
  *
- * SUN / SKY RATIO
- *   `sunBoost` sets how much of the total illuminance is direct. It is a look
- *   AND a correctness knob — a shadow can only ever be as deep as the fraction of
- *   light the key carries. See the block where it is declared for the measurement.
+ * SUN / SKY RATIO — THE THING THAT MAKES A SHADOW READ
+ *   A geometrically perfect shadow is invisible if the key light only carries a
+ *   fifth of the illuminance. `sunBoost` sets that share and it is a
+ *   CORRECTNESS knob, not a taste one. See the block where it is declared for
+ *   the measurement that set it.
+ *
+ * IBL GROUND
+ *   The PMREM is baked from the sky shader, which returns sky radiance in EVERY
+ *   direction including straight down. A world with no floor lights every
+ *   surface from below as brightly as from above: it flattens shading, fills in
+ *   exactly the contact regions a shadow is supposed to own, and gives cars an
+ *   empty lower hemisphere to reflect. `_buildEnvGround` puts a physically
+ *   sized floor and a low horizon band into the bake scene, re-tinted from the
+ *   live sun and sky every refresh.
  *
  * EXPOSURE
  *   `renderer.toneMappingExposure` is metered, not guessed. We estimate scene
@@ -105,7 +129,19 @@ const cascadeBreaks = new Float32Array(CASCADES * 2);
 
 let csmInstalled = false;
 
-/** `?csmdbg=1` paints the selected cascade, `=2` paints the shadow test. */
+/**
+ * `?csmdbg=1` paints the selected cascade, `=2` paints the shadow test through
+ * the lighting (so it is modulated by albedo and N.L), `=3` writes the RAW
+ * shadow term straight to the framebuffer, `=4` the selected cascade's shadow
+ * coordinate, `=5` whether the selected cascade's depth map contains ANY
+ * geometry at this receiver's texel (black = a caster was rasterised there,
+ * white = the map is still at its cleared value).
+ *
+ * Modes 3-5 bypass the lighting entirely by overwriting `gl_FragColor` in the
+ * last chunk of the shader, so they are only meaningful with `?fx=0`. They are
+ * the ones that tell a broken RECEIVE from an empty MAP, which is the single
+ * distinction this file has now been debugged along twice.
+ */
 const CSM_DEBUG = (() => {
   if (typeof location === 'undefined') return 0;
   const v = new URLSearchParams(location.search).get('csmdbg');
@@ -139,13 +175,56 @@ function installCascadeShadows() {
 
   if (CSM_DEBUG) {
     if (frag.indexOf(SHADOW_CALL) < 0) console.warn('lighting: CSM debug patch missed the shadow call');
-    const dbg = CSM_DEBUG === 1
+    const RAW = 'float csmDbg = ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;\n';
+    let dbg;
+    if (CSM_DEBUG === 1) {
       // Cascade selection: 0 = red, 1 = green, 2 = blue, 3 = white.
-      ? 'directLight.color = 3.0 * vec3( UNROLLED_LOOP_INDEX == 0 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0, UNROLLED_LOOP_INDEX == 1 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0, UNROLLED_LOOP_INDEX == 2 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0 );'
-      // Shadow test: red = lit, blue = shadowed.
-      : 'float csmDbg = ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowIntensity, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;\n' +
-        'directLight.color = 3.0 * vec3( csmDbg, 0.0, 1.0 - csmDbg );';
-    frag = frag.split(SHADOW_CALL).join(dbg);
+      dbg = 'directLight.color = 3.0 * vec3( UNROLLED_LOOP_INDEX == 0 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0, UNROLLED_LOOP_INDEX == 1 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0, UNROLLED_LOOP_INDEX == 2 || UNROLLED_LOOP_INDEX == 3 ? 1.0 : 0.0 );';
+    } else if (CSM_DEBUG === 2) {
+      // Shadow test through the lighting: red = lit, blue = shadowed.
+      dbg = RAW + 'directLight.color = 3.0 * vec3( csmDbg, 0.0, 1.0 - csmDbg );';
+    } else if (CSM_DEBUG === 3) {
+      dbg = RAW + 'apexCsmDbg = vec3( csmDbg, 0.0, 1.0 - csmDbg );';
+    } else if (CSM_DEBUG === 4) {
+      dbg = RAW + 'apexCsmDbg = clamp( vDirectionalShadowCoord[ i ].xyz / vDirectionalShadowCoord[ i ].w, 0.0, 1.0 );';
+    } else if (CSM_DEBUG === 5) {
+      // Map occupancy. LessEqualCompare: a probe depth of 0.9999 passes (1.0)
+      // only where the map is still at its cleared far value, so black is
+      // "something was rasterised into this texel".
+      dbg = RAW +
+        'vec3 csmC = vDirectionalShadowCoord[ i ].xyz / vDirectionalShadowCoord[ i ].w;\n' +
+        'apexCsmDbg = vec3( texture( directionalShadowMap[ i ], vec3( csmC.xy, 0.9999 ) ) );';
+    } else {
+      // 6-9 leave the real shadow multiply in place: they read out what the
+      // PRODUCTION shader did, rather than substituting for it.
+      dbg = null;
+    }
+    if (dbg !== null) frag = frag.split(SHADOW_CALL).join(dbg);
+
+    if (CSM_DEBUG === 8) {
+      const MIX = 'directLight.color = mix( prevColor, directLight.color, shouldFadeLastCascade ? ratio : 1.0 );';
+      if (frag.indexOf(MIX) < 0) console.warn('lighting: csmdbg=8 missed the fade mix');
+      frag = frag.split(MIX).join(MIX + '\napexCsmDbg = directLight.color / max( prevColor, vec3( 1e-4 ) );');
+    }
+    if (CSM_DEBUG === 9) {
+      const BR = 'float blendRatio = shouldBlend ? ratio : 1.0;';
+      if (frag.indexOf(BR) < 0) console.warn('lighting: csmdbg=9 missed the blend ratio');
+      frag = frag.split(BR).join(BR + '\napexCsmDbg = vec3( blendRatio );');
+    }
+
+    if (CSM_DEBUG >= 3) {
+      // `apexCsmDbg` has to exist for EVERY shader, lit or not — `common` is the
+      // only chunk they all include (declaring it in `lights_pars_begin` breaks
+      // the PMREM background's MeshBasicMaterial). The last chunk in the
+      // fragment shader then overwrites the framebuffer with it, guarded on
+      // `RE_Direct` so unlit materials keep their own output. Use `?fx=0` so
+      // post does not regrade the readout.
+      THREE.ShaderChunk.common = 'vec3 apexCsmDbg = vec3( 0.0 );\n' + THREE.ShaderChunk.common;
+      const src = CSM_DEBUG === 6 ? 'reflectedLight.directDiffuse * 3.0'
+        : CSM_DEBUG === 7 ? 'reflectedLight.indirectDiffuse * 3.0'
+        : 'apexCsmDbg';
+      THREE.ShaderChunk.dithering_fragment += `\n#ifdef RE_Direct\ngl_FragColor = vec4( ${src}, 1.0 );\n#endif\n`;
+    }
   }
 
   THREE.ShaderChunk.lights_fragment_begin = frag;
@@ -169,11 +248,31 @@ const _camPos = new THREE.Vector3();
 const _tmpFocus = new THREE.Vector3();
 const _camDir = new THREE.Vector3();
 const _colour = new THREE.Color();
+const _envC = new THREE.Color();
+const _envSky = new THREE.Color();
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 /** 4300 K metal-halide, the colour every night circuit is lit with. */
 const FLOODLIGHT_COLOUR = new THREE.Color(1.0, 0.93, 0.80);
+
+/**
+ * Hemispherical albedo of "the world outside the car" as the IBL sees it: a
+ * circuit is roughly half tarmac (0.07), half grass/gravel (0.16), so the
+ * area-weighted mean lands near 0.11 with a faint green-grey bias.
+ */
+const ENV_GROUND_ALBEDO = new THREE.Color(0.112, 0.116, 0.098);
+
+/**
+ * The 0-8 deg band is barriers, hoardings, garages, grandstands and trees. They
+ * are VERTICAL, so they see about half the sky and take the sun at a grazing
+ * angle — but their albedo (concrete, painted panel) is 3-4x the ground's. Net,
+ * a photograph puts that band a little brighter and a little warmer than the
+ * floor, which is also what stops a car's flank reflecting a black void.
+ */
+const ENV_BAND_ALBEDO = new THREE.Color(0.20, 0.192, 0.176);
+const ENV_BAND_ELEVATION = 8;      // degrees
+const ENV_GROUND_RADIUS = 900;     // metres; inside the PMREM camera's 2000 m far plane
 
 export class Lighting {
   /**
@@ -318,7 +417,28 @@ export class Lighting {
     // back as a lower exposure (`adaptation`): the frame keeps its mid-tone and
     // gains contrast, which is exactly the trade wanted. Re-measured on `chase`
     // (which looks into the sun) for clipping after every change to this.
-    this.sunBoost = opts.sunBoost ?? 1.85;
+    //
+    // ROUND 4, RE-MEASURED, AND 1.85 WAS STILL FAR TOO LOW. Method: capture
+    // `grid`, then capture it again with `renderer.shadowMap.enabled = false`
+    // and difference the two. That isolates the key's share exactly, because
+    // the only thing the shadow map can subtract IS the key. At 1.85 a fully
+    // shadowed patch of tarmac came back at 63 % of its lit value — 0.66 of a
+    // stop, which after the look grade is four 8-bit code values on a surface
+    // already sitting at 21/255. That is why twenty cars photographed as
+    // stickers on paper: not a broken shadow, a shadow with nothing to bite on.
+    //
+    // Sweep at 1.85 / 3.2 / 4.5 / 6.0, sunlit vs shadowed tarmac in the graded
+    // `grid` frame (sRGB code values):
+    //     1.85  21 -> 13   1.6:1     (invisible)
+    //     3.2   27 -> 11   2.5:1
+    //     4.5   31 ->  9.9 3.2:1     <- chosen
+    //     6.0   36 ->  9.1 3.9:1     (sunlit grass starts to posterise)
+    // 4.6 puts direct:ambient on a horizontal surface at ~3:1, i.e. a 2-stop
+    // shadow, which is where a clear-sky photograph with this much cumulus in
+    // it actually sits. It also pulls the sky off the ceiling (peak cloud
+    // 205 -> 166) because the meter closes down to pay for the key, so this is
+    // a net REDUCTION in clipping risk, not an increase.
+    this.sunBoost = opts.sunBoost ?? 4.6;
 
     // -- aerial perspective -------------------------------------------------
     // 1.55 put ~75% haze on a 2 km hill at a low sun, which erased the sky's
@@ -341,6 +461,8 @@ export class Lighting {
 
     this._splits = new Float32Array(CASCADES + 1);
     this._computeSplits();
+    // After `keyDirection` / `_skyBase` exist — the floor is tinted from them.
+    this._buildEnvGround();
     this.syncToSky();
   }
 
@@ -464,7 +586,15 @@ export class Lighting {
     this.fill.groundColor.setRGB(0.10 + 0.06 * i, 0.09 + 0.05 * i, 0.08 + 0.04 * i, THREE.LinearSRGBColorSpace);
     // The IBL already carries the sky; the hemisphere is only a bounce trim by
     // day, but at night it stands in for the stadium's own spill.
-    this.fill.intensity = 0.12 + 0.10 * i + night * 0.55;
+    //
+    // HALVED FOR ROUND 4, and the reason is `_buildEnvGround`. A HemisphereLight
+    // is the one term in this file that NOTHING can occlude — no cascade, no
+    // GTAO — so every unit of it is a unit a cast shadow can never remove. It
+    // was carrying ~20 % of the ground's ambient purely to fake the ground
+    // bounce that a PMREM with no floor in it could not supply. The floor now
+    // supplies it, correctly and with a real horizon, so the fake comes off.
+    // The night term is untouched: floodlit stadium spill is genuinely ambient.
+    this.fill.intensity = 0.055 + 0.05 * i + night * 0.55;
 
     for (const l of this.floodlights) l.intensity = night * 1.35;
     for (const l of this.floodlights) l.color.copy(FLOODLIGHT_COLOUR);
@@ -519,9 +649,94 @@ export class Lighting {
     this.renderer.toneMappingExposure = THREE.MathUtils.clamp(e, this.exposureRange[0], this.exposureRange[1]);
   }
 
+  /**
+   * THE IBL NEEDS A FLOOR.
+   *
+   * `pmrem.fromScene` renders a cube from the origin of `envScene`. With only
+   * the sky mesh in there, every one of those six faces — including the one
+   * pointing at the tarmac — comes back full sky radiance. Three things follow,
+   * and all three are what a diorama looks like:
+   *
+   *   1. Every surface is lit from below as hard as from above, so the shading
+   *      gradient that tells you where the light is coming from is gone.
+   *   2. The under-car, under-wing and under-barrier regions — the exact places
+   *      a cast shadow is supposed to own — are filled back in by ambient.
+   *   3. A car's flank at a grazing angle reflects the sky in BOTH directions
+   *      instead of sky above / dark ground below, which is why the paint had to
+   *      have its specular IBL crushed to stop the nose smearing silver-pink
+   *      (see the note in `car/materials.js`). No horizon in the reflection is
+   *      the single biggest tell against a real broadcast frame.
+   *
+   * So: a hemispherical floor plus a low band standing in for the barriers,
+   * hoardings, garages and grandstands that actually surround a circuit. Both
+   * are unlit `MeshBasicMaterial` — they ARE radiance, not albedo — and both are
+   * re-tinted from the live key and sky on every refresh, so they dim through
+   * dusk and go to floodlight colour at night without any special casing.
+   *
+   * They live only in `envScene`; the real scene never sees them.
+   */
+  _buildEnvGround() {
+    const R = ENV_GROUND_RADIUS;
+    const mk = (geo) => {
+      const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+        side: THREE.BackSide, toneMapped: false, fog: false, depthWrite: true,
+      }));
+      m.frustumCulled = false;
+      // `sky.envMesh` draws with `depthTest: false` at renderOrder 0, so the
+      // floor has to be queued AFTER it or the sky simply paints over it.
+      m.renderOrder = 1;
+      return m;
+    };
+
+    // Lower hemisphere. Centred on the origin, so from the bake camera it
+    // subtends exactly the half-space below the horizon.
+    this.envGround = mk(new THREE.SphereGeometry(R, 24, 8, 0, Math.PI * 2, Math.PI * 0.5, Math.PI * 0.5));
+    this.envGround.name = 'EnvGround';
+
+    // Trackside band, 0 to ENV_BAND_ELEVATION degrees. An open cylinder sitting
+    // on the horizon; `h` is the height that subtends that angle at radius R.
+    const h = R * Math.tan(THREE.MathUtils.degToRad(ENV_BAND_ELEVATION));
+    this.envBand = mk(new THREE.CylinderGeometry(R, R, h, 24, 1, true));
+    this.envBand.position.y = h * 0.5;
+    this.envBand.name = 'EnvHorizonBand';
+
+    this.envScene.add(this.envGround, this.envBand);
+    this._updateEnvGround();
+  }
+
+  /**
+   * Re-tint the IBL floor from the current lighting. The floor is a Lambertian
+   * patch of the world, so its radiance is `albedo * E / PI` where `E` is the
+   * irradiance actually landing on it: the key at its own elevation, plus the
+   * sky's own hemispherical irradiance (`PI * averageLuminance`), plus the
+   * hemisphere fill. Same numbers the exposure meter uses, so the floor can
+   * never drift out of step with the frame it is lighting.
+   */
+  _updateEnvGround() {
+    if (!this.envGround) return;
+    const s = this.sky;
+    const key = this.keyIntensity ?? this._lastApplied;
+    const cos = Math.max(0, this.keyDirection.y);
+    const skyIrr = Math.PI * s.averageLuminance() * this.environmentIntensity + this.fill.intensity;
+
+    // E, spectrally: the key carries the sun/floodlight colour, the ambient the
+    // sky's. (`THREE.Color` has no addScaledVector, hence the explicit terms.)
+    const k = this.sun.color, a = s.skyColour(_envSky), inv = 1 / Math.PI;
+    _envC.setRGB(
+      (k.r * key * cos + a.r * skyIrr) * inv,
+      (k.g * key * cos + a.g * skyIrr) * inv,
+      (k.b * key * cos + a.b * skyIrr) * inv,
+      THREE.LinearSRGBColorSpace
+    );
+
+    this.envGround.material.color.copy(_envC).multiply(ENV_GROUND_ALBEDO);
+    this.envBand.material.color.copy(_envC).multiply(ENV_BAND_ALBEDO);
+  }
+
   /** Rebuild the PMREM environment from the sky. */
   refreshEnvironment() {
     const prev = this.envRT;
+    this._updateEnvGround();
     this.envRT = this.pmrem.fromScene(this.envScene, 0.0, 0.5, 2000);
     this.scene.environment = this.envRT.texture;
     this.scene.environmentIntensity = this.environmentIntensity;
@@ -749,6 +964,11 @@ export class Lighting {
 
   dispose() {
     if (this.envRT) this.envRT.dispose();
+    for (const m of [this.envGround, this.envBand]) {
+      if (!m) continue;
+      m.geometry.dispose();
+      m.material.dispose();
+    }
     this.pmrem.dispose();
   }
 }

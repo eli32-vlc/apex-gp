@@ -1,89 +1,71 @@
-# Review findings — environment
+# Round-4 findings — environment
 
 Files you own: `src/track/environment.js`
 
-14 findings (3 fatal). Fix EVERY fatal and major.
+6 findings (1 fatal).
 
-## 1. [FATAL] src/track/environment.js
+## 1. [FATAL] track/environment.js
 
-**Defect:** The catch fence renders as a row of naked hooked poles standing in the grass with absolutely nothing between them — visible clearly in the `grid` frame right of the track and along the whole barrier in `wide`. The mesh texture is 50 mm aperture / 4 mm wire = ~12% coverage on a 512 tile per 0.8 m of fence. Beyond ~40 m one tile subtends about a pixel, the mip chain averages to a flat 12% alpha of a 0x6e747a tint, and the result is under 2% contrast against grass or sky. The `smoothstep(5.0, 34.0, camDist)` near-fade is solving the near-field problem and doing nothing for the far field, which is where the fence spends most of its screen area.
+**Defect:** The main straight has no grandstands and no crowd. shots/r3-world-grid.png — the defining establishing shot of the whole product — has a bare green field occupying the entire right third behind a single hoarding ribbon and a catch fence, and nothing but the pit building on the left. In shots/r3-world-wide.png the entire panorama contains one marshal hut with a canopy and a single one-pixel-deep strip of crowd sprites at the far corner (crop /tmp/w_far.png): the spectators stand in a flat line on open grass with no stand, no tiering, no roof, no terrace — it reads as a strip of confetti.
 
-**Prescribed fix:** Add the opposite ramp: multiply alpha by an obliquity + distance term so that as the wire becomes sub-pixel the effective coverage rises toward what a real fence shows at a grazing angle — `a *= 1.0 + 2.2 * smoothstep(40.0, 160.0, vApexCamDist)` clamped to 1, plus a `1/max(0.25, abs(dot(viewDir, normal)))` factor. Better still, drive it off the mip level (`textureQueryLod`) so the compensation tracks the actual footprint. Then darken the wire tint to ~0x4a5056; galvanised chain-link at 150 m photographs as a distinctly grey-brown screen you cannot see individual wires in, not as clear air.
+**Prescribed fix:** `Grandstands` must be placed along the start/finish straight on both sides, not only at the one corner. And the crowd needs depth: build the terrace as stepped rows (at minimum 8-12 risers) so the sprite band has real vertical extent and self-occludes, rather than a single instanced row at one height. A grass bank with a scatter of sprites at varying Y is an acceptable cheap alternative for the outfield, but the pit straight needs actual tiered structures.
 
-## 2. [FATAL] src/track/environment.js
+## 2. [MAJOR] track/environment.js
 
-**Defect:** Pit crew and marshals are flat single-colour billboard cut-outs — a torso silhouette with no arms, no legs, no head detail, no shading, one solid saturated fill each (red, blue, yellow, magenta, green). At the ~40 m camera distance of the `grid` shot they read unmistakably as paper shapes standing on the tarmac, and several are rotated edge-on so they vanish to a line. This is the single most amateur element in the build.
+**Defect:** Obvious instancing in the pit crew. Crop /tmp/g_pit.png from shots/r3-world-grid.png shows every orange marshal in an identical running pose and every blue crew member in an identical standing pose — two silhouettes copy-pasted across the whole pit lane, all facing the same way.
 
-**Prescribed fix:** Either remove them entirely from the grid/pit staging (an empty pit lane is far better than this) or replace with a low-poly capsule-and-limb figure: torso + head + two arms + two legs, ~120 tris, one InstancedMesh, per-instance colour for team kit, plus a per-instance random yaw and a two-pose (standing/crouching) variant. They must cast shadows. If you keep billboards, they need a real painted sprite with limbs and internal shading, a soft AO blob at the feet, and camera-facing yaw-only billboarding.
+**Prescribed fix:** Add at least 4-6 pose variants per crew type and randomise limb rotation per instance from `rngFor('env/pitcrew')`. Cheapest credible version: keep one mesh but jitter the per-instance yaw, a small lean and a shoulder/arm bone offset so no two silhouettes match.
 
-## 3. [FATAL] src/track/environment.js
+## 3. [MAJOR] track/environment.js
 
-**Defect:** The pit garages are pitch-black rectangular voids in a flat dark extruded wall — no interior, no cars, no equipment, no roller doors, no interior lighting, no depth. The team signage above each bay is a flat pastel colour swatch (mint, pink, tan, teal, lilac) with no logo, wordmark or text, which reads as an unfinished colour test. The whole facade is one extrusion with no pillar depth, fascia, gutter or reveal.
+**Defect:** The pit boxes are blown flat white. In /tmp/g_pit.png each pit box is a uniform pure-white rectangle at clipping with zero texture, zero shading and zero markings — no team logo, no box number, no equipment, no tyre sets, no wheel guns, no pit gantry. They read as sheets of paper laid on the tarmac, and they are the brightest thing in the frame.
 
-**Prescribed fix:** Give each bay a 2 m deep recess with a back wall, a floor at pit-apron height, a dim interior fill (a cheap emissive back panel is enough), a rolled-up door soffit and a visible mechanic gantry silhouette. Put the team name through the same painter you already use for hoardings — you have `fabric()` and the decal atlas, so a wordmark on a garage fascia is nearly free. Add pillar boxes that protrude ~0.3 m from the wall plane so the facade catches side light.
+**Prescribed fix:** Drop the pit-box albedo to a worn concrete/painted-line value (~0.55 linear, not 1.0) using `paintedLine({ wear })` rather than a flat white material, stencil the team name and box number into each, and scatter tyre stacks, a wheel gun trolley and a fuel rig per box (the trolley and barrel assets already exist elsewhere in the frame).
 
-## 4. [MAJOR] src/track/environment.js
+## 4. [MAJOR] track/environment.js
 
-**Defect:** The main grandstand's crowd is a band of tiny multicoloured confetti pixels behind a black void — no seat rows, no aisles, no stair runs, no front safety barrier, no railings, no roof underside structure, no fascia signage, no big screen, no hospitality. The stand silhouettes as a bus shelter (white truss + flat black soffit). In `wide` the only spectators anywhere are a clump of ~200 coloured dots on a far bank.
+**Defect:** Terrain-to-track transitions are razor-straight geometric seams. In /tmp/w_c2.png the grass meets the tarmac on a single hard pixel line with no verge, no dirt spill, no gravel scatter and no grass overhang. Same in shots/r3-world-grid.png where the lurid green field meets the concrete on a perfectly clean edge. The run-off in shots/r3-world-wide.png is a flat untextured beige band with a sharp boundary at both edges.
 
-**Prescribed fix:** Build a stepped seating deck (riser geometry, ~40 cm rise per row) so the crowd sits on visible tiers, add two vertical aisles per stand with a different tread colour, a 1.1 m front barrier with an advertising band, and instance the crowd sprites at a spacing that matches the seat pitch so they line up in rows rather than scattering. Crowd sprites need at least 3× their current screen height and a bob animation with per-instance phase. Duplicate the stand at two or three more corners and add marquees, camera towers and camper-van clusters on the banks — an F1 wide shot has no spectator-free 300 m stretch.
+**Prescribed fix:** Blend the edge in the ground shader: a 0.3-0.6 m band where the grass albedo/roughness lerps into a dirty tarmac tone driven by a noise mask, plus a row of alpha-tested grass cards straddling the seam so the silhouette is broken. Give the sand run-off actual gravel maps (`gravel()` already exists at 1.5 m worldSize) with tyre-drag ruts near the track edge.
 
-## 5. [MAJOR] src/track/environment.js
+## 5. [MINOR] track/environment.js
 
-**Defect:** Barriers are a featureless grey extruded band with hoarding panels stuck on the face — no Armco corrugation, no bolt lines, no vertical support posts, no panel-to-panel joints, no concrete base, no debris-fence footing. In the `gstand` crop it reads as a single kilometre-long strip of grey ribbon, which is the second-biggest reason the trackside looks unfinished after the fence.
+**Defect:** Hoarding ribbon in shots/r3-world-wide.png is washed out with large blank white panels and unreadable smeared text (crop /tmp/w_fg.png: a lone "A", a big empty white slab right of "LUMEN", "VALCVON ZENITH" illegible). The same boards read perfectly in shots/r3-world-tv.png, so this is a mip/LOD problem, not an art problem.
 
-**Prescribed fix:** Model the actual profile: three-wave Armco is a 12-point extruded cross-section (~750 mm tall) and costs nothing as a merged ribbon; add a 0.15 m square post every 2.0 m as an InstancedMesh, and break the ribbon into 4 m panels with a 20 mm dark seam at each joint (a UV-driven dark band is enough). Where the corridor calls for TecPro, use the interlocking block silhouette with a visible strap line. Give the metal `brushedMetal()` maps with anisotropy along the extrusion so it picks up a horizontal sheen streak.
+**Prescribed fix:** The board atlas is mipping down to white. Generate the hoarding texture with a padded atlas and explicit mip chain that preserves the mean colour of each panel, or fall back to a per-panel flat team colour beyond ~120 m instead of letting the text mip toward white.
 
-## 6. [MAJOR] src/track/environment.js
+## 6. [MINOR] track/environment.js
 
-**Defect:** Aerial perspective is a uniform milky white lift with no height falloff and no colour shift. In `wide` the verge at 80 m and the open field at 600 m differ by less than 0.1 in luminance, so all depth cues collapse and the background looks like it is behind frosted glass rather than receding. The far hills, the woodland band and the city skyline all sit at essentially one value (~0.72–0.78), and the skyline itself is a single flat pale-cyan silhouette with no per-building or per-band variation.
+**Defect:** The foreground guardrail in shots/r3-world-wide.png is perfectly uniform — identical post spacing, identical rail segment, one flat grey tone, duplicated as two dead-parallel runs. No dents, no dirt streaks, no colour variation, no sponsor wrap.
 
-**Prescribed fix:** Make the fog exponential in height as well as distance (`density * exp(-y / H)` with H ≈ 400 m) so ground-level haze thickens with distance while the sky stays clean, and give it a directional in-scatter term tinted toward the sun colour so the haze is warm looking toward the sun and blue away from it. Then explicitly value-separate the depth bands: near hills at 0.55 luminance, mid woodland 0.65, far woodland 0.72, city 0.80, and give the city 2–3 distinct depth bands with slightly different tints so towers overlap each other rather than living on one plane. Add faint vertical facade banding to the tower silhouettes.
+**Prescribed fix:** Vary post spacing by a few percent per instance from a seeded rng, add a dirt/rust gradient at the base of the rail in the material, and break the run every ~30 m with an access gate or a marshal opening.
 
-## 7. [MAJOR] src/track/environment.js
 
-**Defect:** Trees are one repeated lollipop silhouette in one hue with flat lighting. Every canopy in `wide` and `gstand` has the same rounded profile, the same lime-to-dark vertical gradient, the same height, no lean, no visible trunk on most, and no shadow. The hedgerows behind them are dark sausages laid in perfectly straight parallel rows — an unmistakable instancing pattern.
+---
+# REGRESSIONS logged this round (all modules — fix any that are yours)
 
-**Prescribed fix:** Author 4–6 distinct `foliageSprite` silhouettes (poplar, oak, willow, conifer, scrub) and pick per instance; randomise scale ±35%, yaw fully, and lean up to 6 degrees. Give each canopy card a light/shadow split driven by the sun direction in the shader (a simple hemisphere dot on a fake spherical normal is enough) so the sun side reads brighter — flat-lit cards are the reason these look like broccoli. Break the hedgerow rows with a per-row random walk of ±4 m laterally and random 8–20 m gaps for gateways, and put a farm track through the field.
+- ASPHALT DETAIL LOST. r2's tarmac (shots/r2-world-wide.png, r2-world-tv.png) had tonal patchwork, tar-crack networks and skid marks. r3's is a flat featureless wash — in shots/r3-world-chase.png the 3 m of road directly in front of the camera has literally zero visible texture, and in shots/r3-world-tv.png the only structure present is the tiling artifact itself.
 
-## 8. [MAJOR] src/track/environment.js
+- ASPHALT TILE SEAMS INTRODUCED. shots/r3-world-tv.png shows two dead-straight horizontal hairlines running clean across the road surface (visible around 1/3 and 2/3 up the tarmac area) — these are texture repeat boundaries and did not read in r2.
 
-**Defect:** There is no gravel trap and no asphalt run-off anywhere in the three shots. Every corner exit is grass straight to the barrier, with the verge, the margin and the barrier line all at exactly constant width for the whole visible corridor — three perfectly parallel concentric ribbons, which reads mechanical. The verge-to-field boundary is a dead-straight hard line between a saturated lime and a duller olive with no blending at all.
+- SKY EMPTIED ON THE ESTABLISHING SHOTS. r2-world-wide.png had a genuine cloud layer; r3-world-wide.png has a near-featureless pale wash with one faint wisp top-left, and r3-world-tv.png shows no sky at all. Ironically grid and chase clouds got much better — the improvement did not reach the wide/tv sky.
 
-**Prescribed fix:** `corridorAt` already returns a `type`; actually vary it — asphalt run-off at the fast corners (a large paved apron with its own white boundary line and a different asphalt `wear` value), gravel at the slow ones, grass elsewhere — and modulate `runoff`/`margin` widths with a low-frequency noise on `s` so the corridor breathes by ±30%. Blend the verge-to-field seam over 2–3 m using a noise-thresholded vertex-colour mask rather than a hard geometric edge, and add a scuffed, dirt-stained 40 cm strip immediately outboard of the white line where cars run wide.
+- HOARDINGS WASHED OUT IN WIDE. In r2-world-wide.png the advertising ribbon was dense and fully populated. In r3-world-wide.png large stretches are blank white panels with smeared or missing text ("LUMEN", a lone "A", a big empty white slab right of centre) — it reads as unfinished placeholder art.
 
-## 9. [MAJOR] src/track/environment.js
+- TRACKSIDE INTEREST LOST IN WIDE. The blue/red tyre-wall stacks that gave r2's foreground run-off something to look at are gone in r3, replaced by a flat untextured beige sand strip and a bare grey concrete band.
 
-**Defect:** Hoardings repeat a strict 7-panel loop — VORTEX / VELOCE / OCTANE / FORGE / MERIDIAN / PRIMA / LUMEN — in identical order, with every panel the same width. In the `wide` frame the sequence is legible twice in one view, and in `gstand` the same march continues to the horizon. The artwork itself is good, which makes the repetition more obvious.
+- Wheel material craft went DOWN. r2's rim was a multi-spoke wheel with a legible carbon-twill weave on the spokes, a gold hex centre-lock nut, and a visible brake disc + caliper with real depth and parallax behind the spokes. r3 replaced it with a flat maroon aero cover: geometrically more correct for 2022+ regs, but it has no weave, no metal, no specular highlight anywhere on it, a smooth featureless dome instead of a centre-lock nut, and it hides all the brake hardware behind an opaque plate. Net visual quality lost — see shots/r2-car-wheel.png vs shots/r3-car-wheel.png at the same crop.
 
-**Prescribed fix:** Randomise the panel sequence per barrier chunk from a seeded shuffle rather than a modulo index, and vary panel widths across three sizes (2 m / 3 m / 4.5 m) so the joint rhythm breaks up. Add non-sponsor panels to the pool — plain team colour blocks, a circuit-name panel, a bare Armco section, a marshal access gate, a TV-camera cutout — so roughly one panel in six is not an advert. Also mirror or vertically flip a fraction of them.
+- Carbon edge speculars on the front wing lost definition. The r2 wing crop shows a crisp bright trailing-edge highlight and a clearly legible 2x2 twill across the element surface; on the equivalent r3 surfaces the weave only resolves in the brightest lit patches and the surface is otherwise a flat value. Carbon is now bimodal — near-black in shadow, light neutral grey when lit — which reads as plastic, not pre-preg.
 
-## 10. [MAJOR] src/track/environment.js
+- The light-grey block under the nose tip (visible dead-centre in shots/r3-car-front.png, the untextured-looking pale rectangle below the yellow chevron) was called out last round and is still there. It is smaller and darker than in r2 but still reads as a default material sitting in the darkest, most focal part of the car.
 
-**Defect:** Marshal posts, control huts and pit trolleys are untextured blockout geometry: flat dark grey boxes with no windows, doors, panel lines or signage, and single-quad roofs whose two triangles are visible as a value split with a blown silver highlight. The pit equipment is literally white cubes with a lid.
+- HERO CAR SHARPNESS. The chase/HUD car is now motion-blurred to background softness. Measured mean gradient over the car region: r2 19.83 -> r3 12.82 (-35%). Carbon weave on the rear wing pylon, panel lines and the wing mainplane edge that were all clearly visible in shots/r2-motion-chase.png are gone in shots/r3-motion-chase.png. This is a direct inversion of the brief (near ground smeared, CAR CRISP).
 
-**Prescribed fix:** These are metres from the barrier and read at every camera. Give the huts `concrete()` maps, a window aperture with a dark glass insert and a frame, a door, a marshal-post number decal, a corrugated roof profile (a 6-point extrusion), a fascia and a downpipe. Trolleys need a wheel base, a lid handle, a team colour band and a tyre stack next to them. Roofs should be at least two spans with a ridge so the highlight breaks.
+- HERO CAR EXPOSURE/SEPARATION. Mean luma over the same car region fell 68.6 -> 34.3. The car is now a dark silhouette that barely separates from the tarmac; last round it was clearly lit with readable red/blue livery.
 
-## 11. [MINOR] track/environment.js
+- GLOBAL FRAME SOFTNESS. Background gradient energy also dropped (12.02 -> 9.78 on the trackside band). Distant grandstand crowd, hoardings and hills are mushier than r2. The frame reads soft rather than fast.
 
-**Defect:** Kerbs read as flat painted ribbon. At 3x the red/white transitions are 4-6 px soft ramps, the white is a flat grey-white with no aggregate, no dirt and no rubber pickup, and there is no visible rib relief or inter-rib shadow line despite `kerbStripe({ ribs })` existing. In F1 24 a kerb at that distance shows individual raised ribs each casting a hard shadow, plus black tyre scrub on the leading edge.
+- MINIMAP LOST INFORMATION. r2 had S1/S2/S3 sector markers and a 'CIRCUIT MAP' label under the track outline; r3 has neither. Sector state is no longer readable from the map.
 
-**Prescribed fix:** Increase `normalScale` on the kerb maps and add real rib geometry (or a parallax ridge) so each rib casts its own shadow line; sharpen the stripe boundary in `kerbStripe` to a ~1-texel transition and raise anisotropic filtering; overlay a rubber-scrub decal on the track-side third of every kerb.
-
-## 12. [MINOR] src/track/environment.js
-
-**Defect:** TecPro/water barriers in the `wide` foreground are unweathered primary-plastic red and blue at full saturation, evenly spaced at identical intervals, with no shading variation, no dirt, no scuffs and no strap detail — they read as toy building blocks and they are the most saturated objects in an otherwise desaturated frame.
-
-**Prescribed fix:** Desaturate the base colours by ~25%, add a grime gradient darkening the bottom third, scuff the leading corners, and jitter spacing by ±0.15 m and yaw by ±3 degrees. Add the black strap/bolt line that runs across a real TecPro stack.
-
-## 13. [MINOR] src/track/environment.js
-
-**Defect:** Mown stripes on the open field are ~20 m wide, change direction mid-field with a visible seam, and generate a strong diagonal moiré in the mid-distance in both `wide` and `gstand`. The 158 m parcel mosaic boundary shows as a hard-edged diagonal tan band that reads as a texture seam rather than a field edge.
-
-**Prescribed fix:** Drop the stripe period to 4–6 m (an agricultural mower cut, not a golf fairway), keep the contrast under 8% in luminance, and clamp the amplitude to zero beyond ~250 m so the stripes fade out before they can alias. Give each parcel its own stripe azimuth but separate parcels with a hedgerow, ditch or fence line so the direction change has a visible cause instead of being a naked seam.
-
-## 14. [MINOR] src/track/environment.js
-
-**Defect:** A flat, fully saturated cyan rectangle sits on the barrier in the `wide` frame with no shading, no frame and no depth — it reads as a stray UI element composited into the world rather than a blue flag or a signage board.
-
-**Prescribed fix:** If it is a flag panel, give it a pole, a hem, a fabric material (`fabric()` is right there), a shading term and the flag's actual proportions; if it is a sign, give it a frame, a bracket and a matte painted material. Nothing in a photographed circuit is unshaded flat cyan.
+- NEW GHOSTING ARTIFACTS. shots/r3-motion-hud.png has translucent dark smears bleeding off the car's silhouette onto the tarmac either side of it (around x 620-700 and x 900-1050, y 550-700), plus flat grey out-of-focus discs scattered on the road near the car. Neither existed in r2.

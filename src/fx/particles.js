@@ -115,7 +115,14 @@ function smokePuffAtlas(cell = 256) {
           // Hard vignette to zero at the cell border: no square seams.
           const edge = Math.max(Math.abs(u), Math.abs(v)) * 2;
           a *= Math.max(0, 1 - Math.pow(edge, 4));
-          a = Math.min(1, a * 1.5);
+          // SOFT KNEE, NOT A CLAMP. `min(1, a * 1.5)` clipped: the product of the
+          // three noise octaves sits around 0.85 through the whole body of a puff,
+          // so x1.5 saturated everything but the rim to alpha 1 and the sprite
+          // came out as a FLAT-TOPPED DISC with a soft edge — which is exactly
+          // what the review logged as "flat grey out-of-focus discs on the road".
+          // An exponential knee never reaches 1, so the billow gradient survives
+          // all the way into the core and a puff reads as gas at any magnification.
+          a = 1 - Math.exp(-a * 1.75);
           // Thickness drives the self-shadow: contrasty, and billowed by the
           // low-frequency octave so the lit rim follows the puff's lobes.
           const thick = Math.min(1, Math.pow(d, 0.75) * (0.55 + 0.75 * n1) * 1.25);
@@ -209,6 +216,8 @@ uniform vec2  uHalfRes;
 uniform vec3  uCamVel;       // world m/s of the camera itself
 uniform float uCamRel;       // 1 = streak along APPARENT motion, 0 = world motion
 uniform float uMaxStreak;    // pixel cap on the streak (also caps sprite fill)
+uniform float uMaxPx;        // 0 = unbounded; else fade the sprite out as it fills
+                             // the frame, so nothing can sit ON the lens
 
 varying float vLife;
 varying vec3  vColour;
@@ -219,6 +228,7 @@ varying float vSizePx;
 varying float vLenPx;
 varying vec2  vDir;
 varying float vAlpha;
+varying float vBig;
 
 void main() {
   vLife = aLife;
@@ -268,6 +278,20 @@ void main() {
   px += lenPx * 2.0;
 #endif
   vSizePx = clamp( px, 1.0, 1024.0 );
+  // SCREEN-SIZE CEILING. A world-space sprite the camera drives INTO grows
+  // without bound: the tarmac shimmer is spawned 30-120 m down the road, lives
+  // ~3 s, and a chase camera at 93 m/s covers 280 m in that time — so it runs
+  // straight through the layer and the measured peak sprite was 1347 px across,
+  // a full-screen disc of displaced framebuffer sitting on the lens. That is the
+  // "pale circular blob / dirt on the sensor" the review logged. Fading a sprite
+  // out as it approaches the near plane is the standard billboard fix and it is
+  // free: the sprites it kills are the ones that were about to cost the most
+  // fill. Anything used at a sane scale (an exhaust plume is ~60 px) never sees it.
+  vBig = 1.0;
+  if ( uMaxPx > 0.0 ) {
+    vBig = clamp( ( uMaxPx * 1.75 - vSizePx ) / ( uMaxPx * 0.75 ), 0.0, 1.0 );
+    vSizePx = min( vSizePx, uMaxPx * 1.75 );
+  }
   vLenPx = lenPx;
   vDir = dir;
   gl_PointSize = vSizePx;
@@ -310,6 +334,7 @@ varying float vSizePx;
 varying float vLenPx;
 varying vec2  vDir;
 varying float vAlpha;
+varying float vBig;
 
 float viewDepth( float d ) {
   // perspectiveDepthToViewZ, returned positive (metres in front of the eye).
@@ -379,7 +404,7 @@ void main() {
 
   if ( alpha <= 0.0 ) discard;
 
-  float fade = smoothstep( 0.0, uFadeIn, vLife ) * ( 1.0 - smoothstep( uFadeOut, 1.0, vLife ) );
+  float fade = smoothstep( 0.0, uFadeIn, vLife ) * ( 1.0 - smoothstep( uFadeOut, 1.0, vLife ) ) * vBig;
 
   // --- soft particles ------------------------------------------------------
 #ifdef SOFT
@@ -437,7 +462,15 @@ void main() {
   float amp = alpha * vAlpha * ( 1.0 - abs( vLife * 2.0 - 1.0 ) );
   vec2 suv = clamp( gl_FragCoord.xy / uRes + sub * uRefract * amp, 0.002, 0.998 );
   vec3 bg = texture2D( uScene, suv ).rgb;
-  gl_FragColor = vec4( bg * vColour, alpha * fade * uOpacity );
+  // vAlpha IS THE COMPOSITE WEIGHT, not just the offset amplitude. This used to
+  // composite the displaced framebuffer at the swirl mask's own alpha — up to
+  // 1.0 at the sprite centre — so a heat sprite REPLACED the background with a
+  // copy of itself shifted by up to uRefract (0.013 of the screen = 21 px at
+  // 1600 wide). A 0.22-alpha tarmac shimmer therefore drew as a hard, fully
+  // opaque smeared disc instead of as a faint wobble, which is the other half of
+  // the "lens smudge" defect. Blending it at the particle's real density is both
+  // correct (a thin hot pocket bends only a fraction of the light) and subtle.
+  gl_FragColor = vec4( bg * vColour, alpha * fade * uOpacity * vAlpha );
   return;
 #endif
 
@@ -521,6 +554,7 @@ class Pool {
         uCamVel: { value: new THREE.Vector3() },
         uCamRel: { value: o.camRel ?? 0 },
         uMaxStreak: { value: o.maxStreak ?? 120 },
+        uMaxPx: { value: o.maxPx ?? 0 },
         uFadeIn: { value: o.fadeIn ?? 0.10 },
         uFadeOut: { value: o.fadeOut ?? 0.45 },
         uOpacity: { value: o.opacity ?? 1 },
@@ -807,8 +841,21 @@ const SKID_SATURATE = 0.0016;
 const SKID_DECAY = 20;
 /** Upper bound on one strike, so an impact flash cannot drain the pool. */
 const SKID_MAX = 1.6;
-/** A kerb stands this far proud of the tarmac, so it bites that much earlier. */
-const KERB_PROUD = 0.011;
+/**
+ * A kerb stands this far proud of the tarmac, so it bites that much earlier.
+ *
+ * 11 mm was under a quarter of a real sawtooth kerb's 40-50 mm rise, and the
+ * consequence was measurable: in the `chase` capture the car is sitting on the
+ * inside kerb of a right-hander with its right-hand suspension travel at 1.8 mm
+ * (a right-hander ROLLS THE CAR OFF its inside wheels, so the corner unloads
+ * exactly where the kerb is), giving the right-hand skids an intrusion of
+ * -4.6 mm. A car straddling a kerb — the single most reliable spark source there
+ * is, and the shot every broadcast cuts to — therefore threw nothing at all.
+ * 20 mm is still less than half a real kerb and it puts that same frame 6.4 mm
+ * inside the bite. `st.kerb` decays over ~110 ms, so the shower stops with the
+ * kerb rather than trailing down the following straight.
+ */
+const KERB_PROUD = 0.020;
 
 const SURFACE_CHIP = {
   track: [0.10, 0.10, 0.11],
@@ -850,7 +897,7 @@ export class Particles {
 
     this.dust = new Pool(scene, {
       count: o.maxDust ?? 1400, map: puff, atlas: 2, blending: N, opacity: 1.0,
-      fadeIn: 0.06, fadeOut: 0.26, spin: 0.8, soft: 0.9, sorted: true,
+      fadeIn: 0.06, fadeOut: 0.26, spin: 0.8, soft: 0.9, sorted: true, maxPx: 240,
       turbulence: 1.1, turbScale: 0.5, wind: 0.7, growDecay: 1.4,
       defines: ['LIT', 'SOFT'], renderOrder: 20,
     });
@@ -900,9 +947,17 @@ export class Particles {
     });
 
     this.haze = new Pool(scene, {
+      // maxPx: a refractive sprite is the one family that CANNOT be allowed to
+      // fill the frame — it carries a copy of the framebuffer, so a big one is a
+      // smear rather than a soft blob. 150 px fades out from 262 px, which no
+      // legitimate plume ever reaches (an exhaust column is ~60 px at chase
+      // range) and which the overtaken tarmac shimmer used to blow past by 9x.
+      // SOFT: without a depth fade a 2 m disc lying on the road pops on and off
+      // in one frame as its single point depth crosses the tarmac.
       count: o.maxHaze ?? 300, map: swirl, atlas: 1, blending: N, opacity: 1.0,
       fadeIn: 0.14, fadeOut: 0.30, spin: 0.4, refract: 0.013, turbulence: 0.55,
-      defines: ['REFRACT'], renderOrder: 23,
+      soft: 1.6, maxPx: 150,
+      defines: ['REFRACT', 'SOFT'], renderOrder: 23,
     });
 
     this.wind = new Pool(scene, {
@@ -1009,7 +1064,10 @@ export class Particles {
         grow: (1.5 + this.rng() * 1.2) * scale,
         lifetime: (1.3 + this.rng() * 1.5) * (0.6 + density * 0.7),
         colour: col,
-        alpha: (0.15 + this.rng() * 0.13) * density,
+        // The puff atlas' soft knee tops out at ~0.83 instead of clipping to 1,
+        // so every alpha in this file is scaled by ~1.2 to hold the same optical
+        // depth as before. The gain is entirely in the gradient, not the density.
+        alpha: (0.18 + this.rng() * 0.16) * density,
         seed: this.rng(), drag: 1.35, gravity: 0.30,
       });
     }
@@ -1030,7 +1088,7 @@ export class Particles {
         grow: 1.3 + this.rng() * 1.0,
         lifetime: 4.5 + this.rng() * 4.0,
         colour: o.colour ?? [0.66, 0.72, 0.88],
-        alpha: 0.055 + this.rng() * 0.05,
+        alpha: 0.066 + this.rng() * 0.06,
         seed: this.rng(), drag: 0.55, gravity: 0.16,
       });
     }
@@ -1154,7 +1212,7 @@ export class Particles {
         grow: 1.5 + this.rng() * 1.1,
         lifetime: 0.75 + this.rng() * 0.85,
         colour: o.colour ?? [0.78, 0.83, 0.92],
-        alpha: 0.22 + this.rng() * 0.18,
+        alpha: 0.26 + this.rng() * 0.21,
         seed: this.rng(), drag: 1.7, gravity: -2.4,
       });
     }
@@ -1347,10 +1405,18 @@ export class Particles {
         // low, flat rubber-dust wake that hugs the tarmac behind the diffuser
         // and is gone within a second. It is still an order of magnitude below
         // the rate that once filled the whole corner with haze.
+        // SIZE, NOT RATE, IS WHAT MADE THIS READ AS DISCS. At grow 0.85 (jittered
+        // to 1.6) over a 0.6 s life (jittered to 1.23 s) a single film puff
+        // reached ~0.9 m of RADIUS — a two-metre pale blob lying on the tarmac a
+        // car's length behind the diffuser, measured at 340 px across in the
+        // `hud` capture. Road film is not a smoke screen: it is a lot of small
+        // parcels. Half the growth, three-quarters the birth size, two-thirds the
+        // density and 1.5x the count keeps exactly the same amount of matter in
+        // the air while changing the grain from "discs" to "dust".
         if (speed > 30 && lod > 0.4) {
-          this.emitDust(_p, _v, speed * 0.0090 * lod * dt * 60, {
-            surface: 'track', density: 0.20, grow: 0.85, lifetime: 0.60,
-            size: 0.11, rise: 0.22,
+          this.emitDust(_p, _v, speed * 0.0135 * lod * dt * 60, {
+            surface: 'track', density: 0.13, grow: 0.34, lifetime: 0.55,
+            size: 0.080, rise: 0.20,
           });
         }
       } else {
@@ -1371,7 +1437,13 @@ export class Particles {
       if (v.brakeTemp[i] > 620 && v.controls.brake > 0.4 && lod > 0.4) {
         _q.copy(v.position).addScaledVector(_fwd, -1.98).addScaledVector(_rgt, side * 0.55);
         _q.y += 0.30;
-        this.emitDust(_q, _v, 3.5 * lod * dt * 60, { colour: [0.20, 0.17, 0.16], density: 0.45 });
+        // Explicit small parcels: the emitter's defaults (0.14 m growing at
+        // 1.2 m/s for 1.4 s) are sized for a gravel excursion, and brake dust
+        // borrowing them put 1.5 m grey domes on the rear wheels under braking.
+        this.emitDust(_q, _v, 4.5 * lod * dt * 60, {
+          colour: [0.20, 0.17, 0.16], density: 0.34,
+          size: 0.065, grow: 0.45, lifetime: 0.70, rise: 0.55,
+        });
       }
     }
 
@@ -1397,7 +1469,10 @@ export class Particles {
       if (v.brakeTemp[i] > 700 && v.controls.brake > 0.45 && lod > 0.4) {
         _q.copy(v.position).addScaledVector(_fwd, 1.62).addScaledVector(_rgt, side * 0.60);
         _q.y += 0.28;
-        this.emitDust(_q, _v, 4 * lod * dt * 60, { colour: [0.22, 0.185, 0.17], density: 0.5 });
+        this.emitDust(_q, _v, 5 * lod * dt * 60, {
+          colour: [0.22, 0.185, 0.17], density: 0.38,
+          size: 0.060, grow: 0.42, lifetime: 0.65, rise: 0.60,
+        });
         this.emitHeatHaze(_q, _v, 1.2 * lod * dt * 60, { size: 0.10, alpha: 0.55, rise: 0.9, lifetime: 0.4 });
       }
       if (wetness > 0.12 && speed > 10) this.emitSpray(_p, _v, wetness * speed * 0.16 * lod * dt * 60);
@@ -1514,21 +1589,32 @@ export class Particles {
     cam.getWorldDirection(_tmp);
 
     if (this.tarmacShimmer > 0 && this._refractOK) {
-      this._shimmerAcc += dt * 15 * this.tarmacShimmer;
+      this._shimmerAcc += dt * 11 * this.tarmacShimmer;
       const n = Math.floor(this._shimmerAcc);
       this._shimmerAcc -= n;
+      // SHIMMER IS A FAR-FIELD PHENOMENON. You see the road boil at 100 m; you
+      // never see it on your own bonnet, because the effect is an integral along
+      // a long grazing path through hot air. It was spawned at 30-120 m with a
+      // 1.8-3.2 s life, and a chase camera closing at up to 93 m/s covers 280 m
+      // in that time — so it overran its own shimmer layer every single frame and
+      // the sprites finished their lives ON the lens. Push the layer out, scale
+      // the push with how fast the camera is actually travelling, and shorten the
+      // life so a sprite dies before the camera can reach it.
+      const closing = Math.min(60, this._camVel.length() * 1.35);
       for (let i = 0; i < n; i++) {
-        // A shallow layer over the mid-ground, where the road meets the horizon.
-        const dist = 30 + this.rng() * 90;
+        const dist = 58 + closing + this.rng() * 95;
         _p.copy(cam.position).addScaledVector(_tmp, dist);
         _p.x += (this.rng() - 0.5) * dist * 0.24;
         _p.z += (this.rng() - 0.5) * dist * 0.24;
         _p.y = this._playerPos.y + 0.15 + this.rng() * 0.85;
         _v.set(0, 0.35 + this.rng() * 0.35, 0);
         this.haze.spawn(_p, _v, {
-          size: 0.8 + this.rng() * 1.6, grow: 0.45,
-          lifetime: 1.8 + this.rng() * 1.4,
-          colour: [1, 1, 1], alpha: 0.22,
+          size: 0.7 + this.rng() * 1.3, grow: 0.45,
+          lifetime: 1.1 + this.rng() * 0.9,
+          // Now that REFRACT composites at the particle's own alpha this is a
+          // real density, not a no-op: a 10% wobble, which is what a heat
+          // boundary 100 m down a straight actually costs you.
+          colour: [1, 1, 1], alpha: 0.10,
           seed: this.rng(), drag: 0.6, gravity: 0.2,
         });
       }

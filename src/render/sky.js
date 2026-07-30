@@ -392,6 +392,9 @@ float remap01( float x, float lo, float hi ) {
  * condensation level); the crown tapers over most of the depth.
  */
 float heightProfile( float h, float typ ) {
+  // h may be pushed outside 0..1 by the per-system altitude lift; both ramps
+  // already return 0 there, which is what makes the lift move mass instead of
+  // smearing it against a clamp.
   float baseIn = smoothstep( 0.0, mix( 0.035, 0.10, typ ), h );
   float topOut = 1.0 - smoothstep( mix( 0.34, 0.58, typ ), mix( 0.78, 1.06, typ ), h );
   // Slight waist so the widest part sits low: cumulus are wider than they are
@@ -410,24 +413,40 @@ float heightProfile( float h, float typ ) {
  *
  * far is the normalised distance from the viewer (ro sits on the +Y axis, so
  * |p.xz| IS the ground distance to the parcel) and drives the whole horizon
- * hierarchy: less coverage, much less vertical development, and a squashed
- * height profile.
+ * hierarchy: much less vertical development, a squashed height profile, and —
+ * see below — MORE apparent coverage, not less.
+ *
+ * lift is a per-system altitude offset in units of the slab thickness. A real
+ * sky does not condense every parcel at one level: different air masses have
+ * different lifting condensation levels, and it is that spread of bases that
+ * stops a cumulus field reading as one painted cotton-wool band at a single
+ * height. It is a shift of h INSIDE the marched shell, never a change to the
+ * shell itself, so the ray/slab intersection stays exact.
  */
-void cloudCell( vec3 p, out float cov, out float typ, out float far ) {
+void cloudCell( vec3 p, out float cov, out float typ, out float far, out float lift ) {
   vec3 q = ( p + uCloudOffset ) * uCloudScale;
   float region  = vnoise3( q * 0.0000165 + 19.0 );
   float region2 = vnoise3( q * 0.0000505 + 4.5 );
+  float region3 = vnoise3( q * 0.0000330 + 63.0 );
   far = smoothstep( 6500.0, 78000.0, length( p.xz ) );
   cov = clamp( uCloudCoverage * ( 0.40 + 1.15 * region ) * ( 0.80 + 0.40 * region2 ), 0.0, 0.95 );
-  cov *= 1.0 - 0.30 * far;
+  // PERSPECTIVE CONVERGENCE. A shallow ray crosses many more cells of the deck
+  // than a steep one, so a cumulus field reads as progressively MORE solid
+  // toward the horizon until it closes into a defined band — that convergence
+  // is the entire depth cue an establishing shot has, and thinning coverage
+  // with distance (which is what this line used to do) deleted it.
+  cov = clamp( cov * ( 1.0 + 0.44 * far ), 0.0, 0.96 );
   typ = clamp( 0.16 + 1.20 * region2, 0.0, 1.0 ) * ( 1.0 - 0.66 * far );
+  // Spread of condensation levels, collapsing toward one level far away (where
+  // the whole deck is squashed into the bottom of the slab anyway).
+  lift = ( region3 - 0.42 ) * 0.30 * ( 1.0 - 0.75 * far );
 }
 
 /**
  * Low-frequency silhouette in 0..1, NOT scaled by uCloudDensity. Cheap enough
  * to be the light march's density and the view march's empty-space skip test.
  */
-float cloudShape( vec3 p, float cov, float typ, float far ) {
+float cloudShape( vec3 p, float cov, float typ, float far, float lift ) {
   float h = ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness;
   if ( h < -0.03 || h > 1.03 ) return 0.0;
   h = clamp( h, 0.0, 1.0 );
@@ -442,7 +461,10 @@ float cloudShape( vec3 p, float cov, float typ, float far ) {
   // Upper bound < 1 so the cores actually reach density 1 instead of asymptoting.
   float d = remap01( base, 1.0 - cov, 1.0 - cov * 0.52 );
   if ( d <= 0.0 ) return 0.0;
-  return d * heightProfile( h, typ ) * ( 1.0 - 0.26 * far );
+  // The distance term is a mild softening only. It used to remove a quarter of
+  // the density on top of a coverage cut and a 55% detail cut, and the three
+  // together are what turned the far deck into a featureless pale wash.
+  return d * heightProfile( h - lift, typ ) * ( 1.0 - 0.10 * far );
 }
 
 /**
@@ -477,7 +499,7 @@ float cloudDetail( vec3 p, float dBase, float far ) {
  * cloud lights like a smooth ball.
  */
 float cloudLightDepth( vec3 p, vec3 sun, vec3 ta, vec3 tb, float jitter,
-                       float cov, float typ, float far ) {
+                       float cov, float typ, float far, float lift ) {
   float ds = uCloudThickness * 0.062;
   // Jittered start AND a jittered spiral phase, both shared with the view
   // march. Without them the handful of geometric strides quantise
@@ -488,13 +510,13 @@ float cloudLightDepth( vec3 p, vec3 sun, vec3 ta, vec3 tb, float jitter,
   for ( int i = 0; i < CLOUD_LIGHT_STEPS; i ++ ) {
     float a = float( i ) * 2.39996 + jitter * 6.2831853;   // golden-angle spiral
     vec3 off = ( ta * cos( a ) + tb * sin( a ) ) * t * 0.33;
-    acc += cloudShape( p + sun * t + off, cov, typ, far ) * uCloudDensity * ds;
+    acc += cloudShape( p + sun * t + off, cov, typ, far, lift ) * uCloudDensity * ds;
     t += ds;
     ds *= 1.45;
   }
   // One long stride for the mass further up-sun: cheap self-shadowing from the
   // rest of the layer, which is what darkens the underside of a deep cumulus.
-  acc += cloudShape( p + sun * ( t + uCloudThickness * 0.9 ), cov, typ, far )
+  acc += cloudShape( p + sun * ( t + uCloudThickness * 0.9 ), cov, typ, far, lift )
        * uCloudDensity * uCloudThickness * 0.85;
   return acc;
 }
@@ -568,9 +590,9 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, float dither,
     float ds = dsUnit * ( 1.0 + t * CLOUD_LOD_RATE );
     vec3 p = ro + rd * t;
 
-    float cov, typ, far;
-    cloudCell( p, cov, typ, far );
-    float dBase = cloudShape( p, cov, typ, far );
+    float cov, typ, far, lift;
+    cloudCell( p, cov, typ, far, lift );
+    float dBase = cloudShape( p, cov, typ, far, lift );
 
     if ( dBase <= 0.0015 ) {
       t += ds * 2.2;              // empty-space skip on the cheap silhouette
@@ -595,7 +617,7 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, float dither,
       float alt = clamp( ( length( p ) - R_GROUND - uCloudBase ) / uCloudThickness, 0.0, 1.0 );
       // Once the interior has gone dark the shadow term stops mattering, so stop
       // paying for it and reuse the last one. Worth ~15% of the march.
-      if ( transmittance > 0.16 ) ld = cloudLightDepth( p, sun, ta, tb, dither, cov, typ, far );
+      if ( transmittance > 0.16 ) ld = cloudLightDepth( p, sun, ta, tb, dither, cov, typ, far, lift );
       float tau = ld * uCloudAbsorption;
 
       // MULTIPLE SCATTERING, as a sum of successively dimmer, more attenuated,
@@ -815,13 +837,29 @@ void main() {
   float cloudDist;
   vec3 cloud = marchClouds( ro, dir, sun, dither, cloudT, cloudDist );
   if ( cloudT < 0.999 ) {
-    // Aerial perspective on the cloud layer itself: distant cloud fades into the
-    // horizon haze, which is what gives the sky its sense of scale. The fade now
-    // COMPLETES (well inside CLOUD_RANGE), so the deck dissolves into the
-    // skyline band instead of ending at a visible march cut-off.
-    float fade = smoothstep( 24000.0, 66000.0, cloudDist );
-    cloud = mix( cloud, uSkyHorizon * ( 1.0 - cloudT ), fade );
-    cloudT = mix( cloudT, 1.0, fade );
+    // AERIAL PERSPECTIVE ON THE DECK — an EXTINCTION, not an erasure.
+    //
+    // This was the single line that emptied the establishing shots. The cloud
+    // base is 1.8 km up, so the ground distance to the layer is 1800/tan(theta):
+    // 16 km at 6 degrees, 34 km at 3, 52 km at 2, 100 km at 1. The old
+    // smoothstep(24 km, 66 km) therefore COMPLETED — colour replaced by the flat
+    // horizon probe and alpha driven to zero — for every ray below about 2.5
+    // degrees of elevation. Measured, the wide rig sees elevations 0..6.3 and
+    // the tv rig 0..0.1, so the entire cloud layer was being deleted in exactly
+    // the two shots that are nothing but horizon sky. Meanwhile chase and grid
+    // look up to 13 degrees, which is why their clouds were fine and the fix for
+    // them never reached the wide frame.
+    //
+    // Beer's law against a 92 km haze scale instead, and the ALPHA only loses
+    // just over half of what the colour does: a cumulus band 60 km away goes pale
+    // and low-contrast — which is correct — but it is still unmistakably there,
+    // which is the whole depth cue. The target is the horizon probe pulled toward
+    // its own luminance, because haze is broadband scatter and is less saturated
+    // than the clear-sky radiance the probe measures.
+    float fade = 1.0 - exp( -cloudDist / 92000.0 );
+    vec3 hazeCol = mix( uSkyHorizon, vec3( dot( uSkyHorizon, vec3( 0.2126, 0.7152, 0.0722 ) ) ), 0.35 );
+    cloud = mix( cloud, hazeCol * ( 1.0 - cloudT ), fade );
+    cloudT = mix( cloudT, 1.0, fade * 0.55 );
     sky = sky * cloudT + cloud;
   }
 
@@ -1079,7 +1117,13 @@ export class Sky {
       defines: {
         ATMO_STEPS: 16, ATMO_LIGHT_STEPS: 5,
         CLOUD_STEPS: 128, CLOUD_LIGHT_STEPS: 6,
-        CLOUD_DS_FRAC: '0.053', CLOUD_LOD_RATE: '0.000111', CLOUD_RANGE: '72000.0',
+        // CLOUD_RANGE must cover the whole chord a GRAZING ray cuts through the
+        // slab, because the aerial fade no longer completes and can no longer
+        // hide a march cut-off. From 220 m the tangent ray meets the 1.8 km base
+        // at ~98 km and leaves the 3.25 km top at ~200 km, so the chord is
+        // ~105 km. It costs nothing: those rays are travelling through cloud, so
+        // the transmittance break fires long before the range does.
+        CLOUD_DS_FRAC: '0.053', CLOUD_LOD_RATE: '0.000111', CLOUD_RANGE: '116000.0',
       },
       vertexShader: SKY_VERT,
       fragmentShader: SKY_FRAG,
