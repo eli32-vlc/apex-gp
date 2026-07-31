@@ -13,20 +13,21 @@ scoring frames in a blind comparison against the real game, looping until it sto
 
 | | |
 |---|---|
-| **Elapsed wall-clock** | 38 h 17 m (2026-07-29 11:58 → 2026-07-31 02:15 BST) |
-| **Agent wall-clock** | 18.1 h across 9 completed workflow runs |
-| **Workflow runs** | 10 (9 completed, 1 in flight at time of writing) |
+| **Elapsed wall-clock** | 38 h 37 m (2026-07-29 11:58 → 2026-07-31 02:35 BST) |
+| **Agent wall-clock** | 19.3 h across 10 workflow runs |
+| **Workflow runs** | 10, all completed |
 | **Agents dispatched** | 137 |
-| **Agents completed** | 66 |
+| **Agents completed** | 70 |
 | **Agents killed by infrastructure** | 67 |
-| **Sub-agent tokens** | 21,211,051 |
-| **Sub-agent tool calls** | 10,217 |
-| **Game source** | 42,783 lines across 23 modules |
+| **Sub-agent tokens** | 22,039,664 |
+| **Sub-agent tool calls** | 10,664 |
+| **Game source** | 42,795 lines across 23 modules |
 | **Permanent harness** | 327 lines (3 tools) |
 | **Agent-written diagnostics** | 136 throwaway scripts, 6,488 lines |
-| **Screenshots captured** | 2,021 PNGs (3.3 GB) |
-| **Git commits** | 12 |
+| **Screenshots captured** | 2,031 PNGs (3.3 GB) |
+| **Git commits** | 15 |
 | **Critic score** | 47 → 58.3 → 64.0 → 67.3 / 100 |
+| **Ships** | build green · **14/14 playability** · **15.66 ms** @1080p · 0 console errors |
 
 Note the ratio that matters most: **67 of 137 agents were killed by session limits or API
 500s, not by the work.** Every round was checkpointed to git precisely because half of them
@@ -256,11 +257,36 @@ headroom for a highlight, no room for a dark reflected-track band. Every fix aim
 `envMapIntensity`, `metalness` and `clearcoat` had been working correctly and being clipped
 away.
 
-### Final round — Regressions only
+### Final round — Regressions, then ship
 
 Scoped to the four measured regressions (clipped paint, carbon overshooting into khaki, front
 wing collapsing to a black mass at −37.3% edge energy, grass going fluorescent chartreuse and
 leaking into the IBL), then playability, performance and docs.
+
+**The clipped-paint root cause turned out to be a category error.** The team's brand hex
+`#c8102e` was being used directly as a *reflectance*: 0.578 linear in red against 0.005 in
+green. A sunlit diffuse term plus a metallic-basecoat specular on top of that pins the top of
+red and never leaves the bottom of green — which is why three rounds of `envMapIntensity` /
+`metalness` / `clearcoat` each moved the flank by about one code value. The fix separates the
+two meanings: `team.primary` stays the *display* colour (HUD dot, timing tower, hoardings,
+crowd kit all read it), and a new `team.basecoat` `#7e1f27` is what the body is actually
+*painted* with — same hue, red at 0.36 of its linear value, green lifted 2.6× off zero.
+
+**A dead control was found by insisting on real playability testing.** `E`/`Q` manual
+shifting was documented and wired in `vehicle.js`, but `engine.js` hard-coded
+`autoGearbox: true` and never forwarded the actions. Measured before the fix: at 309 km/h in
+8th, `Q` → still 8th. This had survived five rounds of visual critique because **screenshots
+cannot catch it** — the capture harness drives via autopilot. It was only caught by the ship
+agent driving the car with real key events for 67 seconds.
+
+The regression sweep found 18 changed cells across the nine shots and correctly triaged them:
+one genuine regression (the world-colour fix had shipped a second, unreported change pushing
+individual trees from ~138 m to 300 m, emptying the establishing shot's mid-ground — swept the
+threshold and shipped 200 m), with the rest explained as *intended* losses of detail. The
+`wheel` shot's 7 cells of "lost edge energy" were the removal of round 5's coral-like normal
+noise: **losing that edge energy was the deliverable, not a regression.** That distinction —
+between detail lost and noise removed — is the one thing `compare.mjs` cannot decide on its
+own, and it needed a human-style judgement call every time it fired.
 
 ---
 
@@ -320,6 +346,7 @@ Nine runs, five interrupted:
 | `wbjo2ecui` | 14 | 14 | 0 | — |
 | `wat0unqap` | 15 | 3 | 12 | session limit |
 | `wr25ezt1y` | 15 | 15 | 0 | — |
+| `wbae1h075` | 4 | 4 | 0 | — |
 
 **The recovery pattern that made this survivable:**
 
@@ -367,8 +394,32 @@ source.**
 
 ## 9. Honest assessment
 
+### It runs
+
+| | |
+|---|---|
+| Build | green — 181 ms, 1.62 MB / 508 kB gzip, zero errors |
+| Playability | **14/14** driven in a real browser with real key events |
+| Frame time @1080p | **15.66 ms** mean on `chase` (in budget); `tv` 11.06, `cockpit` 19.71, `hero` 22.41 |
+| Console | **0 errors** over 67 s of mixed input, and across all nine capture shots |
+
+Verified: throttle 0 → 15.9 m/s in 3 s; braking 5.2 → 0.0; steering yaw signs match
+`CONTRACT.md`; DRS activates at 303 km/h in-zone and releases; ERS drains under deployment;
+the 19-car AI field races (leaders 358–408 m in 6 s, 17/19 changed line); five-light start
+sequence; lap and sector timing rolls over correctly; 20 timing-tower rows and 20 minimap dots
+update live; 7 camera modes cycle.
+
+Sim cost is only 0.7–0.9 ms — it is all GPU. The top cost is the sky raymarch at 4.03 ms
+(AO 2.19, shadows 1.98). The ship agent confirmed there was no waste to reclaim there (drawn
+once per frame, casts no shadows, excluded from the G-buffer, IBL not re-baked) and
+deliberately **did not cut it**, because the remaining cost is the genuine 128-step cloud
+march and sky/AO/shadows are exactly the quality the critics credited. Documented rather than
+bought — the right call.
+
+### It does not look like F1 25
+
 **67.3/100** on a scale where 90 means a neutral viewer might pick either frame in a blind
-test. It is not at F1 25's level and the critics never said it was. The last blind comparison:
+test. The critics never said otherwise. The last blind comparison:
 
 > A neutral viewer picks the real F1 25 frame, and at `wheel` they do it in under a second,
 > on the tyre.
@@ -376,11 +427,28 @@ test. It is not at F1 25's level and the critics never said it was. The last bli
 What genuinely landed: the circuit reads as a grand prix venue; ground shadows are correct
 and readable; kerbs are real extruded castings that self-shadow; the HUD was called
 "something I'd genuinely accept on a broadcast overlay"; subject separation under motion blur
-works.
+works; and the paint finally has tonal range instead of a clipped vector-red flank.
 
-What did not: car materials are the weak axis (63) — clipped paint, carbon that has oscillated
-from cobalt to khaki without landing on graphite, and a tyre that is still one roughness field.
-Foliage is spheres, not leaf cards.
+What did not: car materials remain the weak axis (63) — the carbon has oscillated from cobalt
+to khaki without settling on graphite, and the tyre only got its three-zone roughness in the
+last round. Foliage is spheres, not leaf cards.
+
+The structural ceiling is that **everything is procedural geometry and procedurally-generated
+textures with no authored art**. A shipped F1 title has scanned cars, photogrammetry-derived
+circuits and hand-authored materials. Closing the last 20 points is an art-asset problem, not
+a code problem — which is exactly what the score decelerating from +11.3 to +5.7 to +3.3 per
+round was telling us.
+
+### What the loop was actually good at
+
+Not "making it prettier". Its real output was **eight root causes that no amount of
+parameter-tuning would have found**, each located by an agent that measured instead of
+guessing: the albedo-182 cloud term, the 6× unnormalised bloom chain, back-face-only shadow
+casters, the 3.0:1 sun-to-ambient ratio, `setWetness` silently invalidating every A/B test of
+the flank reflection, `castShadow = false` on kerbs that already had ribs, a brand hex used as
+a reflectance, and a hard-coded `autoGearbox` masking a dead control.
+
+Five of those had survived multiple rounds of confident, wrong fixes aimed at the symptom.
 
 The structural ceiling is that **everything is procedural geometry and procedurally-generated
 textures with no authored art**. A shipped F1 title has scanned cars, photogrammetry-derived
@@ -391,6 +459,9 @@ was telling us.
 ---
 
 ## 10. How to run it
+
+> Also in [`README.md`](README.md), which is the front door for the project itself.
+> This section is the same guide, kept here so this document stands alone.
 
 ### Play the game
 

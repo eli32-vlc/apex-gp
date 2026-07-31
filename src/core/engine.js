@@ -1049,6 +1049,8 @@ export class Engine {
     // same stream every capture.
     this._autoDriver = null;
     this._autopilot = true;
+    /** Latched by the first E/Q press; see the MANUAL GEARBOX note in `step()`. */
+    this._manualGearbox = false;
   }
 
   /**
@@ -1116,6 +1118,9 @@ export class Engine {
       this.rig.snap();
       this._camCut = true;
       this.particles.reset();
+      // A reset is a fresh start: hand the gearbox back to the auto box so the
+      // driver is never dumped on track holding a gear they forgot they picked.
+      this._manualGearbox = false;
     });
     const kick = () => this.audio.resume();
     window.addEventListener('pointerdown', kick, { once: true });
@@ -1146,7 +1151,29 @@ export class Engine {
       // The player car is driven by the AI unless a human is providing input.
       const s = this.input.state;
       const humanActive = Math.abs(s.steer) > 0.02 || s.throttle > 0.02 || s.brake > 0.02;
-      if (humanActive) {
+
+      // MANUAL GEARBOX — E / Q were documented and dead.
+      //
+      // `vehicle.js` fully implements a sequential shift (the `else` branch of
+      // its `controls.autoGearbox` test, `_shift(+1)` / `_shift(-1)` behind
+      // `_shiftLock`), but this block hard-coded `autoGearbox: true` and never
+      // forwarded `input.actions.shiftUp/shiftDown`, so the two keys reached
+      // nothing at all: measured at 309 km/h in 8th, a Q press left the gear at
+      // 8 and an E press left it at 8.
+      //
+      // Forwarding the flag alone is not enough. The auto box re-evaluates every
+      // step, so a downshift granted for one frame is undone by the upshift rule
+      // on the next — the driver has to be able to HOLD a gear. So the first
+      // deliberate shift latches the box into manual for the rest of the stint;
+      // `X` (reset) and handing the car back to the autopilot both restore auto.
+      //
+      // Captures are unaffected: they drive through the autopilot with no key
+      // input, so `_manualGearbox` never latches and `autoGearbox` stays true.
+      const shiftUp = this.input.actions.shiftUp;
+      const shiftDown = this.input.actions.shiftDown;
+      if (shiftUp || shiftDown) this._manualGearbox = true;
+
+      if (humanActive || ((shiftUp || shiftDown) && !this._autopilot)) {
         player.setControls({
           steer: s.steer, throttle: s.throttle, brake: s.brake,
           // The clutch pedal was collected by `input.js` and then dropped on the
@@ -1154,13 +1181,15 @@ export class Engine {
           // and a clutch start was impossible.
           clutch: s.clutch ?? 0,
           drs: s.drs, ers: s.ers,
-          autoGearbox: true,
+          autoGearbox: !this._manualGearbox,
+          shiftUp, shiftDown,
         });
         player.drsActive = s.drs && !!this.circuit.drsZoneAt(player.trackS);
         player.drsAvailable = !!this.circuit.drsZoneAt(player.trackS);
         this._autopilot = false;
       } else if (!this._autopilot) {
         this._autopilot = true;
+        this._manualGearbox = false;
       }
       if (this._autopilot) this._driveAutopilot(dt);
     }

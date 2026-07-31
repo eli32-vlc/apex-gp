@@ -853,8 +853,61 @@ const PAINT_ENV = [0.94, 0.80, 0.75];
 
 /** Gloss carbon: [ambient, reflection, specular desaturation]. */
 const CARBON_ENV = [1.30, 1.10, 0.55];
-/** Matte carbon — see the cobalt note on `apexEnvGain.z`. */
-const CARBON_MATTE_ENV = [1.05, 1.05, 0.80];
+/**
+ * Matte carbon — see the cobalt note on `apexEnvGain.z`.
+ *
+ * ROUND 6. Round 5 killed the cobalt by taking the weave albedo up an order of
+ * magnitude (0.0023..0.0055 linear -> 0.0205..0.0395) and leaning on DIFFUSE for
+ * the read. That works at noon and fails at golden hour: a diffuse-dominated
+ * surface wears the light's own colour, so `beauty` measured the sunlit endplate
+ * at 78.9/61.5/40.8, sat 0.483, luma 63.7 — cardboard. No layup is a luma-64
+ * warm tan under any sun.
+ *
+ * The correction is a rebalance, NOT a return to r4: keep the physical albedo in
+ * the shared weave (gloss `carbon`, the rear plane and the mirror pods, still
+ * wants it), pull matte carbon's own reflectance down with `carbonMatte.color`,
+ * and buy the luminance back on the SPECULAR side where the desaturation lever
+ * lives — so the part gets brighter without getting more coloured. Measured on
+ * `beauty`, endplate patch (760,610,60,60), with the sunlit-tarmac reference in
+ * the same frame at 77.5/64.0/51.9 sat 0.334 as the scene's neutral floor:
+ *
+ *     r5 shipped                              78.9/61.5/40.8  sat 0.483  Y 63.7
+ *     colour 0.55, reflection 1.50, cc 0.72   57.4/44.3/30.5  sat 0.470  Y 46.3
+ *     colour 0.40, reflection 1.90, cc 0.80   49.4/38.7/27.9  sat 0.434  Y 40.2
+ *     + cool albedo trim (this)               46.9/38.0/29.1  sat 0.378  Y 39.1
+ *
+ * i.e. luma 63.7 -> 39.1 and the chroma down to within 0.04 of a neutral surface
+ * standing in the same light. Below that the sun's own saturation is the floor
+ * and the only way past it is to make the carbon actively blue again.
+ *
+ * WHERE THE FRONT WING'S ELEMENT SEPARATION ACTUALLY COMES FROM. Swept as four
+ * live overrides on `front` against a reconstructed r5 in the same page
+ * (tools/_r5.mjs), reading `compare.mjs` edge energy on the two front-wing
+ * cells, plus the sky-facing floor plate on `beauty` (480,560,90,25):
+ *
+ *                                          r3c2    r3c3   floor plate Y
+ *     r5                                      0       0        118.6
+ *     colour trim only                     -5.0 %  -5.9 %        —
+ *     + reflection 1.90                    +0.4 %  +2.6 %      149.6
+ *     + coat roughness 0.20 -> 0.09        +7.0 %  +9.9 %      175.6
+ *     + coat 0.55 -> 0.80  (ships)        +13.8 % +14.1 %      192.8
+ *
+ * Two things fall out. The darker albedo Fix 2 needs COSTS about six points of
+ * element separation on its own, so most of the reflection increase is paying
+ * that back rather than adding gloss. And separation and the floor plate are the
+ * same term: the blades read against each other because adjacent panels face
+ * different parts of the probe, and a flat sky-facing panel is that same probe
+ * at full strength. There is no split available from this file — `carbon
+ * Matte` is one bucket and the floor, the endplates and the blades are all in
+ * it. The plate is a KNOWN, PRE-EXISTING defect (logged in rounds 2 and 3, at
+ * 118.6 before this change) and this round makes it worse in exchange for the
+ * element separation the review asked for. The real fix is local occlusion: a
+ * floor panel lives inside a wing box and sees the underside of the nose, not
+ * the zenith, and nothing in `Lighting.envScene` knows that.
+ */
+const CARBON_MATTE_ENV = [1.05, 1.90, 0.90];
+/** Wet endpoints for the same three, so the ramp in `setWetness` stays monotone. */
+const CARBON_MATTE_WET = [2.10, 0.50];
 
 /**
  * @param {object} team          entry from car/livery.js TEAMS
@@ -902,8 +955,16 @@ export function createCarMaterials(team, liveryMap) {
     // is near unity — so the crisp bright line r2 had along every element edge
     // is a CLEARCOAT product, and thinning the coat to 0.35 is what erased it.
     // Bumping the base lobe instead would have lit the whole panel.
-    clearcoat: gloss ? 1.0 : 0.55,
-    clearcoatRoughness: gloss ? 0.055 : 0.20,
+    // ROUND 6 takes the matte coat further the same way, 0.55 -> 0.80 at 0.20 ->
+    // 0.12, because that trailing-edge Schlick line is now doing double duty: it
+    // is also what separates the four front-wing blades from each other once the
+    // diffuse term is no longer bright enough to do it. `compare.mjs` on `front`
+    // scored r5 at edge -37.3 % in r3c3 against r4 — "one black mass with the
+    // element separation gone to mush" — and a crisper, brighter coat lobe is the
+    // only lever that puts contrast BETWEEN two adjacent dark panels rather than
+    // lifting both of them together.
+    clearcoat: gloss ? 1.0 : 0.80,
+    clearcoatRoughness: gloss ? 0.055 : 0.12,
     clearcoatNormalMap: flakeMetric,
     clearcoatNormalScale: new THREE.Vector2(0.10, 0.10),
     specularIntensity: 1.0,
@@ -949,7 +1010,19 @@ export function createCarMaterials(team, liveryMap) {
   // i.e. the cobalt is gone (B-R +38.7 -> +5.4, saturation 0.79 -> 0.32) at the
   // SAME luminance the frame had before, which is the half of this the review
   // was explicit about and the half a darker albedo would have failed.
-  carbonMatte.color = new THREE.Color(0xffffff);
+  //
+  // ROUND 6: white was right for the gloss bucket and wrong for this one. See
+  // the measured table on CARBON_MATTE_ENV — at 1.0 the matte parts are diffuse
+  // dominated and therefore wear the golden-hour sun's own hue. This is a
+  // reflectance trim, in LINEAR working space (setRGB, not a hex, so it is not
+  // silently sRGB-decoded a second time): ~0.38 of the shared weave albedo,
+  // which lands the bucket at 0.008..0.015 linear — the value a cured pre-preg
+  // panel under a satin coat actually measures — with a 3 % cool spread across
+  // the channels for the resin. Three per cent, not r4's nineteen: the cast has
+  // to survive as "graphite, slightly cool in shade" and never restack with a
+  // sky reflection into navy. It cannot, because the specular is now 0.90
+  // desaturated.
+  carbonMatte.color = new THREE.Color().setRGB(0.365, 0.385, 0.425, THREE.LinearSRGBColorSpace);
 
   // --- painted bodywork ----------------------------------------------------
   //
@@ -1241,10 +1314,15 @@ export function createCarMaterials(team, liveryMap) {
       // Wet carbon reflects a REAL image, so the desaturation that stops a dry
       // resin coat going cobalt is ramped out as the water film takes over.
       setEnvGain(carbon, CARBON_ENV[0], lerp(CARBON_ENV[1], 1.85, x), lerp(CARBON_ENV[2], 0.15, x));
-      carbonMatte.clearcoat = lerp(0.55, 0.95, x);
-      carbonMatte.clearcoatRoughness = lerp(0.20, 0.06, x);
-      setEnvGain(carbonMatte, CARBON_MATTE_ENV[0], lerp(CARBON_MATTE_ENV[1], 1.45, x),
-        lerp(CARBON_MATTE_ENV[2], 0.15, x));
+      carbonMatte.clearcoat = lerp(0.80, 0.95, x);
+      carbonMatte.clearcoatRoughness = lerp(0.12, 0.06, x);
+      // The wet endpoints move with the dry ones. The old pair (1.45, 0.15) was
+      // written against a dry reflection of 1.05; leaving it under a dry 1.90
+      // would have made a wet car reflect LESS than a dry one, and dropping the
+      // desaturation to 0.15 on top of the stronger gain is exactly the stack
+      // that produced cobalt carbon in the first place.
+      setEnvGain(carbonMatte, CARBON_MATTE_ENV[0], lerp(CARBON_MATTE_ENV[1], CARBON_MATTE_WET[0], x),
+        lerp(CARBON_MATTE_ENV[2], CARBON_MATTE_WET[1], x));
       tyre.roughness = lerp(baseRough.tyre, 0.42, x);
       setEnvGain(tyre, 0.60, lerp(0.45, 1.60, x));
       setEnvGain(metal, 1.0, lerp(1.50, 1.90, x));

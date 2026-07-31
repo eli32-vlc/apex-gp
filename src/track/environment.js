@@ -1424,63 +1424,158 @@ function treeMassTexture(key, o = {}) {
 /**
  * 2x2 atlas of broadleaf crowns.
  *
- * `foliageSprite` is a generic alpha blob: on a 7 m card it reads as a spiky
- * bottle-brush, because its edge detail is high-frequency in texture space and
- * the card is huge in world space. A crown wants the opposite — a few big lobes
- * with a lit upper-left, a shadowed underside, and an edge broken at the scale
- * of a BRANCH (about 1 m), not a leaf.
+ * THIS USED TO BE A PILE OF SHADED SPHERES, AND THAT IS ALL ANYONE SAW.
+ *
+ * The old build stamped ~240 filled `arc()`s per cell, each one carrying its own
+ * three-stop radial gradient — light at the upper-left, dark at the rim. A radial
+ * gradient inside a hard circular fill IS a rendered ball: at any size where the
+ * blob is more than a few pixels across, the eye reads sphere, and a crown built
+ * from them reads as bubble-wrap with hard circular terminators. It capped the
+ * `wide` shot on its own.
+ *
+ * A canopy is not made of balls, and the three things that make one read are:
+ *
+ *   1. ONE light direction for the WHOLE crown, not one per blob. Shading here
+ *      is a function of position in the crown only (`litAt`), so the mass has a
+ *      single lit shoulder and a single shadowed underside. Per-mark variation
+ *      is value jitter, never a gradient.
+ *   2. A silhouette broken at LEAF-CLUSTER scale. The outer 40 % of the crown is
+ *      not filled at all — it is built out of ~4 500 small elongated leaf marks
+ *      whose density falls off to nothing at the envelope, so `alphaTest` carves
+ *      a ragged, perforated edge instead of a circle. There is no filled disc
+ *      anywhere near the outline.
+ *   3. Structure INSIDE the mass: limbs that fork, and sky holes punched through
+ *      the crown so the background shows between the branches. A canopy with no
+ *      holes in it is a shrub.
+ *
+ * The envelope itself is a 3-octave angular wobble on an ellipse, so even the
+ * region the marks fill is not round.
  */
 function crownAtlas() {
   return canvasTexture('env/crowns', 1024, 1024, (ctx, w, h) => {
     ctx.clearRect(0, 0, w, h);
     const r = makeRng(hashSeed('crowns', 41));
     const C = w / 2;
+    // Foliage palette. B/G 0.72 at the base and 0.66 at the lit tip — the same
+    // argument as the turf ramp: leaves in sun are a desaturated yellow-green,
+    // and the old (34,44,24)/(118,132,66) pair at B/G 0.50 was the acid green
+    // the whole world was accused of.
+    const base = [34, 43, 32], tip = [104, 116, 77];
     for (let cell = 0; cell < 4; cell++) {
       const ox = (cell % 2) * C, oy = ((cell >> 1) & 1) * C;
-      // Envelope: a slightly squashed ellipse, different proportion per cell.
+      // Envelope: a squashed ellipse with a three-octave angular wobble, so the
+      // crown is lumpy before a single leaf is drawn.
       const rx = C * (0.40 + 0.06 * (cell % 2));
       const ry = C * (0.36 + 0.08 * ((cell >> 1) & 1));
       const cx = ox + C * 0.5, cy = oy + C * 0.52;
+      const p0 = r() * 6.2832, p1 = r() * 6.2832, p2 = r() * 6.2832;
+      const env = (a) => 1 + 0.19 * Math.sin(3 * a + p0) + 0.12 * Math.sin(5 * a + p1)
+        + 0.07 * Math.sin(9 * a + p2);
       ctx.save();
       ctx.beginPath();
       ctx.rect(ox, oy, C, C);
       ctx.clip();
-      // Lobes first (big), then twigs (small) to break the outline. The radii are
-      // a fraction of the CELL and must stay small against the envelope: at 0.46
-      // a single lobe covers the whole quadrant and the tree renders as a slab.
-      for (const [count, sMin, sMax] of [[22, 0.115, 0.190], [72, 0.055, 0.105], [150, 0.022, 0.048]]) {
-        for (let i = 0; i < count; i++) {
-          const a = r() * Math.PI * 2;
-          const rad = Math.pow(r(), 0.55);
-          const bx = cx + Math.cos(a) * rx * rad;
-          const by = cy + Math.sin(a) * ry * rad;
-          const br = C * lerp(sMin, sMax, r());
-          // Light from upper-left: the top of each lobe catches sky.
-          const up = clamp(1 - (by - (cy - ry)) / (2 * ry), 0, 1);
-          const j = 0.80 + r() * 0.40;
-          const base = [34, 44, 24], tip = [118, 132, 66];
-          const cr = lerp(base[0], tip[0], up * up) * j;
-          const cg = lerp(base[1], tip[1], up * up) * j;
-          const cb = lerp(base[2], tip[2], up * up) * j;
-          const g = ctx.createRadialGradient(bx - br * 0.32, by - br * 0.36, br * 0.08, bx, by, br);
-          g.addColorStop(0, `rgb(${cr * 1.28 | 0},${cg * 1.28 | 0},${cb * 1.20 | 0})`);
-          g.addColorStop(0.6, `rgb(${cr | 0},${cg | 0},${cb | 0})`);
-          g.addColorStop(1, `rgb(${cr * 0.50 | 0},${cg * 0.52 | 0},${cb * 0.58 | 0})`);
-          ctx.fillStyle = g;
+
+      /**
+       * ONE light for the crown. `t` runs 0 at the shadowed lower-right to 1 at
+       * the lit upper-left shoulder, with a small centre-darkening so the middle
+       * of the mass sits behind its own leaves.
+       */
+      const litAt = (x, y) => {
+        const nx = (x - cx) / rx, ny = (y - cy) / ry;
+        const dir = clamp(0.52 - ny * 0.62 - nx * 0.20, 0, 1);
+        const core = 1 - 0.26 * clamp(1.15 - Math.hypot(nx, ny), 0, 1);
+        return clamp(dir * core, 0, 1);
+      };
+      const inkAt = (x, y, j) => {
+        const t = Math.pow(litAt(x, y), 1.35) * j;
+        return `rgb(${lerp(base[0], tip[0], t) | 0},${lerp(base[1], tip[1], t) | 0},${lerp(base[2], tip[2], t) | 0})`;
+      };
+
+      // --- limbs -------------------------------------------------------------
+      // Drawn before the foliage so the leaf marks bury most of them; what
+      // survives shows through the sky holes punched at the end.
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = 'rgb(46,37,29)';
+      const limb = (x, y, ang, len, wid, depth) => {
+        const ex = x + Math.cos(ang) * len, ey = y + Math.sin(ang) * len;
+        ctx.lineWidth = wid;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.quadraticCurveTo(x + Math.cos(ang - 0.2) * len * 0.6, y + Math.sin(ang - 0.2) * len * 0.6, ex, ey);
+        ctx.stroke();
+        if (depth <= 0) return;
+        for (let k = 0; k < 2; k++) {
+          limb(ex, ey, ang + (k ? 0.55 : -0.5) + (r() - 0.5) * 0.4, len * (0.52 + r() * 0.18),
+            Math.max(1, wid * 0.55), depth - 1);
+        }
+      };
+      const bx0 = cx + (r() - 0.5) * rx * 0.18;
+      for (let i = 0; i < 3; i++) {
+        limb(bx0, cy + ry * 0.92, -Math.PI / 2 + (i - 1) * 0.42 + (r() - 0.5) * 0.2,
+          ry * (0.62 + r() * 0.22), C * 0.020, 2);
+      }
+
+      /**
+       * FOLIAGE. Clusters of small elongated marks, never a filled disc. Density
+       * is highest at the crown centre and falls to zero at the envelope, which
+       * is what makes the alpha-tested outline ragged rather than circular.
+       */
+      const mark = (x, y, j, alpha) => {
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = inkAt(x, y, j);
+        ctx.beginPath();
+        ctx.ellipse(x, y, C * (0.010 + r() * 0.014), C * (0.005 + r() * 0.008),
+          r() * Math.PI, 0, Math.PI * 2);
+        ctx.fill();
+      };
+      // 190 clusters; the outer ones get fewer, more scattered marks so the
+      // mass thins into the sky instead of ending at a line.
+      for (let i = 0; i < 190; i++) {
+        const a = r() * Math.PI * 2;
+        const rad = Math.pow(r(), 0.52);
+        const e = env(a);
+        const gx = cx + Math.cos(a) * rx * rad * e;
+        const gy = cy + Math.sin(a) * ry * rad * e;
+        const spread = C * (0.045 + r() * 0.055) * lerp(1.0, 1.5, rad);
+        const n = Math.round(lerp(34, 14, rad));
+        const j = 0.82 + r() * 0.36;
+        for (let k = 0; k < n; k++) {
+          const ma = r() * Math.PI * 2;
+          const mr = Math.pow(r(), 0.6) * spread;
+          mark(gx + Math.cos(ma) * mr, gy + Math.sin(ma) * mr, j,
+            rad > 0.82 ? 0.55 + r() * 0.45 : 1.0);
+        }
+      }
+      ctx.globalAlpha = 1;
+
+      // --- sky holes and bitten outline ---------------------------------------
+      // `destination-out` at the same scale as a leaf cluster: holes through the
+      // crown, and bites out of the edge. Both are what a real canopy has and a
+      // stamped blob does not.
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.fillStyle = '#000';
+      for (let i = 0; i < 10; i++) {
+        const a = r() * Math.PI * 2;
+        const rad = Math.pow(r(), 0.7) * 0.72;
+        const hx = cx + Math.cos(a) * rx * rad, hy = cy + Math.sin(a) * ry * rad;
+        for (let k = 0; k < 4; k++) {
           ctx.beginPath();
-          ctx.arc(bx, by, br, 0, Math.PI * 2);
+          ctx.ellipse(hx + (r() - 0.5) * C * 0.05, hy + (r() - 0.5) * C * 0.05,
+            C * (0.010 + r() * 0.016), C * (0.007 + r() * 0.012), r() * Math.PI, 0, Math.PI * 2);
           ctx.fill();
         }
       }
-      // Two visible branch stubs into the crown — the tell that it is a tree.
-      ctx.strokeStyle = 'rgba(48,38,28,0.85)';
-      for (let i = 0; i < 3; i++) {
-        ctx.lineWidth = C * (0.020 - i * 0.005);
+      for (let i = 0; i < 150; i++) {
+        const a = r() * Math.PI * 2;
+        const e = env(a);
+        const rad = 0.80 + r() * 0.30;
         ctx.beginPath();
-        ctx.moveTo(cx + (r() - 0.5) * rx * 0.2, oy + C * 0.98);
-        ctx.lineTo(cx + (r() - 0.5) * rx * 1.0, cy + (r() - 0.4) * ry * 0.5);
-        ctx.stroke();
+        ctx.ellipse(cx + Math.cos(a) * rx * rad * e, cy + Math.sin(a) * ry * rad * e,
+          C * (0.014 + r() * 0.030), C * (0.010 + r() * 0.022), r() * Math.PI, 0, Math.PI * 2);
+        ctx.fill();
       }
+      ctx.globalCompositeOperation = 'source-over';
       ctx.restore();
       // Erode the cell border so neighbouring cells never bleed at low mips.
       ctx.save();
@@ -1731,11 +1826,27 @@ function breakTiling(mat, macro = 0.173, low = 0.041, strength = 0.45) {
  *
  * The shared `grass()` generator bakes a saturated primary green (albedo ratios
  * around R 0.42 : G 1.00 : B 0.26). Real circuit grass in sun is a *desaturated
- * yellow-green*, roughly R 0.72 : G 1.00 : B 0.45, and it is not one colour: it
- * runs from a cold shadowed olive in the sward to bleached straw on the crowns.
- * So instead of tinting the texture — which only slides the same hue around —
- * this throws the baked albedo's *luminance* through a three-stop turf ramp and
- * keeps only its spatial detail.
+ * yellow-green* and it is not one colour: it runs from a cold shadowed olive in
+ * the sward to bleached straw on the crowns. So instead of tinting the texture —
+ * which only slides the same hue around — this throws the baked albedo's
+ * *luminance* through a three-stop turf ramp and keeps only its spatial detail.
+ *
+ * THE BLUE CHANNEL IS THE WHOLE ARGUMENT, AND ROUND 5 SHIPPED IT MISSING.
+ *
+ * The ramp used to run at B/G ≈ 0.50 in sRGB, on the reasoning that a photograph
+ * of turf "has almost no blue in it". Under round 4's lighting that survived,
+ * because the sky IBL was putting the blue back. Round 5 traded IBL for key
+ * (`environmentIntensity` 1.55 -> 1.46, sun 4.2 -> 5.1) and the grade behind it
+ * pushes saturation further, so the same albedo came out of the pipe at B/G 0.36
+ * and 64 % saturation — fluorescent chartreuse in `chase`, `grid` and `wide`.
+ * Measured, sunlit verge in `chase`: r4 (84,89,58) s 34.7 -> r5 (93,101,38) s 62.5.
+ *
+ * A real diffuse turf albedo is about R 0.05 : G 0.10 : B 0.045 in LINEAR light,
+ * which is B/G ≈ 0.67 once encoded to sRGB — grass is dark and only mildly green,
+ * and dusty mown circuit turf is duller still. Every stop of every ramp below
+ * therefore sits at B/G 0.66-0.72. Do not "fix" a washed-out look by pulling the
+ * blue back out; if the field reads flat, move `mid` DOWN in value, not toward
+ * the primary.
  *
  * On top of that: mown stripes (a mower lays the blades toward or away from you
  * and the reflectance genuinely differs by ~12 %), two octaves of colour macro
@@ -1746,9 +1857,9 @@ function breakTiling(mat, macro = 0.173, low = 0.041, strength = 0.45) {
  *   stripe.y  0 = stripes run along UV.y (lateral bands), 1 = along UV.x
  */
 function turfGrade(mat, o = {}) {
-  const shadow = new THREE.Color(o.shadow ?? 0x39441f);
-  const mid = new THREE.Color(o.mid ?? 0x66703a);
-  const dry = new THREE.Color(o.dry ?? 0xa1a267);
+  const shadow = new THREE.Color(o.shadow ?? 0x37402a);
+  const mid = new THREE.Color(o.mid ?? 0x636c49);
+  const dry = new THREE.Color(o.dry ?? 0x9c9d78);
   const dirt = new THREE.Color(o.dirt ?? 0x6d5f45);
   const stripeM = o.stripeMetres ?? 0;
   const stripeAxis = o.stripeAxis ?? 0;
@@ -2493,7 +2604,8 @@ export class Environment {
       dithering: true,
     }), {
       key: 'field',
-      shadow: 0x293118, mid: 0x454f28, dry: 0x6f7243, dirt: 0x655840,
+      // B/G 0.77 / 0.79 / 0.79 — see the ramp note in `turfGrade`.
+      shadow: 0x252c22, mid: 0x414b3b, dry: 0x6c6f58, dirt: 0x655840,
       macroA: 0.0125, macroB: 0.0016,
       // AGRICULTURAL MOWER CUT, NOT A GOLF FAIRWAY. `stripeMetres` is the
       // half-period, so 9.5 put 19 m bands across the infield — a golf course.
@@ -2796,8 +2908,9 @@ varying float vEdge;`)
       dithering: true,
     }), {
       key: 'verge',
-      // Kept turf: greener and a shade darker than the open field.
-      shadow: 0x27301b, mid: 0x46502a, dry: 0x6e7242, dirt: 0x655840,
+      // Kept turf: greener and a shade darker than the open field. "Greener"
+      // means a touch more green-over-red, NOT less blue — B/G stays at 0.79.
+      shadow: 0x232b22, mid: 0x404b3b, dry: 0x6a6e57, dirt: 0x655840,
       // uv.x = lat / 3, so stripes here are lateral bands running ALONG the
       // track: exactly what a ride-on mower driving the verge leaves behind.
       stripeMetres: 2.9, stripeAxis: 1, stripeAmount: 0.150, uvPerMetre: 1 / 3,
@@ -5847,8 +5960,8 @@ varying float vEdge;`)
           uLight: { value: new THREE.Color(1.0, 1.0, 0.98) },
           // Matched to the verge turf ramp in `_buildVerge` — one grass colour
           // for the ground and the cards on it.
-          uTurf: { value: new THREE.Color(0x5d6a3b) },
-          uTurfDry: { value: new THREE.Color(0x757a49) },
+          uTurf: { value: new THREE.Color(0x57634e) },
+          uTurfDry: { value: new THREE.Color(0x6f755c) },
           uFade: { value: FADE },
           uTime: uT,
         }),
@@ -5955,12 +6068,35 @@ varying float vEdge;`)
       for (let j = 0; j < cluster && placed < COUNT; j++) {
         const x = cx + (rng() - 0.5) * spread * 2;
         const z = cz + (rng() - 0.5) * spread * 2;
-        const f = this._sampleField(x, z);
-        if (f.d < 160) {
-          const near = c.nearest(_v.set(x, 0, z));
-          const side = near.lateral < 0 ? -1 : 1;
-          if (Math.abs(near.lateral) < this.corr.carve[this._ci(c.sampleIndex(near.s), side)] + 16) continue;
-        }
+        /**
+         * TREES BELONG ON THE TREELINE, NOT IN THE NEAR-MID FIELD.
+         *
+         * The old test only rejected a tree that landed inside the terrain
+         * carve, so a 24 m oak could stand 45 m past the barrier. Measured in
+         * `wide`: the nearest canopy in frame sat at 138 m at instance scale
+         * 1.23, and the four nearest were 138-204 m — roughly 200 px of crown
+         * on a 900 px frame, the first thing the eye landed on and a cap on the
+         * whole shot.
+         *
+         * 300 m was an over-correction and it emptied the mid-ground: measured
+         * on `wide` against the round-5 baseline, pushing the trees out that far
+         * cost SIX cells more than 15 % of their edge energy (r1c1 -33.3 %,
+         * r1c3 -32.3 %, r1c2 -18.3 %, r2c0 -17.4 %, r1c0 -15.6 %, r0c1 -15.3 %)
+         * — the whole band between the barrier and the far treeline flattened
+         * into haze with no hedgerow or cluster structure left in it.
+         *
+         * 200 m is the middle that holds both ends: it is comfortably beyond the
+         * 138 m nearest-canopy that made a single crown 200 px tall and cap the
+         * shot, so that defect does not come back, while the field keeps its
+         * clusters and hedgerow lines. Swept and measured, cells losing >15 %
+         * edge on `wide`: 300 m -> 6, 240 m -> 4, **200 m -> 4**, 170 m -> 3.
+         * 170 recovers one more cell but walks back toward the 138 m case, so
+         * 200 is the value that is defensible in both directions.
+         *
+         * Anything nearer than this is the hedgerow layer's job, and it is
+         * already there at 62 m.
+         */
+        if (this._sampleField(x, z).d < 200) continue;
         // A corridor test is not a building test: it passed every tree that
         // landed BEYOND the barrier, including the one that grew through the
         // main grandstand and photographed as a floating green blob inside the
@@ -5974,7 +6110,11 @@ varying float vEdge;`)
         // non-uniform per-instance scale turns those four into a poplar (tall,
         // narrow), a spreading oak, a squat willow and a conifer.
         const kind = rng();
-        const s = 0.8 + rng() * 1.15;
+        // 0.8 + 1.15 put the crown top of the biggest instance at 9.5 m * 2.63
+        // = 25 m. A 25 m specimen oak is real, but four of them in the near-mid
+        // field is what "three times the screen size" measured as. Capped so the
+        // tallest tree in the wood is ~17 m, which is a mature hedgerow ash.
+        const s = 0.68 + rng() * 0.66;
         let sx = s, sy = s * (0.85 + rng() * 0.5);
         if (kind < 0.20) { sx = s * (0.48 + rng() * 0.12); sy = s * (1.55 + rng() * 0.45); }
         else if (kind < 0.34) { sx = s * (1.20 + rng() * 0.30); sy = s * (0.62 + rng() * 0.16); }
@@ -6034,7 +6174,7 @@ varying float vEdge;`)
     // it is long and low, it is dark, and it starts well back from the circuit.
     const bushMat = assets.material('env/bushMat', () => new THREE.MeshStandardMaterial({
       map: treeMassTexture('env/scrubTex', {
-        dark: [36, 44, 26], lit: [84, 94, 52], solid: 0.88, relief: 0.42, chew: 90, blobs: 1200,
+        dark: [33, 41, 30], lit: [80, 90, 64], solid: 0.88, relief: 0.42, chew: 90, blobs: 1200,
       }),
       alphaTest: 0.42, side: THREE.DoubleSide,
       roughness: 0.96, metalness: 0, envMapIntensity: 0.45, color: 0xffffff,
@@ -6333,7 +6473,7 @@ varying float vEdge;`)
      * ~60, ~26 and ~15 texels respectively against a 5-20 base.
      */
     const bands = [
-      { mode: 'track', r0: 190, r1: 520, n: 460, w: 34, h: 13, key: 'near', tex: { dark: [37, 47, 26], lit: [99, 111, 57], chew: 130, form: 1.00, hue: 0.13, crown: 2.30 }, tone: [0.60, 0.84] },
+      { mode: 'track', r0: 190, r1: 520, n: 460, w: 34, h: 13, key: 'near', tex: { dark: [34, 43, 31], lit: [92, 103, 71], chew: 130, form: 1.00, hue: 0.13, crown: 2.30 }, tone: [0.60, 0.84] },
       { mode: 'track', r0: 380, r1: 1250, n: 300, w: 78, h: 21, key: 'mid', tex: { dark: [46, 56, 40], lit: [92, 103, 70], chew: 150, form: 0.86, hue: 0.26, crown: 1.70, blobs: 1150 }, tone: [0.62, 0.86] },
       { mode: 'ring', r0: 900, r1: 3400, n: 240, w: 132, h: 38, key: 'far', tex: { dark: [56, 66, 58], lit: [92, 101, 84], chew: 180, form: 0.64, hue: 0.20, crown: 1.35, blobs: 1500 }, tone: [0.68, 0.92] },
     ];

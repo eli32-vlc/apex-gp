@@ -451,7 +451,7 @@ function tyreMaps(compound) {
     for (let i = 0; i < 340; i++) {
       const v = V_TREAD_IN + rng() * (V_TREAD_OUT - V_TREAD_IN);
       const x0 = rng() * W, len = 30 + rng() * 200;
-      hx.globalAlpha = 0.30 + rng() * 0.35;
+      hx.globalAlpha = 0.12 + rng() * 0.16;
       hx.strokeStyle = rng() > 0.5 ? '#9a9a9a' : '#666666';
       hx.lineWidth = 1 + rng() * 2.5;
       hx.beginPath();
@@ -461,7 +461,20 @@ function tyreMaps(compound) {
     }
     hx.globalAlpha = 1;
 
-    tileFill(hx, grainTile(`tyrebump/${compound}`, 1.0), W, H, 0.66, 1.0);
+    // THE PEBBLE, AND NOTHING MORE.
+    //
+    // Round 5 pushed this to `contrast 1.0, alpha 0.66` and the Sobel below to
+    // `strength 5.0`, on the theory that a stronger normal reads as more surface.
+    // It does the opposite. Full-amplitude white noise sobels into a normal that
+    // is randomly tilted 50-60 degrees at EVERY texel; mip and anisotropic
+    // filtering then clump neighbouring texels into the wormy, coral-like ridges
+    // the review found, and — the real cost — a randomised normal scatters the
+    // specular lobe uniformly, so a low-roughness band and a high-roughness band
+    // reflect identically and the three-zone roughness map underneath renders as
+    // one material. The surface has to be a FINE EVEN PEBBLE for the roughness
+    // split to be visible at all: normal for the millimetre grain, roughness for
+    // the material.
+    tileFill(hx, grainTile(`tyrebump/${compound}`, 0.52), W, H, 0.38, 1.0);
 
     // --- ORM ---------------------------------------------------------------
     //
@@ -489,31 +502,57 @@ function tyreMaps(compound) {
     const OY = (v) => (1 - v) * OH;
     const orm = (ao, rough, metal = 0) => `rgb(${Math.round(clamp(ao, 0, 1) * 255)},${Math.round(clamp(rough, 0, 1) * 255)},${Math.round(clamp(metal, 0, 1) * 255)})`;
 
-    // Sidewall field, with the low-frequency sheen banding.
-    ox.fillStyle = orm(1, 0.66);
-    ox.fillRect(0, 0, OW, OH);
+    // THE THREE BANDS, written in v and mirrored about the crown. The previous
+    // pass authored these as one gradient whose "matte shoulder" plateau ran from
+    // v 0.337 to v 0.663 — i.e. exactly the span the crown rectangle then painted
+    // over — so the shoulder existed in the source and not in the texture, and
+    // the tyre still shaded as sidewall-into-crown with no matte band between
+    // them. The zone edges are now pinned to the LATHE PROFILE:
+    //
+    //   v 0.357..0.643   crown / contact band   ROUGH 0.30 .. 0.44
+    //   v 0.643..0.745   shoulder               ROUGH 0.92          (and mirror)
+    //   v 0.745..0.955   sidewall               ROUGH 0.46 .. 0.60  (and mirror)
+    //   v 0.955..1.000   bead                   ROUGH 0.68, AO down (and mirror)
+    //
+    // The step from the shoulder to the sidewall is deliberately HARD (0.015 of
+    // v, about two texels): on the real tyre it is the edge of the moulded
+    // sidewall panel, and a soft ramp there is what makes the whole flank read as
+    // one continuous material.
+    const S = (v, ao, rough) => [1 - v, orm(ao, rough)];
+    const ZONES = [
+      S(1.000, 0.62, 0.68),   // outer bead, in the flange's shadow
+      S(0.958, 0.86, 0.60),
+      S(0.945, 1.00, 0.54),
+      S(0.900, 1.00, 0.46),   // sidewall sheen crest — the soft vertical highlight
+      S(0.860, 1.00, 0.55),
+      S(0.820, 1.00, 0.47),   // second crest, on the compound-band step
+      S(0.775, 1.00, 0.58),
+      S(0.760, 1.00, 0.60),
+      S(0.745, 1.00, 0.92),   // <- hard step into the matte shoulder
+      S(0.660, 1.00, 0.92),
+      S(0.643, 1.00, 0.72),   // tread edge; the crown gradient continues below
+    ];
     const sheen = ox.createLinearGradient(0, 0, 0, OH);
-    sheen.addColorStop(0.00, orm(0.88, 0.72));
-    sheen.addColorStop(0.16, orm(1.00, 0.61));
-    sheen.addColorStop(0.30, orm(1.00, 0.69));
-    sheen.addColorStop(1 - V_TREAD_OUT - 0.02, orm(1.00, 0.80));   // shoulder, matte
-    sheen.addColorStop(1 - V_TREAD_IN + 0.02, orm(1.00, 0.80));
-    sheen.addColorStop(0.70, orm(1.00, 0.69));
-    sheen.addColorStop(0.84, orm(1.00, 0.61));
-    sheen.addColorStop(1.00, orm(0.88, 0.72));
+    for (const [y, ink] of ZONES) sheen.addColorStop(clamp(y, 0, 1), ink);
+    for (const [y, ink] of ZONES) sheen.addColorStop(clamp(1 - y, 0, 1), ink);
     ox.fillStyle = sheen;
     ox.fillRect(0, 0, OW, OH);
 
-    // The scrubbed crown. Glossiest in the middle of the pad, rolling off into
-    // the matte shoulder so the transition is a real material change.
-    const rg = ox.createLinearGradient(0, OY(V_TREAD_OUT + 0.03), 0, OY(V_TREAD_IN - 0.03));
-    rg.addColorStop(0.00, orm(1, 0.80));
-    rg.addColorStop(0.16, orm(1, 0.53));
-    rg.addColorStop(0.50, orm(1, 0.44));
-    rg.addColorStop(0.84, orm(1, 0.53));
-    rg.addColorStop(1.00, orm(1, 0.80));
+    // THE SCRUBBED CROWN. A slick's contact band is polished by the road and
+    // glazed with its own melted rubber every lap: it is the GLOSSIEST surface on
+    // the car after the visor, and at 0.30 against the shoulder's 0.92 it is a
+    // three-to-one roughness step, which is what it takes for the two to read as
+    // two materials rather than as one field with a gradient in it.
+    const rg = ox.createLinearGradient(0, OY(V_TREAD_OUT), 0, OY(V_TREAD_IN));
+    rg.addColorStop(0.00, orm(1, 0.72));
+    rg.addColorStop(0.09, orm(1, 0.44));
+    rg.addColorStop(0.28, orm(1, 0.33));
+    rg.addColorStop(0.50, orm(1, 0.30));
+    rg.addColorStop(0.72, orm(1, 0.33));
+    rg.addColorStop(0.91, orm(1, 0.44));
+    rg.addColorStop(1.00, orm(1, 0.72));
     ox.fillStyle = rg;
-    ox.fillRect(0, OY(V_TREAD_OUT + 0.03), OW, OY(V_TREAD_IN - 0.03) - OY(V_TREAD_OUT + 0.03));
+    ox.fillRect(0, OY(V_TREAD_OUT), OW, OY(V_TREAD_IN) - OY(V_TREAD_OUT));
 
     // Scrub streaks: the crown is not uniformly polished. These follow the same
     // circumferential direction as the albedo streaks above, so a gloss run and
@@ -534,7 +573,7 @@ function tyreMaps(compound) {
 
     // The moulded compound band: a paint-filled step, glossier than the rubber.
     for (const [a, b] of [[V_BAND_A, V_BAND_B], [1 - V_BAND_B, 1 - V_BAND_A]]) {
-      ox.fillStyle = orm(1, 0.40);
+      ox.fillStyle = orm(1, 0.30);
       ox.fillRect(0, OY(b), OW, OY(a) - OY(b));
     }
 
@@ -551,7 +590,7 @@ function tyreMaps(compound) {
         ox.save();
         ox.translate(cx, OY(vBrand)); ox.scale(1, flip);
         ox.textAlign = 'center'; ox.textBaseline = 'middle';
-        ox.fillStyle = orm(1, 0.36);
+        ox.fillStyle = orm(1, 0.24);
         ox.letterSpacing = `${Math.round(OW * 0.006)}px`;
         ox.font = `900 ${Math.round(OH * 0.038)}px Helvetica, Arial, sans-serif`;
         ox.fillText('APEX', 0, 0);
@@ -559,7 +598,7 @@ function tyreMaps(compound) {
         ox.save();
         ox.translate(cx + OW / (REPEATS * 2), OY(vBand)); ox.scale(1, flip);
         ox.textAlign = 'center'; ox.textBaseline = 'middle';
-        ox.fillStyle = orm(1, 0.33);
+        ox.fillStyle = orm(1, 0.22);
         ox.letterSpacing = `${Math.round(OW * 0.003)}px`;
         ox.font = `800 ${Math.round(OH * 0.022)}px Helvetica, Arial, sans-serif`;
         ox.fillText(`${compound.toUpperCase()}`, 0, 0);
@@ -567,19 +606,31 @@ function tyreMaps(compound) {
       }
     }
 
-    // Bead shadow — the one place the tyre is genuinely occluded.
-    for (const [a, b] of [[0.0, 0.055], [0.945, 1.0]]) {
-      ox.fillStyle = orm(0.56, 0.74);
+    // Bead shadow — the one place the tyre is genuinely occluded. AO only: the
+    // bead's roughness is part of the zone ramp above, and re-flooding it here
+    // (as a flat 0.74) was clipping the outer 5 % of the sidewall sheen off.
+    for (const [a, b] of [[0.0, 0.048], [0.952, 1.0]]) {
+      ox.save();
+      ox.globalCompositeOperation = 'multiply';
+      ox.fillStyle = 'rgb(150,255,255)';
       ox.fillRect(0, OY(b), OW, OY(a) - OY(b));
+      ox.restore();
     }
 
     // Rubber pickup on both shoulders: marbles and melted rubber, which is
     // matte, blotchy and the reason a used tyre never reads as one material.
-    tileFill(ox, grainTile(`tyreorm/${compound}`, 0.45), OW, OH, 0.30, 2.0);
+    // Coarser and weaker than round 5's: with the normal grain now fine and even
+    // this is the only high-frequency term left on the roughness, and at 0.30 it
+    // was speckling the crown's gloss back off again.
+    tileFill(ox, grainTile(`tyreorm/${compound}`, 0.45), OW, OH, 0.17, 3.0);
 
     return {
       map: tyreTexture(al, THREE.SRGBColorSpace),
-      normalMap: tyreTexture(heightToNormal(hc, 5.0), THREE.NoColorSpace),
+      // 5.0 -> 1.9: see the pebble note above. The relief that has to survive is
+      // the LOW-frequency relief — the mould flash, the lettering, the band step
+      // — and those are drawn as wide, high-contrast marks, so they lose far
+      // less here than the per-texel grain does.
+      normalMap: tyreTexture(heightToNormal(hc, 1.9), THREE.NoColorSpace),
       ormMap: tyreTexture(oc, THREE.NoColorSpace),
     };
   });
@@ -1836,13 +1887,23 @@ export class WheelSet {
     const m = this.materials.tyre.clone();
     m.map = maps.map;
     m.normalMap = maps.normalMap;
-    m.normalScale = new THREE.Vector2(1.42, 1.42);
+    // 1.42 -> 0.72, against a Sobel run at 1.9 instead of 5.0 over grain laid on
+    // at 0.38 instead of 0.66: about a seventh of round 5's slope, end to end.
+    // The normal map is the millimetre grain and NOTHING ELSE; the
+    // crown/shoulder/sidewall split is the roughness map's job.
+    m.normalScale = new THREE.Vector2(0.72, 0.72);
     m.aoMap = m.roughnessMap = m.metalnessMap = maps.ormMap;
     m.roughness = 1.0;
     m.metalness = 0.0;
     m.color = new THREE.Color(0xffffff);
-    m.sheen = 0.42;
-    m.sheenRoughness = 0.55;
+    // SHEEN IS A VELVET LOBE. It is retroreflective, it is applied uniformly over
+    // the whole material, and it is INDEPENDENT of `roughnessMap` — so at 0.42 it
+    // laid the same fuzzy grazing-angle glow over the crown, the shoulder and the
+    // sidewall alike and cancelled most of the difference between them. Together
+    // with round 5's normal noise that is the "coral / astroturf" reading: felt,
+    // not rubber. Kept only as the faint dusty rim response real rubber has.
+    m.sheen = 0.15;
+    m.sheenRoughness = 0.80;
     m.sheenColor = new THREE.Color(0x33353d);
     setEnvGain(m, 0.85, 1.30);
     m.userData.uniforms = null;
@@ -2195,12 +2256,22 @@ export class WheelSet {
            // sunlit road — the bounce into it is real light, not a rounding
            // error. Ramped across the radius as well, because the shroud cone
            // nearest the vent ring is the part that actually sees out.
+           //
+           // ROUND 6, measured rather than guessed. Painting this term pure green
+           // and re-shooting the wheel shot shows exactly which pixels in the
+           // apertures belong to the shroud: a little over half of each slot, the
+           // rest being the cover's own slot wall. At 0.086 the shroud half
+           // measured p50 luma 8-40 on a 0-255 frame, i.e. still black, so the
+           // slots read as punched holes rather than as a vent ring with a floor.
+           // 2.4x puts the shroud into charcoal, where the cone, its twelve ribs
+           // and the dark slot wall in front of them separate into three tones —
+           // which is what makes an aperture read as DEPTH.
            float aperture = smoothstep(0.010, 0.070, vDuctA)
              * mix(0.55, 1.0, smoothstep(0.30, 1.10, vDuctR));
-           totalEmissiveRadiance += vec3(0.086, 0.090, 0.101) * sky * aperture;
+           totalEmissiveRadiance += vec3(0.207, 0.216, 0.242) * sky * aperture;
            // A warm floor from the road bounce, so a slot never reads as a
            // blue-grey card either.
-           totalEmissiveRadiance += vec3(0.076, 0.053, 0.036) * aperture;
+           totalEmissiveRadiance += vec3(0.168, 0.117, 0.079) * aperture;
          }`
       );
       m.userData.heatUniforms = shader.uniforms;
@@ -2426,8 +2497,8 @@ export class WheelSet {
       // old 0.34 it multiplied the whole profile and flattened the very split
       // the map exists to draw.
       m.roughness = 1.0 - t * 0.15;
-      m.sheen = 0.35 + t * 0.45;
-      m.sheenRoughness = 0.62 - t * 0.30;
+      m.sheen = 0.13 + t * 0.16;
+      m.sheenRoughness = 0.84 - t * 0.22;
       // `envMapIntensity` is dead on this car — the IBL arrives via
       // `scene.environment`, so the renderer overwrites it every draw. The live
       // handle is the patched gain.

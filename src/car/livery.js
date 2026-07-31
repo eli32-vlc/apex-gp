@@ -101,7 +101,7 @@ export function circumferenceAt(u) {
 export const TEAMS = [
   {
     id: 'apex', name: 'Apex Grand Prix', short: 'APX',
-    primary: '#c8102e', secondary: '#0e1014', accent: '#ffd400', metallic: 0.30,
+    primary: '#c8102e', basecoat: '#7e1f27', secondary: '#0e1014', accent: '#ffd400', metallic: 0.30,
     style: 'flash', tone: { nose: '#0e1014', spine: 0.95, pinstripe: 0.020, tail: '#c8102e' },
     drivers: [{ name: 'RENZO', code: 'REN', number: 16 }, { name: 'VOSS', code: 'VOS', number: 55 }],
   },
@@ -546,7 +546,11 @@ function paintMarkings(p, team, driver, seat) {
 
   // Sponsors. Title partner on the sidepod, fillers scattered on real estate a
   // photographer would actually see.
-  const ti = TEAMS.indexOf(team);
+  // BY ID, NOT BY IDENTITY. `buildLiveryTexture` hands the painters a derived
+  // team (see `basecoatTeam`), so an `indexOf` here returns -1, the modulo of a
+  // negative index returns undefined and every sponsor patch on the car paints
+  // the literal word "undefined".
+  const ti = Math.max(0, TEAMS.findIndex((t) => t.id === team.id));
   const title = TITLE_SPONSORS[(ti * 3 + 1) % TITLE_SPONSORS.length];
   p.flankPatch(0.605, 0.196, 0.60, 0.155, title, { bg: light, fg: '#101216' });
   // Nose top. `maxMetres` on a 'top' face is measured around the CIRCUMFERENCE,
@@ -613,6 +617,48 @@ function paintDefault(ctx, W, H, team, driver, seat = 0) {
  * Build (and cache) the livery albedo for a team/driver pair.
  * @returns {THREE.CanvasTexture} sRGB, flipY = false, ClampToEdge u / Repeat v.
  */
+/**
+ * THE BRAND COLOUR IS NOT A REFLECTANCE, and conflating the two is what has made
+ * the flank read as flat vector art for three rounds.
+ *
+ * `team.primary` is a display colour. It is the right thing for the HUD dot, the
+ * timing tower, the front end and the trackside hoardings, and every one of those
+ * consumers reads it directly. It is the WRONG thing to paint a car with:
+ * #c8102e is 0.578 linear in red against 0.005 in green, and once a sunlit
+ * diffuse term and a metallic-basecoat specular are stacked on top of it the red
+ * channel leaves the top of the range and the green channel never leaves the
+ * bottom. Measured on `tv`, sidepod flank (560,480,400,100), of the pixels that
+ * are recognisably red bodywork:
+ *
+ *     r5 shipped        70.2 % at R >= 250, 73.1 % at G <= 6, mean 229.8/17.2/15.8
+ *
+ * A specular highlight is then MATHEMATICALLY INVISIBLE — there is no headroom
+ * above the base colour for the sky band to occupy and no room below it for the
+ * inverted-tarmac band — which is why retuning `envMapIntensity`, `metalness`
+ * and the clearcoat in turn each moved the flank by about one code value.
+ *
+ * `basecoat` is the paint's actual reflectance: the same hue, taken down to
+ * ~0.36 of the linear red so the specular has somewhere to go, with the green
+ * lifted 2.6x off zero so the dark half of the reflection has somewhere to go
+ * too. Only the BASE COAT is trimmed — sponsor whites, the black spine and the
+ * accent yellow are unchanged, because those are not what is clipping.
+ *
+ * Teams without a `basecoat` are painted exactly as before.
+ */
+function basecoatTeam(team) {
+  if (!team.basecoat) return team;
+  const t = { ...team, primary: team.basecoat };
+  if (team.tone) {
+    t.tone = { ...team.tone };
+    // A `tone` slot that repeated the brand colour is base coat too (apex's
+    // `tail`); one that names its own colour is a graphic and is left alone.
+    for (const k of Object.keys(t.tone)) {
+      if (t.tone[k] === team.primary) t.tone[k] = team.basecoat;
+    }
+  }
+  return t;
+}
+
 export function buildLiveryTexture(team, driver, seat) {
   const key = `livery/${team.id}/${driver?.number ?? 0}`;
   const s = seat ?? Math.max(0, team.drivers.indexOf(driver));
@@ -627,7 +673,7 @@ export function buildLiveryTexture(team, driver, seat) {
     // why this is the fix rather than doubling LIVERY_W/H, at 20 cars x 32 MB.
     const SW = LIVERY_W * LIVERY_SS, SH = LIVERY_H * LIVERY_SS;
     const big = makeCanvas(SW, SH);
-    (team.paint ?? paintDefault)(big.getContext('2d'), SW, SH, team, driver, s);
+    (team.paint ?? paintDefault)(big.getContext('2d'), SW, SH, basecoatTeam(team), driver, s);
 
     const canvas = makeCanvas(LIVERY_W, LIVERY_H);
     const ctx = canvas.getContext('2d');

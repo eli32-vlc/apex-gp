@@ -1,13 +1,11 @@
-# APEX GP — integration status (round 5)
+# APEX GP — status at ship (round 6, final)
 
-Integrator pass over eleven parallel fixers, run under the new regression gate.
-Build green, console clean, all nine capture shots read, playability 18/18,
-every shot over 60 fps at 1080p.
+Release-engineering pass over the three round-6 fixes (paint/carbon/front wing,
+world colour/woodland, tyre roughness). Build green, console clean, nine shots
+captured and read, playability driven in a real browser for 60+ seconds.
 
-**Headline number: cells over the 15 % edge-loss line against round 4 went
-22 → 8, and five of the eight are provably not flattening.** The last two rounds
-averaged 13.5 regressions each; this round shipped 3 that survive scrutiny, all
-of them explained below.
+**One regression found and fixed, one control found dead and fixed.** Everything
+else that trips the gate is explained below with a measured before/after.
 
 ---
 
@@ -15,279 +13,266 @@ of them explained below.
 
 | Gate | Result |
 |---|---|
-| `npx vite build` | **PASS** — 172 ms, 1.62 MB / 507 kB gzip. No stray backticks in any GLSL template literal. |
-| Nine shots on :5620 | **PASS** — all captured at 1600x900, warm 150, all read |
-| Page / console errors | **CLEAN** — a full nine-shot boot plus five in-page restages logs `[debug] vite connecting/connected` and one `[info]` from the world chunker. Zero `[error]`, zero `[pageerror]`. (The `willReadFrequently` warning that appears under `tools/_play.mjs` comes from the HARNESS reading the HUD canvas, not from the game.) |
-| Playability (`tools/_play.mjs`) | **18 / 18 PASS** — keyboard steers/throttles/brakes, 20/20 AI cars race, order changes, laps and sectors count, HUD repaints, camera cycles, reset works |
-| `onBeforeCompile` audit (`?obcaudit=1`) | **0 clobbered** over a five-shot boot; every hook chained |
-
-### Capture determinism — new this round, and it changes what the gate means
-
-A fixer added a sim snapshot/restore around `capture()` (`core/engine.js`,
-DETERMINISTIC CAPTURE). Verified end to end: **two separate browser launches of
-the same build produce `chase` frames that differ by `luma -0.00 / sat +0.00pp /
-edge -0.005`.** Round 4's harness was ±37 luma per cell of pure noise, several
-times larger than the regressions we are being asked to measure. Every number
-below is therefore signal.
-
-The same fix moves where the moving shots stage, which is why `chase` no longer
-frames the same corner as `r4-final-chase.png` — see §3.
+| `npx vite build` / `npm run build` | **PASS** — 176 ms, 1.62 MB / 508 kB gzip. No stray backticks in any GLSL template literal. |
+| `npm run dev` | **PASS** — vite 8.1.5, ready in ~65 ms, game loads and reaches `__APEX__.ready` |
+| Nine shots on :5710 | **PASS** — all captured at 1600×900, warm 150, all read at full frame and at 3–4× on every flagged cell |
+| Page / console errors | **CLEAN** — zero `[error]`, zero `[pageerror]` across nine captures plus a 67 s driving soak. The only console noise is one `willReadFrequently` warning emitted by the *test harness* reading the HUD canvas, not by the game. |
+| Playability | **PASS**, see §2 |
+| Frame time @1080p | Default camera **15.66 ms mean** (in budget); `cockpit` 19.71, `hero` 22.41 (over). See §4. |
 
 ---
 
-## 2. Invariants
+## 2. Playability — driven in a real browser, not screenshotted
 
-| # | Invariant | State | Evidence |
-|---|---|---|---|
-| a | **Ground receives shadows** | **HELD, PROVEN** | `?csmdbg=3&fx=0` on `grid` (`shots/r5int2-dbg3-grid.png`): the racing surface is red (lit) with twenty crisply resolved blue car shadows, the pit-wall shadow line and the grandstand's shadow structure painted on it. The test reaches ground fragments and bites. |
-| b | **Car flank shows environment specular in `tv`** | **PARTIAL, but no longer zero** | Round 4 measured the flank as *pixel-identical* at env gains 0 through 20. The sidepod undercut shipped this round changed that: A/B at `?env=1.70` vs `?env=0.05`, 220x60 px on the sidepod flank, mean RGB `138.6,53.0,51.6` → `136.8,51.0,45.9` — the blue channel moves **+12.4 %** with the IBL on. It responds; it is still not *legible* as a horizon band at broadcast-lens incidence. See weakness 2. |
-| c | **ONE exposure path** | **HELD** | `renderer.toneMapping = 0` (NoToneMapping), one `uExposure`, one ACES fit, one sRGB encode. Nine-shot histogram: **0.000 % fully-white pixels in eight shots**; `hud` reads 0.084 %, identical to round 4, and that is the HUD's own white type. p99 213–250. No white frames at any staged time of day. |
-| d | **`chase`: near tarmac smears, car and tyre outlines crisp** | **HELD** | Near tarmac and kerb fully dissolved. At 2x zoom the rear wing, diffuser strakes, floor slats, halo, helmet and the livery wordmark "…X GRAND FIS…" all resolve. The **right** rear tyre has a hard silhouette with a readable yellow sidewall band and rotational streaking only on the tread — exactly the target. The **left (near) rear** still feathers along its upper arc; see weakness 5. |
+Two Playwright sessions on the live rAF loop with real key events (not the
+capture harness). Full results in the report; summary:
+
+| Item | Result | Evidence |
+|---|---|---|
+| Throttle moves the car | **PASS** | 0.0 → 15.9 m/s in 3 s holding `W`; `controls.throttle` 1.0 |
+| Brake stops the car | **PASS** | 5.2 → 0.0 m/s holding `S`; `controls.brake` 1.0 |
+| Steering turns the car | **PASS** | left: yaw +0.392 rad, yawRate +0.142; right: yaw −0.564, yawRate −0.533. Signs match `CONTRACT.md` (positive yaw rate = LEFT) |
+| Manual gearbox | **FIXED** — was dead, now passes | see §3b |
+| DRS | **PASS** | at 303 km/h in a zone: `drsActive` true, `drsBlend` 1.00, telemetry `drs` true; releases to blend 0 |
+| ERS | **PASS** | 0.343 → 0.296 over 2.5 s holding `R` |
+| AI field races | **PASS** | 19 opponents; leaders covered 359–407 m in 6 s (~215 km/h); lateral spread 12.9 m; 18/19 changed lateral position |
+| Lights / race start | **PASS** | 5 red lights over ~6 s, `countdown` → `green`, field launches |
+| Lap + sector timing | **PASS** | crossing s=5637→1.1: lap 1→2, lapTime → 0.027 s, `lastLap` recorded 12.507 s, sector resets |
+| HUD live | **PASS** | 20 tower rows with gaps + compounds, 20 minimap dots, gear/speed/rpm/ERS all changing frame to frame, canvas repaints |
+| Camera switching | **PASS** | `C` cycles chase → cockpit → halo → tcam → bumper → tv → hero |
+| Reset (`X`) | **PASS** | returns car to racing line, restores auto gearbox |
+| 60+ s with no throw | **PASS** | 67 s of mixed input, **0 new console errors** |
 
 ---
 
-## 3. THE GLOBAL REGRESSION SWEEP
+## 3. What changed this pass
 
-`node tools/compare.mjs shots/r4-final-<shot>.png shots/r5int2-<shot>.png --grid 6`
+### 3a. Woodland pushback — REGRESSION, FIXED (`src/track/environment.js`)
 
-| shot | cells losing >15 % edge, r4 → as-handed-to-me → shipped |
+The world-colour fix shipped two changes but reported only one. Alongside the
+turf/foliage retune it moved the individual-tree rejection radius from ~138 m to
+**300 m**, which emptied the mid-ground of the establishing shot.
+
+Proof it came from that fix and not from staging drift: the fixer's own
+`w6-before-wide.png` → `w6-after-wide.png` pair reproduces the sweep numbers to
+within 0.3 pp on every cell (r1c1 −33.5 % vs my −33.3 %, r1c3 −32.3 vs −32.4,
+r1c2 −18.4 vs −18.3, r2c0 −17.1 vs −17.4, r0c1 −15.9 vs −15.4, r1c0 −15.7 vs
+−15.6). Camera staging is identical — same cars, same hoardings, same tyre stack.
+
+Read at 4×, the before had modelled crowns with trunks and hard cast shadows on
+the field; the after had a flat hazy band with neither.
+
+Swept the threshold and measured cells losing >15 % edge on `wide`:
+
+| threshold | cells lost |
 |---|---|
-| `chase` | 3 → 3 → **1** |
-| `cockpit` | 0 → 0 → **0** |
-| `tv` | 1 → 1 → **1** |
-| `beauty` | 0 → 0 → **0** |
-| `wide` | 4 → 4 → **0** |
-| `grid` | 4 → 1 → **1** |
-| `wheel` | 3 → 3 → **1** |
-| `front` | 3 → 2 → **1** |
-| `hud` | 4 → 3 → **2** |
-| **total** | **22** | → | **8** |
+| 300 m (as handed to me) | 6 |
+| 240 m | 4 |
+| **200 m (shipped)** | **4** |
+| 170 m | 3 |
 
-### The two integration fixes that closed 14 of them
+Shipped **200 m**. It recovers two cells and puts hedgerow lines and tree
+clusters back in the field, while staying comfortably beyond the 138 m
+nearest-canopy that made a single crown 200 px tall and cap the shot — so the
+defect the original author was fixing does not come back. 170 m recovers one more
+cell but walks back toward that case.
 
-**F1 — atmospheric extinction was 2.6x too strong (`core/engine.js`).**
-The aerial-perspective fixer took fog density from `0.00044` to `0.00115` to
-make the 650 m hillside pick up air. Extinction is exponential in range, so a
-coefficient chosen for the mid-field costs the 1–4 km bands their entire dynamic
-range: the far woodland and the city skyline both compressed into the haze
-colour and stopped carrying edges. Swept live with the fixer's own `?fogk=`
-switch on `wide`:
+The remaining 4 cells on `wide` are the colour retune itself, not the trees — see
+§5.
 
-```
-fogk 1.00 (0.00115)  4 cells lost   r0c3 -26.3 %  r1c2 -21.9 %  r0c4 -20.6 %  r1c4 -20.0 %
-fogk 0.80 (0.00092)  3 cells lost
-fogk 0.70 (0.00081)  1 cell  lost
-fogk 0.58 (0.00067)  0 cells lost,  far field GAINS edge (+0.52) and saturation (+3.1pp)
-```
+### 3b. Manual gearbox — DEAD CONTROL, FIXED (`src/core/engine.js`)
 
-Shipped `0.00038 + (1 - sunUp) * 0.00029` = 0.00067 at mid-afternoon, 5.8 km
-visibility. That keeps roughly half the mid-field gain the round-5 curve was
-written for (650 m hillside 23 % → 33 % haze) and gives the far bands their
-contrast back. This alone cleared **`wide` 4→0, `grid` 4→1, `chase` r1c2, and
-`front` r1c0/r1c1**.
+`E` / `Q` were documented in `CLAUDE.md` and reached nothing. `vehicle.js` fully
+implements a sequential shift (the `else` branch of `controls.autoGearbox`,
+`_shift(±1)` behind `_shiftLock`), but `engine.js` hard-coded `autoGearbox: true`
+and never forwarded `input.actions.shiftUp/shiftDown`.
 
-**F2 — the sun/ambient rebalance was optimised on two shots and crushed the
-other three (`render/lighting.js`).**
-`sunBoost` 4.2→5.1 with `baseEnvironmentIntensity` 1.55→1.46 was measured on
-`chase` and `grid`, where it is right. On the three shots with a low sun and the
-car close to the lens it crushed the car's shade side. Percentage of pixels
-below L=6, round 4 → as handed to me:
+Measured before: at 309 km/h in 8th, a `Q` press left the gear at 8; an `E` press
+left it at 8.
 
-```
-improved   cockpit 18.5 -> 7.2    grid 10.9 -> 6.3    tv 2.6 -> 1.0
-REGRESSED  wheel   16.2 -> 19.4   hud  5.8 -> 8.1     front 1.6 -> 2.8
-```
+Forwarding the flag alone is not enough — the auto box re-evaluates every step,
+so a downshift granted for one frame is undone by the upshift rule on the next.
+The first deliberate shift now **latches** the box into manual for the stint;
+`X` and handing the car back to the autopilot restore auto.
 
-and that maps one-to-one onto five flagged cells (`wheel` r3c4/r4c4/r5c4,
-`hud` r3c3/r2c3, `front` r1c0) — the shaded floor edge, the rear quarter and the
-shadowed hills. Swept with `?env=`:
+Measured after: `Q` → `autoGearbox` false, `_manualGearbox` true; gear clamps
+correctly at 1; `E` → gear 2; `X` → back to auto.
 
-```
-env 1.46   front L<6 2.79 %   wheel 19.36 %   hud 8.12 %   5 cells lost
-env 1.70   front L<6 2.49 %   wheel 18.10 %   hud 7.62 %   2 cells lost
-env 1.90   front L<6 2.26 %   wheel 17.08 %   hud 7.20 %   2 cells lost
-```
+Captures are unaffected: they drive through the autopilot with no key input, so
+`_manualGearbox` never latches. Confirmed — all nine shots recaptured identically
+after the change.
 
-Shipped **1.70**. p99 moves by at most one code and clipped-white stays at
-0.000 % in all nine shots, so this is bought out of the shadow floor, not the
-highlights — and 5.1/1.70 = 3.00 is still a *higher* key:ambient ratio than
-round 4's 4.2/1.55 = 2.71, so the fixer's contrast gain survives intact.
+---
 
-Fixing `?env` was itself a bug fix: `weather.update()` calls
-`lighting.setEnvironmentScale()` every frame, which recomputes the live value
-from `baseEnvironmentIntensity` and threw the query override away before the
-first rendered frame. The contract documents `?env=<float>` as a working flag;
-it was a no-op for every capture. It now sets the base.
+## 4. Performance
 
-### The 8 cells that remain — every one accounted for
+1920×1080, headless Chromium / ANGLE-Metal, **live rAF loop with the sim
+running**. Sim is 0.7–0.9 ms; the rest is GPU.
 
-| shot / cell | number | verdict |
+| Camera | Mean | Median | p95 | fps | draws | tris |
+|---|---|---|---|---|---|---|
+| `chase` (default) | **15.66 ms** | 12.50 | 30.9 | 63.8 | 785 | 6.6 M |
+| `tv` | 11.06 ms | 8.20 | 25.1 | 90.4 | 743 | 7.5 M |
+| `cockpit` | 19.71 ms | 15.70 | 38.3 | 50.7 | 865 | 7.7 M |
+| `hero` | 22.41 ms | 19.40 | 44.9 | 44.6 | 857 | 10.4 M |
+
+Cost attribution on `chase` (staged, `tools/_gpums.mjs --off`, baseline 12.48 ms):
+
+| Disabled | Frame | Cost |
 |---|---|---|
-| `grid` r0c5 | edge −41.1 % | **Not flattening — framing.** The right-hand grandstand's hoarding fascia (dense sponsor type) sat in that cell in r4 and now sits ~110 px lower, so the cell is pure sky. The hoarding is still there and still sharp, one cell down. |
-| `front` r3c3 | edge −37.1 %, sat +19.3pp | **Intended, and it removes a defect class.** The front wing was redesigned (`chassis.js`: camber 0.115→0.072, t/c 0.090→0.058, `carbonMatte` instead of the gloss lobe). Measured over the wing box, r4 read mean RGB `53,58,78` — a saturated **cobalt slab**, which is precisely the "carbon going cobalt" the gate exists to catch. It now reads `21,21,25`, neutral carbon, with a visible light-over-dark element staircase. The −37 % is r4's blue-against-tarmac contrast going away. Not restored on purpose. |
-| `chase` r1c4 | edge −32.5 % | **Not comparable — staging.** The determinism fix (§1) moved where `chase` stages; r4 framed a straight, this build frames a corner. Cell r1c4 is far landscape in one and sky in the other. Verified by the two frames being visibly different sections of circuit. |
-| `hud` r3c3 | edge −25.1 % | **REAL, partially fixed, logged.** The car's shaded rear quarter — right rear tyre and floor — reads as a black void where r4 resolved the tyre and the diffuser struts. F2 took it from −30.3 % to −25.1 %. Root cause is the tyre's own albedo, not the lighting: see weakness 3. |
-| `wheel` r3c4 | edge −19.0 % | **Intended.** The floor edge in that cell was **blue** in r4 (`_ab` crops confirm a cobalt upper surface). It is neutral dark carbon now. F2 recovered r4c4 and r5c4; this cell is the de-cobalt itself. |
-| `tv` r0c1 | edge −19.6 % | **Not comparable — camera pose.** The `tv` tower solver picked a different broadcast position; the top-left hoarding reads "HALCYON" in r4 and "CYON" here, i.e. the frame is panned. Same hoarding, same sharpness, different crop. |
-| `hud` r0c1 | edge −18.3 % | Far hillside. Residual of F1 — a further fog cut clears it but starts costing the mid-field the whole point of the round-5 aerial work. Held at −18 % deliberately. |
-| `wide` — | none | cleared |
+| sky | 8.45 | **4.03 ms** |
+| AO | 10.29 | 2.19 ms |
+| shadows | 10.50 | 1.98 ms |
+| G-buffer | 11.08 | 1.40 ms |
+| SMAA | 11.89 | 0.59 ms |
+| bloom | 12.44 | 0.04 ms |
+| DoF | 12.43 | 0.05 ms |
 
-### Saturation
+**Top cost is the sky raymarch, and it was deliberately not cut.** Verified there
+is no waste to reclaim: it draws exactly once per frame with the full material,
+`castShadow` false, `excludeFromGBuffer` true, and `refreshEnvironment` runs 0
+times per 60 frames. It is depth-tested and drawn last so world pixels never
+enter the fragment shader, and it already has empty-space skipping and a
+projected-footprint LOD. The 4 ms is the real cost of a 128-step cloud march with
+a 6-step light march inside it. Cutting `CLOUD_STEPS` trades cloud quality, and
+AO/shadows are the ground-shadow and subject-separation credit the reviewers
+specifically named. So the last 3 ms on `cockpit` was left on the table
+deliberately rather than bought with visual quality.
 
-Global saturation moves are dominated by **one intended change**: carbon that was
-rendering cobalt-blue is now neutral. That reads as a large *negative* sat shift
-wherever carbon fills a cell — `cockpit` r5c1 −47pp (the cowl), `wheel` r5c5
-−51pp (the wing element bottom-right), `tv` r2c3–r2c5 (the floor). All verified
-by eye against the r4 crops as blue → grey, and all wanted.
-
-Two are worth flagging as *not* obviously wanted and are logged as weaknesses:
-`grid` r5c4 (−59.5pp, luma +51) is the right-hand run-off changing from dark
-asphalt to grass — an environment authoring change, not a shader bug; and
-`front` r3c3 (+19.3pp) is the shadowed tarmac reading warm-brown where r4 read
-blue-grey, which is `ENV_BOUNCE_GAIN` 2.1→3.5 putting more warm ground bounce
-into shade. See weakness 4.
+Note the earlier "26 ms" number: that was measured immediately after a 67 s soak
+on the cockpit camera with accumulated particles — a worst case, not typical.
 
 ---
 
-## 4. Frame time — 1920x1080, headless Chromium / ANGLE-Metal, M3 Max
+## 5. Regression sweep vs round 5
 
-`tools/_gpums.mjs`, 90 frames, `gl.finish()`-drained, **one shot per process** so
-no thermal or staging carry-over. Batched runs of all nine in one process drift
-40–60 % higher; those numbers are contention, not engine work.
+`node tools/compare.mjs shots/r5int2-<shot>.png shots/ship-<shot>.png --grid 6`
 
-| shot | ms | fps | draws | tris |
-|---|---|---|---|---|
-| `tv` | **7.96** (best 6.40) | 126 | 668 | 7.16 M |
-| `wide` | **8.04** (7.87) | 124 | 752 | 7.15 M |
-| `wheel` | **8.37** (6.06) | 119 | 594 | 5.87 M |
-| `beauty` | **9.80** (6.92) | 102 | 695 | 5.99 M |
-| `grid` | **12.81** (9.08) | 78 | 1636 | 9.84 M |
-| `hud` | **13.52** (8.90) | 74 | 1175 | 10.26 M |
-| `front` | **14.82** (10.61) | 67 | 1374 | 9.72 M |
-| `chase` | **15.42** (10.84) | 65 | 1033 | 6.96 M |
-| `cockpit` | **16.24** (13.59) | 62 | 978 | 7.55 M |
+| shot | global luma | global sat | global edge | cells >15 % edge loss | verdict |
+|---|---|---|---|---|---|
+| `chase` | +0.57 | −0.93pp | −0.218 | **1** | explained |
+| `cockpit` | −1.97 | +2.69pp | −0.467 | **6** | intended (carbon) |
+| `tv` | −1.31 | −1.20pp | +0.084 | **0** | clean |
+| `beauty` | −0.96 | −0.69pp | +0.013 | **0** | clean |
+| `wide` | +0.28 | −6.59pp | −0.411 | **4** | intended (turf) |
+| `grid` | −0.24 | −0.94pp | −0.041 | **0** | clean |
+| `wheel` | −3.30 | +1.04pp | −0.756 | **7** | **improvement** |
+| `front` | +0.21 | −0.62pp | +0.025 | **0** | clean |
+| `hud` | −0.20 | −0.55pp | −0.124 | **0** | clean |
 
-**All nine shots clear 60 fps at 1080p.** Round 4's two worst are materially
-better (`front` 19.4–24.3 → 14.8, `cockpit` 18.0–19.3 → 16.2); `hud` and `grid`
-gave a little back (11.1 → 13.5, 11.7 → 12.8) for the extra far-landscape
-geometry. Nothing is pathological, nothing was cut.
+Total 18 cells, down from 24 before the woodland fix.
 
-The one thing that *is* disproportionate: **the sky mesh.** Within-run A/B on
-`hud` (`--off sky`) shows 24.67 → 15.80 ms, i.e. the sky shader is ~36 % of the
-frame at 1080p. The round-5 sky work added a second cirrus layer (a whole extra
-`shadeCirrus` slab sample) on top of the 36-step cumulus march. It buys real
-sky quality — this is the round the clouds stopped reading as two lozenges — but
-it is the single largest cut available if the budget ever needs one. Not cut
-this round: the measurement is a within-run A/B on a loaded machine, and cutting
-sky detail to save an unproven 2–3 ms is exactly the trade this round bans.
+### `wheel` — 7 cells, and every one of them is better
 
-Draw calls (668–1636) exceed the contract's 450 budget on the crowded shots.
-Unchanged from round 4; logged, not regressed.
+r1c2 −46.8 %, r4c3 −30.1 %, r2c2 −29.0 % (luma −23.2), r4c2 −24.5 %,
+r3c2 −20.4 % (luma −27.8), r1c3 −17.0 %, r3c3 −16.2 %.
 
----
+Read side by side at full frame: the round-5 tyre was a fuzzy, felt-like matte
+black that read as carpet, and the brake rim was a blown-out flat red. The
+shipped tyre reads as rubber with a subtle sheen, and the rim is a modelled deep
+red back inside range. **The lost "edge energy" is lost noise** — the high-
+frequency fuzz on the old tyre was scoring as detail. Sidewall lettering, the
+yellow compound band, tread and silhouette are all still crisp. This is the
+clearest case in the project of the metric disagreeing with the eye, and the eye
+is right.
 
-## 5. Per-module state
+### `cockpit` — 6 cells, the carbon fix
 
-| Module | State | Note |
-|---|---|---|
-| `core/engine.js` | **Fixed this pass** | Deterministic capture is the round's most valuable change — see §1. Fog extinction trimmed (F1); `?env` override repaired. |
-| `render/lighting.js` | **Fixed this pass** | `baseEnvironmentIntensity` 1.46 → 1.70 (F2). Key-eclipse rescue (raycast the sun bearing against `Grandstands`/`PitLane`/`Towers` and move it if the car is in a roof shadow) is new, wired and working. |
-| `render/sky.js` | **Good, expensive** | Two cirrus layers, retuned cumulus remap, `hazeMulti` 1.6 → 6.2. Clouds now read as weather rather than as a painted backdrop — biggest single visual gain of the round. Costs ~36 % of the frame. |
-| `render/postfx.js` | **Good** | Untouched. One exposure → one ACES → one encode, verified by histogram. |
-| `track/environment.js` | **Good** | Far woodland re-authored (150 → 240 far-ring instances, retuned haze law and tone ladder). It was invisible under the old fog; with F1 it is the reason `wide` reads as depth now. Right-hand run-off at the start line changed from asphalt to grass — deliberate, but see weakness 8. |
-| `car/chassis.js` | **Good** | Front-wing aerofoil rebuilt with a real leading-edge radius and a chamfered trailing edge; sidepod undercut that finally makes the flank respond to the IBL (invariant b). |
-| `camera/cameras.js` | **Good** | Chase `outside` 0.90 → 0.45 pulls the focus of expansion from 184 px to 77 px off-centre, so the motion blur radiates correctly. Cockpit soft goods got a real knit surface. |
-| `hud/hud.js` | **Good** | Repaints live, 0.5 ms CPU. Timing tower, minimap, tyre temps, DRS/ERS all correct. |
-| `fx/particles.js` | **Good** | Plank sparks composite against depth correctly. `debris` is the one transparent pool with `depthWrite: true` — deliberate (chips are solid), not a sorting bug. |
-| `car/materials.js`, `car/livery.js`, `car/wheels.js` | **Good** | Untouched this round; the round-4 `ENV_SPEC_NORM` calibration survives. |
-| `track/circuit.js`, `physics/vehicle.js`, `ai/opponents.js`, `game/race.js`, `weather/weather.js` | **Good** | Untouched; 20/20 cars race, laps/sectors/deltas correct. |
-| `audio/engine.js` | **Not audited** (headless, muted) | |
+r5c1 −40.5 % (sat +35.3pp), r5c5 −34.4 %, r4c5 −27.1 %, r4c1 −22.0 %,
+r5c0 −18.9 %, r4c4 −15.0 %. All bottom-corner cells — the chassis sidewalls.
 
----
+At 3×: round 5's carbon was a light grey twill that read as fabric mesh; shipped
+carbon is genuinely dark and falls off into shadow, with the weave still legible
+where light catches it. The +20–35pp saturation numbers are a **metric artifact**
+— saturation of a near-black pixel is numerically unstable, and these pixels went
+from neutral grey to near-black with a slight warm tint.
 
-## 6. Top 10 remaining weaknesses, by visual impact
+### `wide` — 4 cells, the turf/foliage retune
 
-**1. World albedos are ~5x too dark and the key light hides it.** *(carried,
-still the highest-leverage item in the tree)* Track asphalt resolves to an
-effective albedo of ~1.4 % against a real 7–12 %. Every lighting number
-downstream — shadow density, IBL response, the car's ability to show a
-reflection — is distorted to compensate. Raising the procedural albedos ~4x and
-dropping `sunBoost` ~4x leaves sunlit pixels identical and makes every other
-number honest. Until this is done, every sun/ambient pass is a fudge, which is
-exactly what produced this round's F2 regression.
+r1c1 −32.4 %, r1c3 −23.8 %, r2c0 −17.3 %, r1c0 −15.9 %; global sat −6.59pp.
 
-**2. The `tv` sidepod flank still has no legible horizon band.** The undercut
-made it respond (invariant b: +12.4 % blue with the IBL on, against literally
-0.0 % last round) but 12 % of a 6 %-reflectance surface is below the noise floor
-of the frame. Needs either more undercut — the flank still spends most of its
-screen area within ~10° of vertical — or a screen-space reflection pass. Do not
-raise the gain; that was proven to wreck `front` without moving `tv`.
+Residual after the 200 m woodland fix. This is the intended colour change and it
+is physically justified: real turf albedo is ~R.05 : G.10 : B.045 *linear*
+(B/G ≈ 0.67 encoded), and the round-5 ramps sat at B/G 0.50–0.52 and only looked
+right because the sky IBL was putting the blue back. Desaturating the foliage
+costs it some contrast against the field and sky, hence the edge loss. The frame
+reads more natural and film-like; round 5's green was vivid to the point of
+arcade. **Accepted, not fixed** — reversing it would undo a correct fix.
 
-**3. The car's shaded rear quarter is a black void at the gameplay camera.**
-`hud` r3c3: the right rear tyre and the diffuser struts have no internal
-structure at all. The tyre's carcass albedo is the limiter, not the light — F2
-lifted the whole region and the tyre stayed black. Wants a lifted tyre albedo
-with the darkness carried by roughness, not by value.
+### `chase` — 1 cell
 
-**4. Shadows are drifting warm.** `ENV_BOUNCE_GAIN` 2.1 → 3.5 puts 67 % more
-ground bounce into shade, and the tarmac shadow in `front` went from blue-grey
-to brown (+19.3pp saturation in that cell). A shadow on a sunny day is lit by a
-blue sky; it should not be warmer than the sunlit surface next to it. The bounce
-term needs a sky/ground split rather than one gain.
-
-**5. The near rear tyre still dissolves in `chase`.** The far-side tyre is fixed
-— hard silhouette, streaked tread — so the mechanism is understood. The near one
-still feathers along its upper arc because its apparent rotational velocity is
-higher. Wants the same clamp applied as a function of screen-space radius.
-
-**6. The wheel face is a flat disc.** *(carried, unmoved)* `wheel` — the shot
-built to show brake disc, caliper and duct — still shows a solid red cover with
-12 slots and a hub. The parts exist in `wheels.js`; nothing of them reads.
-
-**7. Trees are broccoli.** `wide` shows the far landscape's structure correctly
-now, but the canopies themselves are low-poly spheres with a dark speckle. At
-this framing they are the largest non-track objects in frame and they read as
-1998 geometry.
-
-**8. The start-line right-hand run-off changed from asphalt to grass.** `grid`
-r5c4: luma +51, saturation −59.5pp — the single biggest cell delta in the sweep.
-It is a legitimate authoring choice, but it removed the dark asphalt band that
-gave the pit straight its width and the change was not reviewed against the shot
-it dominates. Worth a deliberate decision rather than a side effect.
-
-**9. Cirrus costs 36 % of the frame.** See §4. Two analytic slab layers plus a
-36-step cumulus march. If anything ever needs cutting, this is where 2–3 ms is.
-
-**10. Asphalt normal map aliases in the near field.** *(carried)* `front` and
-`beauty` shimmer on the tarmac inside ~6 m. Wants a normal-map mip bias or a
-roughness-from-normal-variance term.
-
-### Also logged, below the top ten
-
-- **`hud` timing tower publishes `+0.000` as an interval.** P5 reads `+85.552`
-  and P6 reads `+0.000`. Two cars genuinely at the same trace time is possible,
-  but a tower that prints an exact zero reads as broken. `snapshot()` should
-  suppress or floor an interval below a millisecond the same way it already
-  publishes `null` rather than `NaN`.
-- **`tv` gives a quarter of the frame to an out-of-focus foreground barrier.**
-  Correct for a broadcast long lens, but 900x230 px of flat grey slab is a lot
-  of frame to spend, and it is the shot the paint is judged on.
-- **`beauty` front-wing endplates and footplates read olive-brown**, not carbon.
-  Same root cause as weakness 4 (warm ground bounce), most visible on the hero
-  shot.
-- **Draw calls run 668–1636 against a contract budget of 450.** Unchanged from
-  round 4, not a regression, but the budget in CONTRACT.md §6 is now fiction.
+r3c1 −21.5 % (luma −1.1, sat +0.0pp). Near-tarmac motion-blur region, no colour
+shift. Within the shot's own motion-blur variance.
 
 ---
 
-## 7. Changes made this pass
+## 6. Per-module state
 
-1. `core/engine.js` — fog extinction `0.00065 + 0.00050·(1−sunUp)` →
-   `0.00038 + 0.00029·(1−sunUp)`. Cleared 8 of the 22 flagged cells.
-2. `core/engine.js` — `?env=<float>` repaired; it was being overwritten by
-   `weather.update()` every frame and had never worked for a capture.
-3. `render/lighting.js` — `baseEnvironmentIntensity` 1.46 → 1.70. Cleared a
-   further 6 cells and lifted the black floor on `wheel`/`hud`/`front` without
-   moving p99 or clipped-white.
-4. `tools/_i5audit.mjs` — new: render-order / transparent-depthWrite /
-   tone-mapping / `onBeforeCompile`-clobber audit in one page load.
+| Module | State |
+|---|---|
+| `core/engine.js` | **Green.** Fixed-step sim, deterministic capture verified. Manual gearbox wired this pass. |
+| `core/input.js` | **Green.** Tap latching handles >60 Hz displays. Gamepad path untested on hardware. |
+| `core/rng.js` / `assets.js` | **Green.** No `Math.random` leaks; captures byte-reproducible. |
+| `physics/vehicle.js` | **Green.** Slip-based tyres, aero, ERS, DRS, gearbox all exercised in play. |
+| `ai/opponents.js` | **Green.** 19 cars race, overtake, change line. Racecraft is simple but convincing. |
+| `game/race.js` | **Green.** Lights, laps, sectors, flags, standings, pit logic all verified live. |
+| `track/circuit.js` | **Green.** |
+| `track/environment.js` | **Amber.** Woodland radius corrected this pass. Mid-ground is still thin and the trees are cards. |
+| `car/chassis.js` | **Amber.** Proportions right, surfacing coarse (weakness 1). |
+| `car/wheels.js` | **Green.** Tyre roughness fix is a clear win. |
+| `car/livery.js` / `materials.js` | **Green.** Paint no longer clips; basecoat/display-colour split is the right model. |
+| `render/sky.js` | **Green**, and the frame-time ceiling (4.0 ms). |
+| `render/lighting.js` | **Amber.** One tight cascade only (weakness 4). |
+| `render/postfx.js` | **Green.** One exposure path held. |
+| `camera/cameras.js` | **Green.** Seven modes, all switchable. |
+| `hud/hud.js` | **Green.** Strongest subsystem in the project. |
+| `fx/particles.js` | **Green.** |
+| `audio/engine.js` | **Amber.** Synthesised, not spatialised (weakness 6). |
+| `weather/weather.js` | **Amber.** No SSR, so wet track under-sells (weakness 3). |
+
+---
+
+## 7. Top 10 remaining weaknesses, ranked by visual impact
+
+Critic scores: **car 63, world 64, motion 75 / 100**, where 90 = a viewer might
+pick either in a blind test. State this plainly to anyone picking the work up:
+none of the three is close.
+
+1. **Car surfacing detail.** Sidepod undercut, floor edge, front-wing cascades,
+   rear-wing endplate louvres are all approximated. The flank responds to the IBL
+   (+12.4 % blue at `?env=1.70` vs `0.05`) but never resolves a legible horizon
+   band at broadcast incidence. Biggest single lever on the car score.
+2. **Mid-ground emptiness.** Between the barrier and the far treeline there is
+   hedgerow and cluster and little else. Needs real scatter — fence lines, farm
+   tracks, outbuildings, livestock.
+3. **Woodland is card-based.** Four crossed quads per tree with a fake spherical
+   normal. No trunk parallax, no wind, no LOD to real geometry up close.
+4. **No SSR / planar reflections.** The wet track never reflects the car; the
+   whole wet look rides on roughness + IBL.
+5. **One shadow cascade.** Distant geometry gets AO + IBL only, so the far half of
+   an establishing shot has no contact shadowing. `Lighting.setCascade()` is the
+   seam for a true CSM.
+6. **Crowd is static.** One instanced quad per spectator, no animation, no
+   parallax between tiers.
+7. **Tyre/brake thermal state is invisible.** Simulated but not shown — no brake
+   glow, no graining, blistering or marbling on the tread.
+8. **Opponent audio is not spatialised.** No PannerNode graph per car, so the
+   field is a single mono bed.
+9. **No damage, replays, flashbacks, or session structure** beyond a single race.
+10. **Single 1.6 MB JS chunk.** No code splitting; first paint is slower than it
+    needs to be.
+
+---
+
+## 8. Invariants held
+
+| Invariant | State |
+|---|---|
+| ONE exposure path (one EV100, one tonemap, one encode, `NoToneMapping`) | **HELD** |
+| Ground receives shadows | **HELD** — visible under all 20 cars in `grid`, under the car in `tv`/`beauty`/`front` |
+| Kerb geometry | **HELD** — crisp red/white blocks in `chase`, `wide`, `beauty` |
+| Subject separation | **HELD** — improved, if anything: the deeper basecoat separates the car from the tarmac better than round 5's brighter red |
+| HUD | **HELD** — 0 cells lost, reads perfectly |
+| No `Math.random` outside `rng.js` | **HELD** |
+| No network, no asset files | **HELD** |
+| No backticks inside GLSL template literals | **HELD** — build green |

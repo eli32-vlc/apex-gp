@@ -1,12 +1,16 @@
 {
-  "name": "f1",
+  "name": "apex-gp",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "APEX GP — a fully procedural Formula 1 racing game in three.js. No asset files, no network fetches.",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "shot": "node tools/shot.mjs",
+    "probe": "node tools/probe.mjs",
+    "compare": "node tools/compare.mjs"
   },
-  "keywords": [],
+  "keywords": ["three.js", "webgl", "racing", "formula-1", "procedural"],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
