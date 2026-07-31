@@ -387,3 +387,77 @@ textures with no authored art**. A shipped F1 title has scanned cars, photogramm
 circuits and hand-authored materials. Closing the last 20 points is an art-asset problem, not
 a code problem — which is exactly what the score decelerating from +11.3 to +3.3 per round
 was telling us.
+
+---
+
+## 10. How to run it
+
+### Play the game
+
+```bash
+cd /Users/work/Projects/YouTube/2026-07-29/f1
+npm install
+npm run dev
+```
+
+Open **<http://localhost:5173>**. The loading overlay reads `BUILDING CIRCUIT…` while the
+sky, IBL and procedural textures are generated — first load takes a few seconds because every
+asset is built in-browser at startup. There are no files to download.
+
+Requires a WebGL2 browser with hardware acceleration. Developed and measured against Chrome
+on an Apple M3 Max.
+
+### Controls
+
+| Action | Keys |
+|---|---|
+| Steer left / right | `←` `→` or `A` `D` |
+| Throttle | `↑` or `W` |
+| Brake | `↓` or `S` |
+| Shift up | `E` or `Right Shift` |
+| Shift down | `Q` or `Left Shift` |
+| DRS | `F` |
+| ERS deploy | `R` |
+| Cycle camera | `C` |
+| Look around | `V` (hold) |
+| Reset to track | `X` |
+| Pause | `P` |
+| Debug overlay | `Tab` (hold) — fps, draw calls, triangles, sim/render ms, camera mode |
+
+A gamepad is supported with analog steering, throttle and brake if one is connected.
+
+### Production build
+
+```bash
+npm run build      # bundles to dist/
+npm run preview    # serve the built bundle
+```
+
+### The tooling
+
+All three tools drive a real GPU-accelerated headless Chrome and require the dev server to be
+running.
+
+```bash
+# 1. Deterministic capture — nine fixed camera poses, identical sim state every run.
+#    Shots: chase cockpit tv beauty wide grid wheel front hud
+npm run shot -- --out shots/x.png --shot beauty --w 1600 --h 900 --warm 150
+
+# 2. Live engine state — shadow maps, lights, per-mesh cast/receive counts,
+#    sun elevation, material types, ground luminance histogram.
+npm run probe -- --shot grid
+
+# 3. Regression detector — per-cell luma / saturation / edge-energy deltas
+#    between two captures of the same shot. Negative edge = detail lost.
+npm run compare -- shots/before.png shots/after.png --grid 6
+```
+
+Debug visualisations are exposed as URL parameters, e.g.
+`http://localhost:5173/?csmdbg=2` paints the shadow test and `?csmdbg=1` paints the selected
+shadow cascade. See the header of `src/render/lighting.js` for the full list.
+
+### Where things live
+
+`CONTRACT.md` is the module map and the public API of every subsystem — read it first if you
+intend to change anything. `STATUS.md` tracks per-module state and the ranked remaining
+weaknesses. `REVIEW/*.md` holds the critic findings routed to each owning module.
