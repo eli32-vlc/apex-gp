@@ -40,7 +40,7 @@
 
 import * as THREE from 'three';
 import { clamp, lerp, makeRng, hashSeed } from '../core/rng.js';
-import { carbonFibre, mapsToMaterial, cloneMaps, setRepeat } from '../textures/procedural.js';
+import { carbonFibre, fabric, mapsToMaterial, cloneMaps, setRepeat } from '../textures/procedural.js';
 import { assets, mergeGeometries } from '../core/assets.js';
 
 /* -------------------------------------------------------------------------- */
@@ -477,7 +477,7 @@ export class CameraRig {
       fov: 33.0, fovSpeed: 3.0,           // vertical degrees; 36.0 flat out
       lookAhead: 0.13, lookAheadSpeed: 0.11,   // YAW ONLY (see solver)
       swing: 0.145,                       // rad of follow-yaw lag allowed
-      outside: 0.90,                      // metres of outside-of-corner offset
+      outside: 0.45,                      // metres of cross-corner offset (see solver)
       rollPerG: 0.0155,
       // Vertical framing, all as fractions of FRAME HEIGHT measured from the top.
       horizon: 0.325,                     // where the true horizon wants to sit
@@ -978,8 +978,29 @@ export class CameraRig {
       }
     }
     _pos.set(_tmp.x, baseY + height, _tmp.z);
-    // A little outside-of-corner offset: you see into the apex, like a real
-    // helicopter-follow shot.
+    // A little cross-corner offset, so the shot is not a dead-centre rear view.
+    //
+    // MIND WHAT THIS COSTS THE MOTION BLUR. `kA` is POSITIVE for a right-hand
+    // corner and `_basisR` is the camera's right, so this pushes the lens toward
+    // the INSIDE of the turn (the comment here used to claim the opposite; the
+    // measured lateral, tools/_c5curv.mjs, is +0.82 m relative to the car through
+    // a k = +0.0047 right-hander). Either sign is a legitimate broadcast framing
+    // — but whichever way it goes, the rig then AIMS BACK AT THE CAR, and that
+    // rotates the lens away from the direction the camera is actually travelling.
+    // The focus of expansion moves off-axis by roughly atan(offset / back), and
+    // every motion streak in the frame radiates from THERE, not from the road's
+    // vanishing point.
+    //
+    // At 0.90 m over a 6.4 m boom that is ~8 deg, and the chase lens only has
+    // 29 deg of HALF-horizontal-FOV: measured (tools/_c5foe.mjs) the FOE sat
+    // 184 px right of centre on a 1600 px frame — 23 % of the half-width, 7.3 deg
+    // — and the near-field streaks on the far side of the frame therefore ran
+    // flatter than the road's own perspective says they should. The round-5
+    // review read that as "the blur does not radiate from the focus of expansion".
+    // Flipping the sign only mirrors it (measured: FOE -246 px, and the framing
+    // gets worse); zeroing it centres the FOE at -31 px but leaves a dead-centre
+    // rear view. 0.45 m lands the FOE at 77 px, 9.6 % of the half-width, and the
+    // frame keeps the cross-corner read (shots/_c5-out45.png vs _c5-out0.png).
     _pos.addScaledVector(_basisR, clamp(kA * 260, -C.outside, C.outside));
     // Pitch with the road so a crest does not point the lens at the sky. Kept
     // SMALL (it was 0.30): the aim solver below already holds the horizon, and on
@@ -1574,14 +1595,55 @@ export class CockpitInterior {
     // as bright as the sky and reading as white plastic mittens. 0x272b34 lands
     // at ~100, still 2.5x the tub (which is the separation that number exists
     // for) and inside the value range a nomex glove actually occupies.
-    this.mats.glove = new THREE.MeshStandardMaterial({ color: 0x272b34, roughness: 0.84, metalness: 0.0 });
-    this.mats.suit = new THREE.MeshStandardMaterial({ color: 0x22262e, roughness: 0.88, metalness: 0.0 });
+    //
+    // THE SOFT GOODS NEED A SURFACE, NOT JUST A VALUE. The glove, the sleeve and
+    // the cuff were three flat `MeshStandardMaterial` colours on smooth primitives
+    // — no map of any kind — so the only shading they carried was the lambert
+    // gradient of a sphere. At cockpit range that is a modelling-clay read: a
+    // grey lump with a lighter grey lump on it (shots/_ck-hand.png, r4). Nomex
+    // knit is a ~2 mm grid, and `fabric()` is exactly that: its tile is 45 weave
+    // cells per UV unit, and every one of these parts is a primitive whose UV
+    // span is 6–12 cm, so at `repeat = 1` a cell lands at 1.5–2.5 mm without any
+    // per-part tuning. Only the NORMAL and the ROUGHNESS are taken — the albedo
+    // stays the authored value below, which is the one thing three rounds of
+    // review have already calibrated. `aoMap` is dropped for the uv1 reason above.
+    // A KNIT CELL IS 2 mm WHEREVER IT LANDS. The tile is 45 cells per UV unit,
+    // so the repeat has to be set from each part's UV SPAN, not chosen by eye: a
+    // glove primitive spans 6–9 cm (repeat 1 -> 1.7 mm) but the forearm capsule
+    // spans 31 cm round and 36 cm long, and at repeat 1 that is an 8 mm cell —
+    // which renders as a gingham tablecloth, not as nomex (first attempt,
+    // shots/_ck-hand2.png). Hence two map sets off one bake.
+    //
+    // ROUGHNESS MAPS MULTIPLY. The `fabric` roughness channel averages ~0.86, so
+    // dropping it straight on top of the authored scalars silently made all three
+    // materials a sixth glossier and lifted the gloves half a stop. Each scalar
+    // below is therefore pre-divided by that average; the MEAN roughness is
+    // unchanged and only the variation is new.
+    const knitBase = fabric({ size: 512, key: 'camera/cockpit-knit' });
+    const knitFine = knitBase;                                   // repeat 1
+    const knitCoarse = setRepeat(cloneMaps(knitBase), 3.6, 4.2);  // sleeve/cuff
+    const soft = (maps, scale) => ({
+      normalMap: maps.normalMap,
+      normalScale: new THREE.Vector2(scale, scale),
+      roughnessMap: maps.ormMap,
+    });
+    // The gloves have to READ against the tub, which is black carbon: a black
+    // glove on a black wheel in a black cockpit is a hole in the frame.
+    // 0x363c47 was authored against the OLD key light. With the key at its
+    // current strength the gloves metered sRGB 141/145/157 against a tub at 39 —
+    // as bright as the sky and reading as white plastic mittens. 0x272b34 lands
+    // at ~100, still 2.5x the tub (which is the separation that number exists
+    // for) and inside the value range a nomex glove actually occupies.
+    this.mats.glove = new THREE.MeshStandardMaterial({ color: 0x272b34, roughness: 0.98, metalness: 0.0, ...soft(knitFine, 0.55) });
+    this.mats.suit = new THREE.MeshStandardMaterial({ color: 0x22262e, roughness: 1.0, metalness: 0.0, ...soft(knitCoarse, 0.38) });
     // The one lighter value in the lower third: a glove, a forearm and a black
     // wheel rim at the same tone merge into one grey mass, and the cuff is what
     // says "this is a hand holding something". Mid grey, NOT white — at 0xa8b0bd
     // the two cuffs were the brightest objects below the horizon and read as
-    // bandages (shots/_cx-hands.png).
-    this.mats.cuff = new THREE.MeshStandardMaterial({ color: 0x596273, roughness: 0.66, metalness: 0.0 });
+    // bandages (shots/_cx-hands.png). 0x596273 still metered as the brightest
+    // object below the horizon once the knit lifted its highlights; 0x4b5361
+    // keeps the separation from the sleeve (0x22262e) and gives it back.
+    this.mats.cuff = new THREE.MeshStandardMaterial({ color: 0x4b5361, roughness: 0.77, metalness: 0.0, ...soft(knitCoarse, 0.42) });
     // Mirror glass. A pure metal reflecting `scene.environment` is the obvious
     // implementation and it is WRONG: measured on shots/c1-cockpit.png, both
     // mirrors came back (7,11,22) and (16,18,24) — flat black rectangles. The
@@ -1640,8 +1702,17 @@ export class CockpitInterior {
     // is painted into RGB and the texture must stay linear.
     this.visorTex = _canvasTexture(_visorCanvas(256));
     this.visorTex.colorSpace = THREE.NoColorSpace;
+    // A HELMET INTERIOR IS NOT A HOLE. `color: 0x04040a` flat made the aperture a
+    // dead slab: measured on the r4 `cockpit` frame, 13.1 % of the top quarter of
+    // the frame sat below L=6 against 11.7 % in r3, and the review logged the void
+    // as having grown. The shell 3 cm from the eye is out of focus and unlit from
+    // the front, but its lower lip catches the same skylight the road does, so the
+    // tone ramps from near-black under the brow to a soft grey right at the
+    // opening. That ramp is `_visorLidCanvas`; painting it as an sRGB MAP rather
+    // than raising `color` keeps the top of the band as black as it was.
+    this.visorLidTex = _canvasTexture(_visorLidCanvas(128));
     this.mats.visor = new THREE.MeshBasicMaterial({
-      color: 0x04040a, transparent: true, alphaMap: this.visorTex,
+      color: 0xffffff, map: this.visorLidTex, transparent: true, alphaMap: this.visorTex,
       depthWrite: false, side: THREE.FrontSide,
     });
 
@@ -2111,6 +2182,7 @@ export class CockpitInterior {
     this.visor.geometry.dispose();
     for (const k in this.mats) this.mats[k].dispose();
     this.ledTex.dispose(); this.screenTex.dispose(); this.visorTex.dispose();
+    this.visorLidTex.dispose();
     this.mirrorTex.dispose();
     if (this.mirrorRT) this.mirrorRT.dispose();
     this.mirrorRT = null; this.mirrorCam = null; this._mirrorHide = null;
@@ -2341,6 +2413,38 @@ function _mirrorHalfCanvas(w, h) {
 }
 
 /**
+ * TONE of the helmet shell inside the aperture — an sRGB `map`, paired with the
+ * alpha mask below. Black at the crown, ramping to a soft grey along the lip,
+ * with the temples kept darker than the centre so the opening reads as a curved
+ * shell and not as a gradient wipe. The values are deliberately low: multiplied
+ * by an alpha that is already falling away, the lip peaks around L=26 in the
+ * final frame, which is a shadowed dark-grey shell, not a lit one.
+ */
+function _visorLidCanvas(size) {
+  const c = _canvas(size, size);
+  const g = c.getContext('2d');
+  const img = g.createImageData(size, size);
+  const d = img.data;
+  for (let y = 0; y < size; y++) {
+    const up = 1 - y / (size - 1);
+    // 1 at the crown, 0 at the lip: the shell turns away from the sky as it
+    // climbs, so the skylight it catches falls off the same way.
+    const lit = clamp((0.995 - up) / 0.11, 0, 1);
+    for (let x = 0; x < size; x++) {
+      const lat = Math.abs(x / (size - 1) - 0.5) * 2;
+      const v = lit * lit * (1 - lat * lat * 0.55);
+      const o = (y * size + x) * 4;
+      d[o] = Math.round(clamp(v * 0.72, 0, 1) * 255);
+      d[o + 1] = Math.round(clamp(v * 0.75, 0, 1) * 255);
+      d[o + 2] = Math.round(clamp(v * 0.86, 0, 1) * 255);
+      d[o + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  return c;
+}
+
+/**
  * Helmet aperture mask. Alpha 1 = opaque helmet, 0 = the driver's view. Only the
  * TOP edge and the upper corners are cut: a full aperture turns the shot into a
  * letterbox, and the bottom of frame already has the wheel in it.
@@ -2361,8 +2465,13 @@ function _visorCanvas(size) {
       // shallow — v1 cut from 0.845 at the centre to 0.710 at the temples with a
       // hard corner wedge on top, and the result read as a windscreen header rail,
       // not as the edge of a helmet.
-      const brow = 0.905 - lat * lat * 0.075;
-      let a = clamp((up - brow) / 0.085, 0, 1);
+      // 0.905/0.085 put the fully-opaque line at up 0.990 and the clear line at
+      // 0.905, i.e. a band across the top 9.5 % of frame with a 7.6 % ramp under
+      // it. Raising the brow 1.3 % of frame height and tightening the ramp gives
+      // the same helmet read out of a shallower band, which is the "the void got
+      // bigger" note; the tone ramp in `_visorLidCanvas` does the rest.
+      const brow = 0.918 - lat * lat * 0.075;
+      let a = clamp((up - brow) / 0.072, 0, 1);
       // A soft corner rounding, so the aperture is an opening and not a bar.
       const corner = clamp((up - 0.74) / 0.24, 0, 1) * clamp((lat - 0.80) / 0.20, 0, 1);
       a = Math.max(a, corner * corner * 0.9);

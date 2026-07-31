@@ -140,32 +140,49 @@ const smooth = (a, b, x) => THREE.MathUtils.smoothstep(x, a, b);
  * `openHW`/`openDepth` sink a concave channel into the top of the section: x
  * stays monotonic across the roof, so the ring is still correctly wound, and
  * the tub gets a REAL cockpit opening instead of a lid with a box on it.
+ *
+ * `crown`/`crownPow` — THE SHOULDER ROLL-OVER. A superellipse alone gives you a
+ * choice between a flat deck with a knife-sharp shoulder (high `nTop`) and a
+ * barrel (low `nTop`); neither is a sidepod. `crown` drops the deck by
+ * `crown * (|px|/hw)^crownPow` metres, i.e. nothing on the centreline and the
+ * full amount at the widest line, so the top surface becomes a DOWNWASH RAMP
+ * that rolls continuously into the flank. That matters for one measurable
+ * reason: an env-lit flank only carries a gradient where its normal SWEEPS, and
+ * a vertical wall's reflection vector points into 13 % tarmac at every height on
+ * it. See the POD table for the measured normal ladder.
  */
-function bodySection(count, o) {
+function sectionOffset(o, a) {
   const {
-    z, x = 0, hw, yTop, yBot, nTop = 3.4, nBot = 3.0,
-    waist = 1, waistPow = 1.8, openHW = 0, openDepth = 0,
+    hw, yTop, yBot, nTop = 3.4, nBot = 3.0,
+    waist = 1, waistPow = 1.8, openHW = 0, openDepth = 0, crown = 0, crownPow = 1.8,
   } = o;
-  const cy = (yTop + yBot) * 0.5;
   const hh = (yTop - yBot) * 0.5;
+  const ca = Math.cos(a), sa = Math.sin(a);
+  const n = sa >= 0 ? nTop : nBot;
+  let px = Math.sign(ca) * Math.pow(Math.abs(ca), 2 / n) * hw;
+  let py = Math.sign(sa) * Math.pow(Math.abs(sa), 2 / n) * hh;
+  if (sa < 0 && waist < 1) px *= 1 - (1 - waist) * Math.pow(-sa, waistPow);
+  if (sa > 0 && crown > 0) py -= crown * Math.pow(Math.min(1, Math.abs(px) / hw), crownPow);
+  if (sa > 0 && openHW > 0) {
+    const t = Math.abs(px) / openHW;
+    if (t < 1) py -= openDepth * Math.pow(1 - t * t, 0.55);
+  }
+  return { px, py };
+}
+
+function bodySection(count, o) {
+  const { z, x = 0, yTop, yBot } = o;
+  const cy = (yTop + yBot) * 0.5;
   const pts = [];
   for (let i = 0; i < count; i++) {
-    const a = (i / count) * Math.PI * 2;
-    const ca = Math.cos(a), sa = Math.sin(a);
-    const n = sa >= 0 ? nTop : nBot;
-    let px = Math.sign(ca) * Math.pow(Math.abs(ca), 2 / n) * hw;
-    let py = Math.sign(sa) * Math.pow(Math.abs(sa), 2 / n) * hh;
-    if (sa < 0 && waist < 1) px *= 1 - (1 - waist) * Math.pow(-sa, waistPow);
-    if (sa > 0 && openHW > 0) {
-      const t = Math.abs(px) / openHW;
-      if (t < 1) py -= openDepth * Math.pow(1 - t * t, 0.55);
-    }
+    const { px, py } = sectionOffset(o, (i / count) * Math.PI * 2);
     pts.push(new THREE.Vector3(x + px, cy + py, z));
   }
   return pts;
 }
 
-const STATION_KEYS = ['z', 'x', 'hw', 'yTop', 'yBot', 'nTop', 'nBot', 'waist', 'openHW', 'openDepth'];
+const STATION_KEYS = ['z', 'x', 'hw', 'yTop', 'yBot', 'nTop', 'nBot', 'waist', 'waistPow',
+  'openHW', 'openDepth', 'crown', 'crownPow'];
 
 /**
  * SEAL A LOFT'S END CAPS — every capped loft on this car was an OPEN TUBE.
@@ -370,15 +387,51 @@ const glossUV = (g) => metricUV(g, WEAVE.carbon[0], WEAVE.carbon[1]);
  * Closed inverted-aerofoil ring in chord space, ordered so that a wing lofted
  * from left (-x) to right (+x) faces outward: counter-clockwise in (chord, thickness).
  */
-function aerofoilProfile(n = 9, thickness = 0.09, camber = 0.085) {
-  const yt = (x) => 5 * thickness * (0.2969 * Math.sqrt(x) - 0.126 * x - 0.3516 * x * x + 0.2843 * x ** 3 - 0.1036 * x ** 4);
+/**
+ * @param {number} n          chordwise stations per surface
+ * @param {number} thickness  t/c
+ * @param {number} camber     max camber as a fraction of chord (negative lift)
+ * @param {{nose?:number, te?:number, teChamfer?:number}} [o]
+ *
+ * `nose` scales the sqrt term by `1 + (nose-1)(1-x)` — the bulge therefore dies
+ * at the trailing edge and the section still CLOSES (scaling the sqrt term flat
+ * leaves `yt(1) = 5t(0.2969(nose-1))`, i.e. a 91 mm-thick trailing edge at
+ * nose 2.05, which is a wedge, not a wing). What it changes is the
+ * LEADING-EDGE RADIUS, and that is a
+ * rendering number as much as an aero one. NACA's radius is 1.1019 t^2 c: on a
+ * 300 mm mainplane at t/c 0.058 that is **1.1 mm**, so the round-over that is
+ * supposed to catch the sky on every element's leading edge is a sub-pixel
+ * feature at any framing a car is photographed from, and the four elements
+ * silhouette as one corrugated slab. A real front-wing flap LE is 4-6 mm.
+ *
+ * `te` opens the trailing edge to a finite thickness (t/c units) instead of the
+ * knife edge a 4-digit section closes to, and `teChamfer` breaks that blunt end
+ * into two facets over the last few percent of chord. The upper facet turns to
+ * the sky and the blunt end stays in shade, so each element's trailing edge is
+ * a light-over-dark pair instead of a vanishing wedge — which is what puts a
+ * lit edge at the top of every slot.
+ */
+function aerofoilProfile(n = 9, thickness = 0.09, camber = 0.085, o = {}) {
+  const { nose = 1, te = 0, teChamfer = 0.05 } = o;
+  const yt = (x) => 5 * thickness * (
+    0.2969 * Math.sqrt(x) * (1 + (nose - 1) * (1 - x))
+    - 0.126 * x - 0.3516 * x * x + 0.2843 * x ** 3 - 0.1036 * x ** 4
+  ) + te * x;
   const yc = (x) => -camber * 4 * x * (1 - x);   // negative camber = downforce
   const upper = [], lower = [];
   for (let i = 0; i <= n; i++) {
     // Cosine spacing packs points at the leading edge where curvature is high.
-    const x = 0.5 * (1 - Math.cos((i / n) * Math.PI));
+    let x = 0.5 * (1 - Math.cos((i / n) * Math.PI));
+    // Pull the last station forward of the TE and let the closing segment be the
+    // chamfer, so the blunt end is a real facet pair rather than one square face.
+    if (te > 0 && i === n) x = 1 - teChamfer;
     upper.push(new THREE.Vector2(x, yc(x) + yt(x) * 0.5));
     lower.push(new THREE.Vector2(x, yc(x) - yt(x) * 0.5));
+  }
+  if (te > 0) {
+    const h = te * 0.5 * 0.42;                    // the blunt end, 42% of full TE
+    upper.push(new THREE.Vector2(1, yc(1) + h));
+    lower.push(new THREE.Vector2(1, yc(1) - h));
   }
   // LE -> upper -> TE -> lower -> LE.
   return [...upper, ...lower.slice(1, -1).reverse()];
@@ -391,8 +444,9 @@ function aerofoilProfile(n = 9, thickness = 0.09, camber = 0.085) {
  * curls up into its endplate.
  */
 function buildWingGeometry(stations, o = {}) {
-  const { profileN = 9, thickness = 0.085, camber = 0.09, tile = WEAVE.carbon } = o;
-  const profile = aerofoilProfile(profileN, thickness, camber);
+  const { profileN = 9, thickness = 0.085, camber = 0.09, tile = WEAVE.carbon,
+    nose = 1, te = 0, teChamfer = 0.05 } = o;
+  const profile = aerofoilProfile(profileN, thickness, camber, { nose, te, teChamfer });
   const sections = stations.map((st) => {
     const c = st.chord;
     const ca = Math.cos(st.aoa), sa = Math.sin(st.aoa);
@@ -573,22 +627,49 @@ const COVER = [
  * Sidepod: letterbox inlet, maximum volume over the front of the floor, then a
  * hard coke-bottle taper. `waist` is the undercut — the lower half tucks in
  * over the floor's venturi inlet.
+ *
+ * THE FLANK CARRIED NO ENVIRONMENT GRADIENT BECAUSE IT WAS A WALL. At `nTop`
+ * 5.6 the upper half is a flat deck with a ~25 mm shoulder radius, so 84 mm of
+ * flank between the widest line and the shoulder sat within 6 deg of vertical,
+ * and `waistPow` 1.8 meant the undercut did not start biting until 40 % of the
+ * way down the lower half — another 60 mm of wall. A vertical surface reflects
+ * the horizon: 13 % tarmac, at every height on it, which is why a paint
+ * env-gain sweep from 0 to 20 came back pixel-identical. It is geometry, and
+ * these are the numbers (right flank, station z = 0, normal angle from +Y):
+ *
+ *          y      OLD (nTop 5.6)     NEW (nTop 4.6, crown 58 mm)
+ *        0.470       0 deg (deck)        —   deck peak is now 0.492
+ *        0.440      69                  22   sloping downwash ramp
+ *        0.400      86                  47   the roll-over itself
+ *        0.360      90                  70
+ *        0.331      90 (widest)         90   widest line
+ *        0.300      90                 103   undercut has already started
+ *
+ * So the flank now sweeps ~90 deg of normal over 190 mm instead of jumping 90
+ * deg in the last 30: the top band reflects sky, the middle band the horizon,
+ * the bottom band tarmac, and that IS the gradient. `crown` is the downwash
+ * ramp (see `sectionOffset`), `waistPow` ~1.15 starts the undercut at the
+ * widest line, and `yTop` is raised by the crown so the inboard deck height is
+ * unchanged — only the outboard shoulder drops.
  */
 const POD = [
-  { z: -0.895, x: 0.572, hw: 0.116, yBot: 0.252, yTop: 0.404, nTop: 4.6, nBot: 4.0, waist: 0.62 },
-  { z: -0.720, x: 0.590, hw: 0.166, yBot: 0.222, yTop: 0.432, nTop: 5.0, nBot: 4.0, waist: 0.52 },
-  { z: -0.400, x: 0.578, hw: 0.232, yBot: 0.188, yTop: 0.458, nTop: 5.4, nBot: 3.8, waist: 0.42 },
-  { z: 0.000, x: 0.546, hw: 0.276, yBot: 0.170, yTop: 0.470, nTop: 5.6, nBot: 3.6, waist: 0.36 },
-  { z: 0.400, x: 0.502, hw: 0.288, yBot: 0.160, yTop: 0.466, nTop: 5.4, nBot: 3.6, waist: 0.35 },
-  { z: 0.800, x: 0.438, hw: 0.272, yBot: 0.156, yTop: 0.446, nTop: 5.0, nBot: 3.6, waist: 0.38 },
-  { z: 1.150, x: 0.356, hw: 0.226, yBot: 0.156, yTop: 0.416, nTop: 4.4, nBot: 3.4, waist: 0.44 },
-  { z: 1.450, x: 0.264, hw: 0.166, yBot: 0.162, yTop: 0.382, nTop: 3.8, nBot: 3.2, waist: 0.54 },
-  { z: 1.700, x: 0.172, hw: 0.100, yBot: 0.176, yTop: 0.344, nTop: 3.2, nBot: 3.0, waist: 0.70 },
-  { z: 1.820, x: 0.110, hw: 0.052, yBot: 0.200, yTop: 0.312, nTop: 2.8, nBot: 2.8, waist: 0.85 },
+  { z: -0.895, x: 0.572, hw: 0.116, yBot: 0.252, yTop: 0.410, nTop: 4.6, nBot: 4.0, waist: 0.62, waistPow: 1.50, crown: 0.014, crownPow: 1.7 },
+  { z: -0.720, x: 0.590, hw: 0.166, yBot: 0.222, yTop: 0.444, nTop: 4.8, nBot: 4.0, waist: 0.52, waistPow: 1.35, crown: 0.030, crownPow: 1.7 },
+  { z: -0.400, x: 0.578, hw: 0.232, yBot: 0.188, yTop: 0.478, nTop: 4.8, nBot: 3.8, waist: 0.42, waistPow: 1.20, crown: 0.048, crownPow: 1.7 },
+  { z: 0.000, x: 0.546, hw: 0.276, yBot: 0.170, yTop: 0.492, nTop: 4.6, nBot: 3.6, waist: 0.36, waistPow: 1.12, crown: 0.058, crownPow: 1.7 },
+  { z: 0.400, x: 0.502, hw: 0.288, yBot: 0.160, yTop: 0.488, nTop: 4.5, nBot: 3.6, waist: 0.35, waistPow: 1.12, crown: 0.060, crownPow: 1.7 },
+  { z: 0.800, x: 0.438, hw: 0.272, yBot: 0.156, yTop: 0.466, nTop: 4.4, nBot: 3.6, waist: 0.38, waistPow: 1.20, crown: 0.056, crownPow: 1.7 },
+  { z: 1.150, x: 0.356, hw: 0.226, yBot: 0.156, yTop: 0.432, nTop: 4.2, nBot: 3.4, waist: 0.44, waistPow: 1.35, crown: 0.044, crownPow: 1.7 },
+  { z: 1.450, x: 0.264, hw: 0.166, yBot: 0.162, yTop: 0.394, nTop: 3.8, nBot: 3.2, waist: 0.54, waistPow: 1.50, crown: 0.028, crownPow: 1.7 },
+  { z: 1.700, x: 0.172, hw: 0.100, yBot: 0.176, yTop: 0.350, nTop: 3.2, nBot: 3.0, waist: 0.70, waistPow: 1.70, crown: 0.012, crownPow: 1.7 },
+  { z: 1.820, x: 0.110, hw: 0.052, yBot: 0.200, yTop: 0.314, nTop: 2.8, nBot: 2.8, waist: 0.85, crown: 0.004, crownPow: 1.7 },
   // Tail closer. The pod is lofted with `caps: false` so that its FRONT is an
   // open ring the inlet can be seen through (see buildSidepodInlet); this
   // near-degenerate station is what seals the other end instead of a fan cap.
-  { z: 1.868, x: 0.092, hw: 0.005, yBot: 0.250, yTop: 0.262, nTop: 2.6, nBot: 2.6 },
+  // crown MUST be 0 here: `stationAt` carries a missing key forward from the
+  // previous station, and a 4 mm crown on a 6 mm half-height section folds the
+  // top of the ring below its own widest line.
+  { z: 1.868, x: 0.092, hw: 0.005, yBot: 0.250, yTop: 0.262, nTop: 2.6, nBot: 2.6, crown: 0 },
 ];
 
 // ---------------------------------------------------------------------------
@@ -680,17 +761,15 @@ function buildSidepod(side, D) {
  * third of each flank and stops before it eats the painted bodyside.
  */
 function podUnderArc(count, o, grow) {
-  const { z, x = 0, hw, yTop, yBot, nTop = 3.4, nBot = 3.0, waist = 1, waistPow = 1.8 } = o;
-  const cy = (yTop + yBot) * 0.5, hh = (yTop - yBot) * 0.5;
-  const A0 = Math.PI * 1.13, A1 = Math.PI * 1.87;
+  const { z, x = 0, yTop, yBot } = o;
+  const cy = (yTop + yBot) * 0.5;
+  // 1.06pi now, not 1.13pi: the undercut starts AT the widest line (see POD's
+  // waistPow), so the bare-carbon ribbon has to start there too or a 20 mm band
+  // of painted red is left hanging over the tunnel entrance.
+  const A0 = Math.PI * 1.06, A1 = Math.PI * 1.94;
   const pts = [];
   for (let i = 0; i <= count; i++) {
-    const a = A0 + (A1 - A0) * (i / count);
-    const ca = Math.cos(a), sa = Math.sin(a);
-    const n = sa >= 0 ? nTop : nBot;
-    let px = Math.sign(ca) * Math.pow(Math.abs(ca), 2 / n) * hw;
-    const py = Math.sign(sa) * Math.pow(Math.abs(sa), 2 / n) * hh;
-    if (sa < 0 && waist < 1) px *= 1 - (1 - waist) * Math.pow(-sa, waistPow);
+    const { px, py } = sectionOffset(o, A0 + (A1 - A0) * (i / count));
     const l = Math.hypot(px, py) || 1;
     pts.push(new THREE.Vector3(x + px + (px / l) * grow, cy + py + (py / l) * grow, z));
   }
@@ -705,13 +784,8 @@ function podUnderArc(count, o, grow) {
  * reads as a scatter of black stickers rather than a vent bank.
  */
 function skinPoint(st, side, a) {
-  const cy = (st.yTop + st.yBot) * 0.5, hh = (st.yTop - st.yBot) * 0.5;
-  const ca = Math.cos(a), sa = Math.sin(a);
-  const n = sa >= 0 ? (st.nTop ?? 3.4) : (st.nBot ?? 3.0);
-  let px = Math.sign(ca) * Math.pow(Math.abs(ca), 2 / n) * st.hw;
-  const py = Math.sign(sa) * Math.pow(Math.abs(sa), 2 / n) * hh;
-  const waist = st.waist ?? 1;
-  if (sa < 0 && waist < 1) px *= 1 - (1 - waist) * Math.pow(-sa, st.waistPow ?? 1.8);
+  const cy = (st.yTop + st.yBot) * 0.5;
+  const { px, py } = sectionOffset(st, a);
   return { x: side * ((st.x ?? 0) + px), y: cy + py };
 }
 
@@ -744,11 +818,14 @@ function buildPodRampLip(side, D) {
   // The point on the upper superellipse at |px| = f * hw. `f` is unsigned and the
   // side is applied to the whole (centre + offset), because the section is
   // symmetric in x and the left pod is a translate, not a mirror.
+  // NOTE this must evaluate the SAME surface `bodySection` builds, crown and all
+  // — a lip authored against the bare superellipse floats 40 mm off a crowned
+  // deck at the shoulder, which is where it is most visible.
   const surfaceAt = (st, f) => {
-    const cy = (st.yTop + st.yBot) * 0.5, hh = (st.yTop - st.yBot) * 0.5;
+    const cy = (st.yTop + st.yBot) * 0.5;
     const c = Math.pow(f, st.nTop / 2);
-    const s = Math.sqrt(Math.max(0, 1 - c * c));
-    return { x: side * (st.x + f * st.hw), y: cy + Math.pow(s, 2 / st.nTop) * hh };
+    const a = Math.acos(THREE.MathUtils.clamp(c, -1, 1));
+    return { x: side * (st.x + f * st.hw), y: cy + sectionOffset(st, a).py };
   };
   const parts = [];
   const steps = D.extras ? 12 : 6;
@@ -1235,6 +1312,10 @@ function buildFrontWing(D) {
         // slung between two upswept tips. 0.072 keeps the section obviously
         // cambered without the sag.
         profileN: D.wingN, thickness: 0.058, camber: 0.072, tile: WEAVE.carbonMatte,
+        // 4.7 mm leading-edge radius on the mainplane (1.1 mm before) and a
+        // 7.8 mm chamfered trailing edge: the two features that make an element
+        // read as an element rather than as a corrugation in one slab.
+        nose: 2.05, te: 0.026, teChamfer: 0.020,
       }));
     }
   }
@@ -1727,6 +1808,82 @@ function buildCockpit(D) {
  *
  * @returns {{trim: BufferGeometry, suit: BufferGeometry|null}}
  */
+/** Point a Y-axis primitive (capsule / cylinder) along `dir`. */
+const _qA = new THREE.Quaternion(), _vA = new THREE.Vector3(), _vB = new THREE.Vector3(0, 1, 0);
+function aimY(g, dx, dy, dz) {
+  _vA.set(dx, dy, dz).normalize();
+  return g.applyQuaternion(_qA.setFromUnitVectors(_vB, _vA));
+}
+
+/**
+ * A gloved hand closed on one of the wheel's 3-/9-o'clock grips.
+ *
+ * Authored in the STEERING WHEEL's own local frame (+Y along the grip before
+ * the grip's own 0.30 rad cant, +Z toward the driver, +X outboard for the right
+ * hand), then put through exactly the transform `buildSteeringWheel.place`
+ * applies — cant, offset to the grip centre, `rotateX(-0.40)`, translate to
+ * (0, 0.540, -0.492). Author against the grip, never against car-local: the two
+ * disagree by 23 deg and a hand that is 20 mm off its rim reads as a floating
+ * mitten no matter how many fingers it has.
+ *
+ * @param {number} side -1 left, +1 right
+ * @returns {BufferGeometry[]} in CAR-LOCAL space
+ */
+function gloveGeometry(side) {
+  const s = side;
+  const out = [];
+  const push = (g) => { out.push(g); return g; };
+
+  // Back of the hand, wrapped round the outboard face of the 20 mm rim tube.
+  const palm = new THREE.SphereGeometry(1, 12, 9);
+  palm.scale(0.021, 0.045, 0.030);
+  palm.translate(s * 0.019, 0.004, 0.003);
+  push(palm);
+
+  // Four fingers. Each is knuckle -> proximal (round the front of the rim) ->
+  // fingertip (curling back toward the palm), 20 mm apart along the grip, with
+  // the index finger longest and the little finger shortest and tucked in.
+  const FY = [0.031, 0.011, -0.009, -0.028];
+  const LEN = [1.00, 1.00, 0.94, 0.86];
+  for (let i = 0; i < 4; i++) {
+    const y = FY[i], k = LEN[i], r = 0.0098 - i * 0.0007;
+    const knuck = new THREE.SphereGeometry(r * 1.14, 8, 6);
+    knuck.translate(s * 0.014, y, -0.010);
+    push(knuck);
+
+    const prox = new THREE.CapsuleGeometry(r, 0.021 * k, 2, 8);
+    aimY(prox, -s * 0.62, 0, -0.78);
+    prox.translate(s * 0.005, y, -0.021);
+    push(prox);
+
+    const tip = new THREE.CapsuleGeometry(r * 0.86, 0.016 * k, 2, 8);
+    aimY(tip, -s * 0.96, 0, -0.28);
+    tip.translate(-s * 0.015, y - 0.001, -0.026);
+    push(tip);
+  }
+
+  // Thumb: laid ALONG the top of the rim, not wrapped round it — that is how a
+  // driver holds a grip, and it is the one part of the hand that silhouettes
+  // against the dash from the eye point.
+  const thumb = new THREE.CapsuleGeometry(0.0108, 0.030, 3, 8);
+  aimY(thumb, -s * 0.20, 0.90, -0.39);
+  thumb.translate(s * 0.014, 0.044, -0.012);
+  push(thumb);
+
+  // Grip-side cuff so the wrist is not an open tube where the forearm meets it.
+  const cuff = new THREE.CylinderGeometry(0.027, 0.031, 0.026, 10, 1);
+  cuff.translate(s * 0.006, -0.046, 0.004);
+  push(cuff);
+
+  for (const g of out) {
+    g.rotateZ(0.30 * s);
+    g.translate(s * 0.128, -0.020, 0.026);
+    g.rotateX(-0.40);
+    g.translate(0, 0.540, -0.492);
+  }
+  return out;
+}
+
 function buildDriverBody(D) {
   const parts = [];
   const suit = [];
@@ -1782,10 +1939,12 @@ function buildDriverBody(D) {
       // -0.460). In the suit colour at 108 mm across they were two pale lumps
       // filling the bottom of every cockpit frame — the "oven mitt" read. Nomex
       // gloves are dark, and a fist is 95 mm, not 108.
-      const glove = new THREE.SphereGeometry(0.047, 10, 8);
-      glove.scale(1.05, 0.92, 1.22);
-      glove.translate(side * 0.126, 0.532, -0.462);
-      parts.push(glove);
+      //
+      // AND A FIST IS NOT A SPHERE. One 94 x 82 x 114 mm ellipsoid is a clay
+      // lump whichever colour it is painted; what says "a hand holding
+      // something" is four separated finger tubes crossing the rim and a thumb
+      // laid along it, because those are the only edges in the shape.
+      for (const g of gloveGeometry(side)) parts.push(g);
     }
 
     // SIX-POINT HARNESS. Four 50 mm webbing straps: two over the shoulders from

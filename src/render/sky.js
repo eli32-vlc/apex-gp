@@ -65,10 +65,23 @@
  *   quantises and the contours of that integer read as onion rings inside the
  *   cumulus. Measured after: 0.7-1.5 ms at 1080p in the sky-heaviest shots.
  *
- *   CIRRUS at 8.6 km, a single analytic slab sample (six noise lookups). Two
- *   altitudes in frame is most of what makes a sky read as deep rather than as
- *   one painted band, and because the layer is five times higher its
- *   perspective convergence toward the horizon is far stronger.
+ *   CIRRUS at 8.6 km and CIRROSTRATUS at 12.4 km, each a single analytic slab
+ *   sample (six noise lookups). THREE altitudes in frame is most of what makes a
+ *   sky read as deep rather than as one painted band: each layer converges
+ *   toward the horizon on its own schedule, so they slide across each other, and
+ *   the higher the ice the finer and thinner it is drawn (the upper tier runs
+ *   1.5x the spatial frequency, 0.62x the opacity and a faster jet stream).
+ *
+ *   THE HORIZON HAS TO GO MILKY, and there are two independent halves of that.
+ *   The AIR half is `uHazeMulti`, an achromatic aerosol multiple-scattering term
+ *   carried by the Mie column so it is ~30x stronger along the skyline than at
+ *   the zenith with no elevation ramp anywhere. The CLOUD half is the Beer fade
+ *   in main() that takes the deck toward the horizon probe with distance. Both
+ *   were far too weak and the frame paid for it twice: a fully saturated blue
+ *   running straight down into the landscape, and a row of full-contrast white
+ *   cumulus stamped across it. Neither may be replaced by a hand-tuned gradient
+ *   — everything downstream (fog colour, cloud ambient, exposure meter) reads
+ *   the same probes through sampleSkyRadiance().
  */
 
 import * as THREE from 'three';
@@ -427,7 +440,18 @@ float heightProfile( float h, float typ ) {
   // h may be pushed outside 0..1 by the per-system altitude lift; both ramps
   // already return 0 there, which is what makes the lift move mass instead of
   // smearing it against a clamp.
-  float baseIn = smoothstep( 0.0, mix( 0.035, 0.10, typ ), h );
+  // THE BASE RAMP IS 115-240 m, NOT 50-150 m. A cumulus base IS a hard, flat
+  // condensation level, but 'hard' in a raymarch means the column's optical
+  // depth crosses from 0 to >>1 inside ONE integration stride: the alpha then
+  // steps in a single sample, the leading edge lands exactly on the dither grid,
+  // and the underside of the deck photographs as a razor cut with the raymarch's
+  // own interleaved-gradient weave printed along it (measured at 3x on the r4
+  // grid frame — the diagonal hatch is visible against the blue). Spreading the
+  // ramp over roughly three strides puts the transition back into the
+  // integrator's resolution, which is what makes the base read as a cloud base
+  // rather than as a stamp edge. The dark underside is unaffected: that comes
+  // from the sky-view/self-shadow asymmetry below, not from this ramp.
+  float baseIn = smoothstep( 0.0, mix( 0.070, 0.145, typ ), h );
   float topOut = 1.0 - smoothstep( mix( 0.34, 0.58, typ ), mix( 0.78, 1.06, typ ), h );
   // Slight waist so the widest part sits low: cumulus are wider than they are
   // tall at the base and taper upward.
@@ -479,7 +503,19 @@ void cloudCell( vec3 p, out float cov, out float typ, out float far, out float l
   typ = clamp( 0.16 + 1.20 * region2, 0.0, 1.0 ) * ( 1.0 - 0.66 * far );
   // Spread of condensation levels, collapsing toward one level far away (where
   // the whole deck is squashed into the bottom of the slab anyway).
-  lift = ( region3 - 0.42 ) * 0.30 * ( 1.0 - 0.75 * far );
+  // 0.46 of the slab, not 0.30 — about -180 m to +390 m of condensation level
+  // across the field at the dry state's 1450 m slab. At 0.30 every base in frame
+  // sat inside a 220 m window, which at 1.75 km and a 13 degree look-up projects
+  // to a few dozen pixels: the deck read as one flat lid with texture on it, and
+  // "no altitude layering" is what the review called that.
+  //
+  // The most-lifted cells do lose their crown against the top of the shell (h is
+  // clamped to the slab before the lift is subtracted, so h' tops out at 0.73 and
+  // heightProfile still returns ~0.13 there). That is deliberate rather than
+  // tolerated: the residual is optically thin, and thickening the shell to make
+  // room would cost every ray the extra chord on every step. Anything past about
+  // 0.55 here starts to read as a flat lid at the ceiling instead.
+  lift = ( region3 - 0.42 ) * 0.46 * ( 1.0 - 0.75 * far );
 }
 
 /**
@@ -505,7 +541,16 @@ float cloudShapeOct( vec3 p, float cov, float typ, float far, float lift, bool c
   // visually identical and removes a quarter of the whole shader.
   float base = coarse ? fbm3_3( q * 0.000400 ) : fbm3_4( q * 0.000400 );
   // Upper bound < 1 so the cores actually reach density 1 instead of asymptoting.
-  float d = remap01( base, 1.0 - cov, 1.0 - cov * 0.52 );
+  //
+  // The WINDOW IS SHIFTED DOWN, not widened much: 0.52 of cov wide instead of
+  // 0.48, but both ends lowered. Widening it alone is the obvious way to soften
+  // a silhouette and it is the wrong one — it raises the noise value a core has
+  // to reach before it saturates, so the deck thins out and you trade a hard
+  // edge for a weak cloud, which is precisely the density the last round was
+  // credited for. Lowering both ends keeps the cores denser than r4's while
+  // giving the fringe a little more of the base noise's own gradient to fall
+  // through.
+  float d = remap01( base, 1.0 - cov * 1.02, 1.0 - cov * 0.50 );
   if ( d <= 0.0 ) return 0.0;
   // The distance term is a mild softening only. It used to remove a quarter of
   // the density on top of a coverage cut and a 55% detail cut, and the three
@@ -785,24 +830,29 @@ vec3 marchClouds( vec3 ro, vec3 rd, vec3 sun, float dither,
 // (od well under 1), so one Beer term through the sheet is the right model and
 // the whole layer costs six noise lookups.
 
-float cirrusDensity( vec3 p ) {
-  vec3 q = p + uCloudOffset * 2.6;             // the jet stream runs faster
+float cirrusDensity( vec3 p, float amount, float wind, float freq, float seed ) {
+  vec3 q = p + uCloudOffset * wind;            // the jet stream runs faster
   // Sheared coordinates: cirrus is drawn out downwind, so the along-wind
   // wavelength is several times the across-wind one. 6.4:1 — the old 4.2:1 was
   // not enough shear to read as fibre, it read as ordinary lumpy noise blurred
   // out by the slant integral.
-  vec3 s = vec3( q.x * 0.0000175, 0.0, q.z * 0.000112 );
+  vec3 s = vec3( q.x * 0.0000175, 0.0, q.z * 0.000112 ) * freq;
   // PATCHINESS. The old 0.45 + 1.05 * region floored local coverage at 0.25
   // and averaged 0.51, so SOME veil covered essentially the whole dome — which
   // is a wash, not a cloud layer. A cirrus sky is a few large fibrous systems
   // with clear blue between them, so the floor has to go near zero and the
   // spread has to be wide.
-  float cov = clamp( uCirrusAmount * ( 0.10 + 1.55 * vnoise3( s * 0.55 + 41.0 ) ), 0.0, 0.95 );
-  float band = fbm3_3( s * 3.4 + vec3( 3.1, 8.4, 1.7 ) );
+  float cov = clamp( amount * ( 0.10 + 1.55 * vnoise3( s * 0.55 + 41.0 + seed ) ), 0.0, 0.95 );
+  float band = fbm3_3( s * 3.4 + vec3( 3.1, 8.4, 1.7 ) + seed );
   float d = remap01( band, 1.0 - cov, 1.0 - cov * 0.34 );
   if ( d <= 0.0 ) return 0.0;
-  float fine = fbm3_2( s * 17.0 + vec3( 0.0, 21.0, 0.0 ) );
-  return remap01( d, 0.70 * fine * ( 1.0 - d ), 1.0 );
+  // The fine octave is SHEARED like the band octave. Isotropic high-frequency
+  // erosion on a sheared field punches round holes through the fibres, and a
+  // field of round holes at 90 km is a stipple — which is what made the veil
+  // read as a dither pattern rather than as ice. Stretched 3x along the wind and
+  // applied at 0.44 instead of 0.70, it breaks the streaks into finer streaks.
+  float fine = fbm3_2( vec3( s.x * 7.0, 0.0, s.z * 24.0 ) + vec3( 0.0, 21.0, 0.0 ) + seed );
+  return remap01( d, 0.44 * fine * ( 1.0 - d ), 1.0 );
 }
 
 /**
@@ -816,14 +866,16 @@ float cirrusDensity( vec3 p ) {
  * can only ever add the forward-scattered sunlight on top of what was already
  * there, which is exactly what a cirrus deck does.
  */
-vec3 shadeCirrus( vec3 ro, vec3 rd, vec3 sun, vec3 skyL, float ceilL, inout float transmittance ) {
-  if ( uCirrusAmount <= 0.001 ) return vec3( 0.0 );
+vec3 shadeCirrus( vec3 ro, vec3 rd, vec3 sun, vec3 skyL, float ceilL,
+                  float height, float amount, float opacity, float wind, float freq, float seed,
+                  inout float transmittance ) {
+  if ( amount <= 0.001 ) return vec3( 0.0 );
   if ( raySphereNear( ro, rd, R_GROUND ) > 0.0 ) return vec3( 0.0 );
-  float t = raySphereFar( ro, rd, R_GROUND + uCirrusHeight );
+  float t = raySphereFar( ro, rd, R_GROUND + height );
   if ( t <= 0.0 ) return vec3( 0.0 );
 
   vec3 p = ro + rd * t;
-  float d = cirrusDensity( p );
+  float d = cirrusDensity( p, amount, wind, freq, seed );
   if ( d <= 0.002 ) return vec3( 0.0 );
 
   // Grazing rays cut a longer chord through the sheet, which is what thickens
@@ -831,14 +883,14 @@ vec3 shadeCirrus( vec3 ro, vec3 rd, vec3 sun, vec3 skyL, float ceilL, inout floa
   // 7, not 9: at 9 the last degree of elevation saturates to alpha ~1 across the
   // whole width of the frame and the layer closes into a solid lid.
   float slant = 1.0 / max( abs( rd.y ), 0.055 );
-  float od = d * uCirrusOpacity * min( slant, 7.0 );
+  float od = d * opacity * min( slant, 7.0 );
   float alpha = 1.0 - exp( -od );
 
   float mu = dot( rd, sun );
   // Ice crystals are strongly forward scattering; the broad lobe is what makes a
   // cirrus veil glow when the sun is behind it.
   float ph = mix( hgPhase( mu, 0.82 ), hgPhase( mu, 0.10 ), 0.42 ) * 4.0 * PI;
-  vec3 sunT = sunTransmittance( ro + vec3( 0.0, uCirrusHeight, 0.0 ), sun );
+  vec3 sunT = sunTransmittance( ro + vec3( 0.0, height, 0.0 ), sun );
   // THE VEIL MUST NOT BE A COPY OF THE SKY BEHIND IT.
   //
   // The ambient coefficient used to be 0.94, and with the old gain the direct
@@ -941,10 +993,30 @@ void main() {
   float ceilL = max( dot( uSkyHorizon, vec3( 0.2126, 0.7152, 0.0722 ) ),
                      dot( uSkyZenith,  vec3( 0.2126, 0.7152, 0.0722 ) ) ) * uCloudContrast;
 
-  // Two layers, composited back to front: cirrus at ~8.6 km sits above the
-  // cumulus deck, so the deck is in front of it and the sky is behind both.
+  // THREE ALTITUDES, composited back to front (highest is furthest, so it goes
+  // first): cirrostratus at ~12.4 km, cirrus at ~8.6 km, cumulus at ~1.75 km.
+  //
+  // Two tiers of ice cloud, not one, is what the sky was missing. One veil plus
+  // one cumulus deck gives two heights but no PARALLAX between them: both layers
+  // converge toward the horizon on their own schedule, and it is seeing a fine
+  // high sheet slide behind a coarser lower one — different apparent scale,
+  // different rate of convergence, different drift speed — that reads as depth
+  // rather than as two painted mattes. The upper tier is deliberately the
+  // thinner and the finer of the two (0.62x the opacity, 1.5x the spatial
+  // frequency, a faster jet stream and its own noise seed), because that is the
+  // direction the real atmosphere runs: the higher the ice, the more it is drawn
+  // out into fibre. It costs six noise lookups on sky pixels only.
+  // FRONT TO BACK, because shadeCirrus multiplies the running transmittance in
+  // place: the lower sheet is nearer, so it goes first, and the upper sheet's
+  // premultiplied radiance is then weighted by whatever the lower sheet left.
   float cirrusT = 1.0;
-  vec3 cirrus = shadeCirrus( ro, dir, sun, skyBase, ceilL, cirrusT );
+  vec3 cirrus = shadeCirrus( ro, dir, sun, skyBase, ceilL,
+      uCirrusHeight, uCirrusAmount, uCirrusOpacity,
+      2.6, 1.0, 0.0, cirrusT );
+  float cirrusTLow = cirrusT;
+  cirrus += shadeCirrus( ro, dir, sun, skyBase, ceilL,
+      uCirrusHeight * 1.44, uCirrusAmount * 0.74, uCirrusOpacity * 0.62,
+      3.9, 1.5, 137.0, cirrusT ) * cirrusTLow;
   sky = sky * cirrusT + cirrus;
 
   float cloudT;
@@ -978,7 +1050,16 @@ void main() {
     // pale distant cloud. Multiply-scattered haze is very close to achromatic,
     // and this is a colour-only change: luminance (and therefore the exposure
     // meter, which never sees this term) is preserved exactly.
-    float fade = 1.0 - exp( -cloudDist / 92000.0 );
+    // 64 km, not 92 km. 92 km left a cumulus 16 km out (6 degrees of elevation,
+    // i.e. the whole middle band of an establishing frame) at fade 0.16 — a
+    // crisp white puff at full contrast against full-saturation blue, which is
+    // what made the far deck read as stickers stamped on a skybox. At 64 km the
+    // same parcel is at 0.22 and one at 40 km is at 0.46, so the field grades
+    // continuously into the haze instead of ending in a hard row. This does NOT
+    // reinstate the r3 erasure the note above is about: it is still Beer's law
+    // with alpha losing 0.55 of what the colour loses, so the band never
+    // completes and the deck is still unmistakably there at 100 km.
+    float fade = 1.0 - exp( -cloudDist / 64000.0 );
     vec3 hazeCol = mix( uSkyHorizon, vec3( dot( uSkyHorizon, vec3( 0.2126, 0.7152, 0.0722 ) ) ), 0.60 );
     cloud = mix( cloud, hazeCol * ( 1.0 - cloudT ), fade );
     cloudT = mix( cloudT, 1.0, fade * 0.55 );
@@ -1174,7 +1255,26 @@ export class Sky {
        * at the zenith and needs no elevation ramp of its own. See the note in
        * atmosphereRadiance(); the JS twin defaults to the same number.
        */
-      uHazeMulti: { value: opts.hazeMulti ?? 1.6 },
+      /**
+       * 6.2, not 1.6. At 1.6 the term existed but was inaudible: measured on the
+       * `wide` frame, the sky band read (146,159,151) — saturation 13.0% and
+       * luminance 155 — i.e. clear-sky Rayleigh blue running at full chroma
+       * straight down into the skyline with no pale band between them, which is
+       * the "horizon haze band gone" finding. At 6.2 the same band is
+       * (162,168,159): saturation 8.4%, luminance 166. That is +7.2% sky
+       * luminance and -4.6pp saturation, and because the carrier is the MIE
+       * column it is a low-elevation effect by construction — the grid frame's
+       * zenith only loses 4.3pp while its horizon loses 9.5pp, so the sky still
+       * grades from a real blue overhead to milk at the skyline instead of
+       * flattening to one wash. Nothing here is a second haze model: the horizon
+       * probe, the aerial-perspective in-scatter, the cloud ambient reference and
+       * the exposure meter all read this same number through sampleSkyRadiance().
+       * The meter DOES see the lift (averageLuminance is 55% horizon) and gives
+       * ~0.7 stop of it back at adaptation 0.72 — measured, the foreground in
+       * `wide` drops ~7 luma, which is the sky-to-ground separation the review
+       * asked for, not a bug.
+       */
+      uHazeMulti: { value: opts.hazeMulti ?? 6.2 },
       uMieG: { value: opts.mieG ?? 0.76 },
       /** Aerosol loading; 2.4 = clean air and is the normalisation reference. */
       uTurbidity: { value: opts.turbidity ?? 2.7 },
@@ -1194,6 +1294,9 @@ export class Sky {
       uCloudCoverage: { value: opts.cloudCoverage ?? 0.42 },
       uCloudDensity: { value: opts.cloudDensity ?? 0.95 },
       uCloudBase: { value: opts.cloudBase ?? 1750 },
+      // NOTE: weather/weather.js overrides this per state (dry = 1450), so this
+      // default is only live for the handful of frames before the first
+      // setState. Do not tune the look here — tune it there.
       uCloudThickness: { value: opts.cloudThickness ?? 1500 },
       uCloudScale: { value: opts.cloudScale ?? 1.0 },
       uCloudOffset: { value: new THREE.Vector3() },
@@ -1224,7 +1327,10 @@ export class Sky {
       // low: a cirrus veil is optically thin (od < 1) and must never compete
       // with a cumulus crown for brightness.
       uCirrusHeight: { value: opts.cirrusHeight ?? 8600 },
-      uCirrusAmount: { value: opts.cirrusAmount ?? 0.62 },
+      // 0.50, not 0.62 — this is now the amount for the LOWER of two ice sheets
+      // and the upper one adds 0.74x of it again (see the composite in main()).
+      // Left at 0.62 the two tiers together closed the dome into a veil.
+      uCirrusAmount: { value: opts.cirrusAmount ?? 0.50 },
       uCirrusOpacity: { value: opts.cirrusOpacity ?? 0.50 },
       // Direct-scattering albedo scale for the ice sheet. See `shadeCirrus` —
       // this is what makes the veil read as white cloud rather than as a 4%
@@ -1650,7 +1756,7 @@ export function sampleSkyRadiance(dir, sun, opts = {}, target = new THREE.Color(
   // long note at `multi` in atmosphereRadiance(). It has to be here too or the
   // horizon PROBE (and therefore the fog colour, the cloud ambient reference and
   // the exposure meter) would describe a sky the camera is not looking at.
-  const haze = opts.hazeMulti ?? 1.6;
+  const haze = opts.hazeMulti ?? 6.2;
   for (let c = 0; c < 3; c++) {
     const single = sumR[c] * BETA_R[c] * pr + sumM[c] * BETA_M_S[c] * pm;
     const multi = (sumR[c] * BETA_R[c] + sumM[c] * BETA_M_S[c] * 0.5) * (ms / (4 * Math.PI))

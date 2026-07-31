@@ -41,7 +41,7 @@ import { EngineAudio } from '../audio/engine.js';
 import { Weather } from '../weather/weather.js';
 import { RaceSession } from '../game/race.js';
 import { applyWakes } from '../physics/vehicle.js';
-import { clamp } from './rng.js';
+import { clamp, makeRng, hashSeed } from './rng.js';
 
 export const FIXED_DT = 1 / 60;
 
@@ -55,6 +55,118 @@ const _tmp = new THREE.Vector3();
  * (long shutter, vanishing-point smear); everything else is a broadcast camera.
  */
 const ONBOARD_MODES = new Set(['chase', 'cockpit', 'halo', 'bumper']);
+
+// ---------------------------------------------------------------------------
+// DETERMINISTIC CAPTURE  (the number every review this round is measured with)
+// ---------------------------------------------------------------------------
+//
+// The contract at the top of this file promises captures are reproducible. They
+// were not. MEASURED, two `capture('chase')` calls back to back inside ONE page
+// load, 150 warm frames each:
+//
+//   run A   trackS 4544.94   lateral 6.696   speed 51.18
+//   run B   trackS 4546.38   lateral 6.417   speed 50.28
+//
+// 1.44 m apart, and since a chase camera is bolted to the car that is the WHOLE
+// WORLD shifted 1.44 m under a fixed frame: 99.0% of pixels differ, mean channel
+// delta 62.8/765. Two separate `tools/shot.mjs` runs of the same build came out
+// +37 / -37 luma apart in the near-tarmac cells of `tools/compare.mjs --grid 4`.
+// That is several times the size of the regressions the reviewers are asking us
+// to measure — the gate was reporting noise.
+//
+// Two causes, both "state that outlives a restage":
+//
+//  1. THE DRIVERS ARE STATEFUL. `AIDriver` holds a seeded PRNG *stream*, plus
+//     `time`, the tactical/attack/defend timers and a `mistake` object.
+//     `vehicle.reset()` cannot see any of it, so capture N+1 starts every driver
+//     mid-stream with capture N's noise, and 2.5 s of racing amplifies that into
+//     more than a car length. The engine's own autopilot (`_autoDriver`, which
+//     drives the PLAYER in every capture) is the worst offender because the
+//     player is the subject of the frame.
+//  2. THE SIM RUNS BEFORE THE HARNESS EVER PAUSES IT. `main.js` starts the rAF
+//     loop as soon as `init()` resolves; `tools/shot.mjs` only calls `pause()`
+//     after `ready` goes true and the browser hands it back a turn. However many
+//     wall-clock frames land in that window is a coin flip, and they burn fuel,
+//     wear tyres, heat brakes and advance every PRNG.
+//
+// So: snapshot the mutable sim state ONCE, at the end of `init()` — the last
+// moment the world is pristine — and restore it at the top of every `capture()`.
+//
+// The snapshot walks *leaves only* and restores them into the objects that are
+// already there: it never replaces a reference, so live scene graph, geometry,
+// materials and circuit samples cannot be touched by it even by accident.
+// Anything shared or structural is refused by `SNAP_SKIP`; anything not a
+// number/boolean/string/vector/typed array is not copied at all.
+//
+/** Keys never followed: shared world references, scene graph, big lookups. */
+const SNAP_SKIP = new Set([
+  'circuit', 'scene', 'camera', 'renderer', 'engine', 'field', 'session', 'weather',
+  'sky', 'lighting', 'rig', 'particles', 'audio', 'hud', 'postfx', 'environment',
+  'profile', 'line', 'samples', 'model', 'group', 'materials', 'wheels', 'entry',
+  'team', 'driver', 'geometry', 'material', 'texture', 'map', 'parent', 'children',
+  'vehicle', 'ai', 'cars', 'rivals', 'target', 'pose', 'surfaceProbe', 'trace',
+  // The front end is a DOM tree. Walking it would be pointless and slow, and
+  // `_snapshotSim()` runs during boot of the LIVE game too, not just captures.
+  'frontEnd', 'ui', 'container', 'dom', 'element', 'canvas', 'input',
+]);
+
+/** True for objects that are values (copied) rather than structure (skipped). */
+function isSnapVector(v) {
+  return v.isVector2 || v.isVector3 || v.isVector4 || v.isQuaternion || v.isEuler || v.isColor;
+}
+
+/**
+ * Deep-copy the *value* leaves of `o`. Returns a plain tree; `null` for
+ * anything structural. `depth` bounds the walk so a stray back-reference that
+ * slipped past SNAP_SKIP cannot run away.
+ */
+function snapState(o, depth = 4) {
+  if (!o || typeof o !== 'object') return null;
+  const out = {};
+  for (const k of Object.keys(o)) {
+    if (SNAP_SKIP.has(k)) continue;
+    const v = o[k];
+    const t = typeof v;
+    if (v === null || v === undefined || t === 'number' || t === 'boolean' || t === 'string') { out[k] = v; continue; }
+    if (t === 'function' || t === 'symbol') continue;
+    if (ArrayBuffer.isView(v)) { out[k] = v.slice(); continue; }
+    if (Array.isArray(v)) {
+      if (v.every((x) => x === null || typeof x !== 'object')) out[k] = v.slice();
+      else if (depth > 0) out[k] = v.map((x) => snapState(x, depth - 1));
+      continue;
+    }
+    if (isSnapVector(v)) { out[k] = v.toArray(); continue; }
+    if (v.isObject3D || v.isMaterial || v.isTexture || v.isBufferGeometry || v instanceof Map || v instanceof Set) continue;
+    if (depth > 0) out[k] = snapState(v, depth - 1);
+  }
+  return out;
+}
+
+/** Write a `snapState` tree back into the live object, in place. */
+function restoreState(o, snap, depth = 4) {
+  if (!o || !snap || typeof o !== 'object') return;
+  for (const k of Object.keys(snap)) {
+    const s = snap[k];
+    const v = o[k];
+    if (s === null || s === undefined || typeof s !== 'object') { o[k] = s; continue; }
+    if (ArrayBuffer.isView(s)) { if (ArrayBuffer.isView(v) && v.length === s.length) v.set(s); continue; }
+    // A vector snapshots AS an array, so it has to be recognised before the
+    // array branch or it is silently dropped (which is how a restore quietly
+    // leaves the car's world position at the previous capture's value).
+    if (Array.isArray(s) && v && typeof v === 'object' && isSnapVector(v)) { v.fromArray(s); continue; }
+    if (Array.isArray(s)) {
+      if (!Array.isArray(v)) continue;
+      for (let i = 0; i < s.length && i < v.length; i++) {
+        const si = s[i];
+        if (si === null || typeof si !== 'object') v[i] = si;
+        else if (depth > 0) restoreState(v[i], si, depth - 1);
+      }
+      continue;
+    }
+    if (!v || typeof v !== 'object') continue;
+    if (depth > 0) restoreState(v, s, depth - 1);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // CAR LEVEL OF DETAIL  (the renderer's single biggest cost, measured)
@@ -876,9 +988,67 @@ export class Engine {
     this.rig.update(FIXED_DT);
     await this.settle();
 
+    // The world is pristine exactly here: built, staged, and not yet stepped by
+    // a single wall-clock frame. Bank it, so `capture()` can always come back.
+    this._simBaseline = this._snapshotSim();
+
     this.ready = true;
     window.__APEX__.ready = true;
     return this;
+  }
+
+  /**
+   * Bank every piece of mutable simulation state a restage cannot reach.
+   * See the DETERMINISTIC CAPTURE block above for why this exists.
+   */
+  _snapshotSim() {
+    const cars = this.field.cars.map((c) => ({
+      vehicle: snapState(c.vehicle),
+      ai: c.ai ? snapState(c.ai) : null,
+      record: snapState({
+        distance: c.distance, lastS: c.lastS, lap: c.lap,
+        position: c.position, inPit: c.inPit, compound: c.compound,
+      }),
+    }));
+    return {
+      cars,
+      field: snapState({ time: this.field.time, drsEnabled: this.field.drsEnabled }),
+      // Race control owns fuel load and tyre wear, and it writes both into
+      // `vehicle.cfg` — so a capture that starts on lap 4's fuel is a different
+      // car. Snapshotting it is cheap (scalars plus two ring buffers).
+      session: snapState(this.session, 3),
+      weather: snapState(this.weather, 2),
+    };
+  }
+
+  /**
+   * Put the sim back to the state banked at the end of `init()` and re-seed
+   * every PRNG stream the drivers own, so a capture is a pure function of its
+   * shot name again.
+   */
+  _restoreSim() {
+    const snap = this._simBaseline;
+    if (!snap) return;
+    this.field.cars.forEach((c, i) => {
+      const s = snap.cars[i];
+      if (!s) return;
+      restoreState(c.vehicle, s.vehicle);
+      if (c.ai && s.ai) restoreState(c.ai, s.ai);
+      restoreState(c, s.record);
+      // `AIDriver.rng` is a closure over a counter, so it cannot be snapshotted
+      // — it has to be replaced. The stream only has to be the SAME every time,
+      // not the same one `opponents.js` built, and the persona was drawn from it
+      // at construction and is already restored above.
+      if (c.ai) c.ai.rng = makeRng(hashSeed(`capture:ai:${c.index}`));
+    });
+    restoreState(this.field, snap.field);
+    restoreState(this.session, snap.session, 3);
+    restoreState(this.weather, snap.weather, 2);
+    // Cheapest possible fix for the engine's own driver: throw it away. It is
+    // rebuilt on the next step from a fixed seed, which is by construction the
+    // same stream every capture.
+    this._autoDriver = null;
+    this._autopilot = true;
   }
 
   /**
@@ -898,9 +1068,25 @@ export class Engine {
     for (const name of ['ao', 'dof', 'bloom', 'smaa', 'look', 'preGrade']) {
       if (q.has(name)) this.postfx.enable(name, q.get(name) !== '0');
     }
-    if (q.has('env')) this.lighting.setEnvironmentIntensity(num('env', 1));
+    // `?env=<float>` — the contract documents this as "IBL intensity", and it
+    // was a no-op for any capture: `weather.update()` calls
+    // `lighting.setEnvironmentScale(envScale)`, which recomputes the live value
+    // from `baseEnvironmentIntensity` every frame and threw the override away
+    // before the first rendered frame. Set the BASE (the calibration) so the
+    // flag survives, and keep the live write so a frozen shot updates at once.
+    if (q.has('env')) {
+      this.lighting.baseEnvironmentIntensity = num('env', 1);
+      this.lighting.setEnvironmentIntensity(num('env', 1));
+    }
     if (q.has('exposure')) this.renderer.toneMappingExposure = num('exposure', 0.95);
     if (q.has('fog') && q.get('fog') === '0') this.scene.fog = null;
+    // `?fogk=1.8` — scale the atmospheric extinction without an edit/rebuild
+    // cycle. This is the A/B switch the aerial-perspective curve below was
+    // measured with; 1 is the shipping look.
+    if (q.has('fogk')) this._fogK = num('fogk', 1);
+    // `?fogh=420` — sweep the aerosol scale height (`lighting.aerialHeightScale`)
+    // for the same reason. Diagnostic only: the shipping value is lighting's.
+    if (q.has('fogh')) this._fogH = num('fogh', 0);
     // `?lod=0` — every car at full detail, no off-frustum culling. This is the
     // A/B switch the draw-call numbers in the CarLOD header were measured with.
     if (q.get('lod') === '0') this.lodEnabled = false;
@@ -1117,9 +1303,65 @@ export class Engine {
     }
 
     // Fog + sun-flare follow the sky.
+    //
+    // AERIAL PERSPECTIVE IS AN EXTINCTION COEFFICIENT, SO READ IT AS VISIBILITY.
+    //
+    // `sky.js` replaced three's fog chunk with a proper single-scattering
+    // integral, so this number is no longer a fudge factor: the haze fraction at
+    // range d is 1 - exp(-d * density * lighting.aerialStrength), i.e. Koschmieder
+    // with a meteorological visibility of 3.912 / (density * strength).
+    //
+    // At the old 0.00030 + 0.00035*(1-sunUp) the afternoon value came out at
+    // 0.00044, and with `lighting.aerialStrength` 0.9 that is 11 km of visibility
+    // — a scrubbed-clean alpine day. MEASURED against that on `chase` with
+    // tools/_e5depth.mjs, which raycasts the live scene to find out what is
+    // actually at each part of the frame:
+    //
+    //   hoardings      50-250 m    2 - 9% haze
+    //   near canopy       253 m      9.6%
+    //   far hillside      652 m       23%
+    //   city skyline     4226 m       82%
+    //
+    // Nothing between the barrier and half a kilometre picked up any air at all,
+    // which is exactly the review's "the 3 km treeline sits at full saturation
+    // while the 8 km skyline is correctly hazed, so the depth ordering inverts".
+    // 4.6 km of visibility (a normal summer afternoon over farmland, and still
+    // clear enough to read the skyline) doubles the mid-field term: the 650 m
+    // hillside goes to 40% and the near hoardings stay under 20%.
+    //
+    // Weighted toward the constant rather than the elevation term on purpose —
+    // the old curve's `(1 - sunUp)` doubling is right in kind (low sun really
+    // does mean a longer path through the boundary layer) but doubling THAT as
+    // well would have put dusk under 3 km and swallowed the circuit.
+    //
+    // ROUND-5 INTEGRATION TRIM: 0.00065 + 0.00050 was too far. Extinction is
+    // exponential in range, so a coefficient chosen to make the 650 m hillside
+    // read costs the 1-4 km bands their whole dynamic range:
+    //
+    //   density   vis     650 m    4.2 km
+    //   0.00044   9.9 km   23 %     81 %      round 4
+    //   0.00115   3.8 km   49 %     99 %      round 5 as proposed  <- flattened
+    //   0.00072   6.0 km   34 %     94 %      shipped
+    //
+    // At 0.00115 the far woodland bands and the city skyline both compressed
+    // into the haze colour and stopped carrying edges at all. MEASURED with
+    // `?fogk=` on `wide` against shots/r4-final-wide.png, tools/compare.mjs
+    // --grid 6, counting cells with edge energy down more than 15 %:
+    //
+    //   fogk 1.00 (0.00115)   4 cells lost   r0c3 -26 %, r1c2 -22 %, r0c4 -21 %, r1c4 -20 %
+    //   fogk 0.80 (0.00092)   3 cells lost
+    //   fogk 0.70 (0.00081)   1 cell  lost
+    //   fogk 0.63 (0.00072)   0 cells lost, and the far field gains edge (+0.39)
+    //
+    // 0.63 keeps HALF the mid-field gain the round-5 curve was written for (the
+    // hillside goes 23 % -> 34 %, still a real doubling of the near-field air)
+    // and gives the far bands their contrast back. Anything above ~0.7 trades
+    // one defect for another, which is the thing this round exists to stop.
     const sunUp = clamp(this.sky.sunDirection.y, 0, 1);
     this.scene.fog.color.copy(this.sky.skyColour()).multiplyScalar(1.15);
-    this.scene.fog.density = 0.00030 + (1 - sunUp) * 0.00035 + this.weather.rain * 0.0020;
+    this.scene.fog.density = (0.00038 + (1 - sunUp) * 0.00029) * (this._fogK ?? 1)
+      + this.weather.rain * 0.0020;
+    if (this._fogH) this.lighting.aerialHeightScale = this._fogH;
 
     const fwd = this.camera.getWorldDirection(_fwd);
     const sunWorld = _tmp.copy(this.sky.sunDirection).multiplyScalar(3000).add(this.camera.position);
@@ -1270,6 +1512,11 @@ export class Engine {
       ready: false,
       version: 'apex-gp-1',
       engine: this,
+      // The three namespace the engine itself was built against. Diagnostic
+      // tools (tools/_e5depth.mjs) need a Raycaster/Vector to interrogate the
+      // live scene, and a second copy pulled in through a dynamic import is a
+      // different module instance with different class identities.
+      THREE,
       pause: () => this.pause(),
       resume: () => this.start(),
       renderFrame: (i) => this.renderFrame(i),
@@ -1328,6 +1575,12 @@ export class Engine {
     this._camCut = true;
     this.postfx.resetHistory();
     this.particles.reset();
+    // Rewind the whole simulation before staging anything (see DETERMINISTIC
+    // CAPTURE). Without this, capture N+1 inherits capture N's tyre
+    // temperatures, fuel load, wear, race-control timing traces and — the one
+    // that actually moved the car a metre and a half — every driver's PRNG
+    // stream and tactical timers.
+    this._restoreSim();
 
     const c = this.circuit;
     const P = this.player.vehicle;

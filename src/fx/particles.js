@@ -274,10 +274,6 @@ void main() {
   gl_Position = projectionMatrix * mv;
 
   float px = aSize * uPixelScale / max( -mv.z, 0.35 );
-#ifdef STRETCH
-  px += lenPx * 2.0;
-#endif
-  vSizePx = clamp( px, 1.0, 1024.0 );
   // SCREEN-SIZE CEILING. A world-space sprite the camera drives INTO grows
   // without bound: the tarmac shimmer is spawned 30-120 m down the road, lives
   // ~3 s, and a chase camera at 93 m/s covers 280 m in that time — so it runs
@@ -287,11 +283,27 @@ void main() {
   // out as it approaches the near plane is the standard billboard fix and it is
   // free: the sprites it kills are the ones that were about to cost the most
   // fill. Anything used at a sane scale (an exhaust plume is ~60 px) never sees it.
+  //
+  // THE CEILING IS ON THE CHIP, NOT ON THE STREAK. It is measured BEFORE the
+  // streak is added, because a streaked sprite is deliberately long: a spark
+  // whose 30 px tail pushed the point size past the cap would be culled for
+  // being fast rather than for being close. What must never happen is the ROUND
+  // part filling the lens — and for the spark pool that is the whole defect the
+  // review measured. A chase camera closes on its own shower at ~35 m/s, so
+  // every skid chip eventually passes within a metre of the lens, and the
+  // measured peak chip radius on 'hud' was 119 px: a smooth orange lozenge the
+  // size of a fist, one per frame, which is exactly what "ten fat isolated
+  // lozenges" is. It is also physically wrong twice over — that chip is far
+  // inside the focal plane and would be an invisible smear, not a hard pill.
   vBig = 1.0;
   if ( uMaxPx > 0.0 ) {
-    vBig = clamp( ( uMaxPx * 1.75 - vSizePx ) / ( uMaxPx * 0.75 ), 0.0, 1.0 );
-    vSizePx = min( vSizePx, uMaxPx * 1.75 );
+    vBig = clamp( ( uMaxPx * 1.75 - px ) / ( uMaxPx * 0.75 ), 0.0, 1.0 );
+    px = min( px, uMaxPx * 1.75 );
   }
+#ifdef STRETCH
+  px += lenPx * 2.0;
+#endif
+  vSizePx = clamp( px, 1.0, 1024.0 );
   vLenPx = lenPx;
   vDir = dir;
   gl_PointSize = vSizePx;
@@ -378,7 +390,13 @@ void main() {
   // through a broadcast lens is a bright point wrapped in a glow, and giving it
   // AREA is what lets the bloom chain see it at all. Exponential, so it has no
   // edge of its own, and it is gated on the head term so only the hot end glows.
-  float glow = exp( -dist / max( 1.3, R * 1.7 ) );
+  // THE HALO RADIUS IS A LENS PROPERTY, NOT A PARTICLE PROPERTY. This used to
+  // scale with R, so a chip that happened to be close to the camera drew a halo
+  // proportional to its own projected size — a 5 px chip carried a 25 px wash,
+  // and half a dozen of those merged into the fat smooth bands the review
+  // measured. A real point source glows through the same optics whatever it is,
+  // so the halo is clamped to a few pixels and only the CORE is allowed to grow.
+  float glow = exp( -dist / clamp( R * 1.4, 1.15, 3.2 ) );
   alpha = pow( core, 1.6 ) * mix( 0.05, 1.0, head * head )
         + glow * 0.20 * mix( 0.02, 1.0, head * head );
   // COLOUR IS A FUNCTION OF RADIUS, NOT JUST OF AGE. This used to ADD orange at
@@ -453,7 +471,14 @@ void main() {
   // of its life instead of dropping into orange within two frames: the head of
   // a fresh spark has to sit clear of the bloom threshold (1.25 exposed) after
   // the motion-blur pass has smeared it, or nothing glows.
-  float k = pow( vLife, 0.90 );
+  // EVERY CHIP COOLS AT ITS OWN RATE. One shared curve means the whole shower
+  // is the same colour at the same distance from the plank, which is a large
+  // part of why it read as stamped copies of one sprite: the tint became a pure
+  // function of screen position. A chip's cooling rate goes as its surface-to-
+  // mass ratio, so the fine ones — most of them — go dull first while the odd
+  // fat one is still white two metres downstream. 'vSeed' is already per
+  // particle and free.
+  float k = pow( vLife, 0.90 * ( 0.72 + vSeed * 0.62 ) );
   // TITANIUM, NOT MAGNESIUM. The first calibration put the birth colour at
   // (14, 8.4, 3.2) — a 4:1 red:blue ratio that is essentially white-hot — and a
   // dragging skid stacks 100 of them additively, so the shower resolved into
@@ -775,7 +800,7 @@ class Pool {
  * 30 mm proud; `transparent` keeps it out of the G-buffer (postfx skips
  * transparent meshes), so it cannot contaminate AO, DOF or motion-blur depth.
  */
-const GLOW_LEN = 5.2;      // metres of road behind the diffuser
+const GLOW_LEN = 4.4;      // metres of road behind the diffuser
 const GLOW_WIDE = 2.6;     // metres across at its widest
 
 const GLOW_VERT = /* glsl */ `
@@ -799,14 +824,31 @@ void main() {
   // v = 0 at the diffuser, 1 at the far end of the trail. The pool FANS OUT
   // behind the car because the chips do, and it is brightest where they are
   // still white-hot rather than at the centroid of the patch.
+  //
+  // WHERE THE PEAK SITS IS THE WHOLE FIXTURE. The first calibration put
+  // 'along' at pow(1-v,1.7) * smoothstep(0,0.05,v) against halfW = 0.16 at the
+  // near end: peak at v = 0.05, which is 0.26 m behind the diffuser and 0.33 m
+  // wide — i.e. the entire bright part of the bounce light lived UNDER the
+  // floor, occluded by the car in every camera that can see the shower. That is
+  // why the review logged "they cast no light on the tarmac" against a build
+  // that already had this patch. The chips are hottest for their first ~0.1 s
+  // and at 35 m/s of closing speed that is 1-2 m of road, so the peak belongs
+  // there: at v = 0.20 the pool is clear of the bodywork and roughly as wide as
+  // the two skid rows are apart.
   float v = vUv.y;
-  float halfW = mix( 0.16, 1.0, pow( v, 0.75 ) );
+  float halfW = mix( 0.30, 1.0, pow( v, 0.55 ) );
   float across = clamp( 1.0 - abs( vUv.x * 2.0 - 1.0 ) / halfW, 0.0, 1.0 );
-  float along = pow( 1.0 - v, 1.7 ) * smoothstep( 0.0, 0.05, v );
+  float along = pow( 1.0 - v, 1.5 ) * smoothstep( 0.0, 0.17, v );
   float a = across * across * along;
   a *= exp( -vZ * vZ * uFogDensity * uFogDensity );
   if ( a < 0.002 ) discard;
-  gl_FragColor = vec4( uColour * ( a * uIntensity ), 1.0 );
+  // GAIN. 'uIntensity' is a strike weight that runs to ~1.05, and the tarmac it
+  // lands on sits at 0.03-0.06 linear, so the raw product would put a 0.5-
+  // radiance orange disc on the road — a bloom-clipping blob, not bounce light.
+  // 0.42 puts the peak at ~0.21 red over a 0.05 road: a clear warm pool that
+  // stays under the 1.25 bloom threshold on every channel, so it lights the
+  // asphalt without becoming a light source in its own right.
+  gl_FragColor = vec4( uColour * ( a * uIntensity * 0.42 ), 1.0 );
 }
 `;
 
@@ -1137,9 +1179,24 @@ export class Particles {
       // as pills — and thin chips are far cheaper to fill than fat ones, so the
       // extra count is close to free. 12000 slots holds the player's shower
       // (~180/frame x 0.55 s ~= 5900) plus a couple of nearby cars.
+      // THE SPRITE STREAK AND THE POST SMEAR COMPOSE — AGAIN. Measured on 'hud'
+      // at 336 km/h: with post's motion blur switched off the shower resolves
+      // into ~100 separate filaments and reads exactly like titanium on tarmac;
+      // switch it back on and the same frame is a dozen fat ribbons. Post smears
+      // the sparks along the TARMAC's screen velocity (an additive sprite writes
+      // no velocity of its own), and the tarmac is running at 93 m/s while a
+      // chip is only doing ~35 m/s relative to the camera — so post alone
+      // over-smears them by ~2.7x, on top of the 30 px the sprite had already
+      // baked in. The sprite's own share has to come down to leave room:
+      // 0.0035 s / 18 px is ~0.12 m of tail, and the composite lands at roughly
+      // the length the chip actually travelled during the shutter.
+      // maxPx: the near-lens ceiling (see VERT). 11 px of chip radius fades out
+      // by 19 px, which is ~0.9 m from the lens for the median chip. The camera
+      // closes on its own shower at 35 m/s, so without this every chip ends its
+      // life as a fist-sized lozenge stamped on the lens for two frames.
       count: o.maxSpark ?? 12000, map: puff, atlas: 2, blending: A, opacity: 1.0,
-      fadeIn: 0.02, fadeOut: 0.52, soft: 0.06, stretch: 0.006, bounce: 0.42,
-      camRel: 1, maxStreak: 30,
+      fadeIn: 0.02, fadeOut: 0.52, soft: 0.06, stretch: 0.0035, bounce: 0.42,
+      camRel: 1, maxStreak: 18, maxPx: 11,
       defines: ['STRETCH', 'EMBER', 'SOFT', 'ADDITIVE'], renderOrder: 22,
     });
 
@@ -1405,14 +1462,28 @@ export class Particles {
       // end, and r^2 on the life does the same for how far each one gets. The
       // mean radius is ~4x smaller than r4's, which is what turns a lozenge into
       // a filament (screen width is R = px/2, so this is a direct divide).
+      // r^3 over 0.0055..0.0375 measured out at a p10 of 0.17 px and a p90 of
+      // 5.2 px of screen RADIUS on 'hud' — a 30:1 spread in which the bottom
+      // decile is invisible (it costs fill and delivers nothing) and the top
+      // decile is a fat pill carrying a halo. The shower wants GRAIN, which is
+      // a narrow band of chips all near the resolution limit: r^2 over
+      // 0.0075..0.0215 is 2.9:1, still mass-weighted to the fine end, and lands
+      // the bulk of the player's shower between 1 and 3 px of radius where a
+      // filament reads as a filament.
       const rs = this.rng();
       const rl = this.rng();
       this.spark.spawn(_sp, _sv, {
-        size: 0.0055 + rs * rs * rs * 0.032,
+        size: 0.0075 + rs * rs * 0.0140,
         grow: -0.0015,
         lifetime: 0.20 + rl * rl * 0.62,
         colour: o.colour ?? [1, 1, 1],
-        alpha: 0.40 + this.rng() * 0.42,
+        // 0.40..0.82 is 2:1 and its mean sits high, so every chip drew at very
+        // nearly the same brightness — the "no brightness variance" half of the
+        // note. A grinding contact tears off chips of wildly different mass and
+        // the small ones simply carry less incandescent material: r^1.7 over
+        // 0.22..0.98 is 4.5:1, mass-weighted dim, so the shower has a scatter of
+        // genuinely bright heads inside a haze of faint ones.
+        alpha: 0.22 + Math.pow(this.rng(), 1.7) * 0.76,
         // 1.33 g was carrying the vertical apparent velocity to a quarter of the
         // longitudinal one, and because a chase camera foreshortens the
         // longitudinal component to almost nothing near the focus of expansion,
@@ -1834,7 +1905,15 @@ export class Particles {
       // samples cannot express one however they are shaded. 95 gives ~180 a
       // frame (~5900 alive), which is a spray. The extra fill is paid for by the
       // 4x smaller chip — measured, the pass is cheaper than r4's.
-      this.emitSparks(_p, _v, strike * 95 * skidSpeed * lod * dt * 60, {
+      // 95 was calibrated against chips that carried a halo scaling with their
+      // own projected size, so a third of the shower's apparent mass was wash
+      // rather than chips. With the halo clamped to a lens-sized few pixels and
+      // the chip itself held near the resolution limit, the same 95 reads as a
+      // thin scatter — the mass has to come from COUNT, which is what it should
+      // have been all along. 170 puts ~190 chips a frame on the road under the
+      // player at DRS speed (~6300 alive) and the shower reads as a continuous
+      // spray of grain rather than as countable streaks.
+      this.emitSparks(_p, _v, strike * 170 * skidSpeed * lod * dt * 60, {
         floor: groundY + 0.010,
         tangent: _fwd,
         // A plank scrape throws chips ALONG the floor, not out to the side: a
@@ -1848,7 +1927,12 @@ export class Particles {
         // streaks back on the same axis as the motion blur under them.
         spread: 2.4 + onKerb * 2.6,
         rise: 0.85 + onKerb * 1.4,
-        jitter: 0.16,
+        // The plank is 300 mm wide and the skid it wears is not a point: 0.16 m
+        // launched the whole shower from two pencil-thin jets with a dark gap
+        // between them, which is half of why the streaks read as countable
+        // objects rather than as a spray. 0.34 m is the real footprint and it
+        // closes the gap without widening the shower beyond the car.
+        jitter: 0.34,
         stride: speed * dt,
       });
       // Bounce light: a shower this bright lights the road it is skittering
@@ -1880,7 +1964,15 @@ export class Particles {
       // in, and laid along the car's own axis so it agrees with the shower.
       const off = glowStrike > 1e-4 ? clamp(glowX / glowStrike, -0.30, 0.30) : 0;
       _q.copy(v.position).addScaledVector(_fwd, -2.05).addScaledVector(_rgt, off);
-      _q.y = groundY + 0.014;
+      // RIDE HEIGHT. `groundY` is the road under the car's CG; the patch is a
+      // FLAT quad and the road it lies on is crowned, cambered and cresting, so
+      // 14 mm was measured (green-tinted debug capture, 'hud') to be entirely
+      // buried — not dim, absent. That is the whole of "the sparks cast no light
+      // on the tarmac". 55 mm clears the road profile over the patch's length
+      // everywhere the shower is actually visible, and because this is an edge-
+      // free additive glow rather than a decal, floating it 5 cm reads as light
+      // on the surface, not as a card above it.
+      _q.y = groundY + 0.055;
       this._glow.request(_q, yaw, st.glow * lod, this.camera);
     }
 

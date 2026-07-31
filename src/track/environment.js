@@ -1185,6 +1185,77 @@ function bladeCardTexture(key, dry) {
 }
 
 /**
+ * AERIAL PERSPECTIVE — the one function that owns distance haze on vegetation.
+ *
+ * WHY THIS EXISTS AT ALL, GIVEN THERE IS ALREADY SCENE FOG.
+ *
+ * `scene.fog` is a single exponential tuned so an 8 km skyline reads correctly;
+ * at 1 km it delivers 13 % haze, which is right for the *terrain* (a mown field
+ * has almost no intrinsic contrast to lose) and badly wrong for a woodland CARD.
+ * A card carries baked-in crown-to-shadow contrast and full leaf saturation that
+ * a real canopy simply does not deliver through a kilometre of summer air. The
+ * measured consequence in `wide`: the 1 km treeline came back at (99,115,73),
+ * saturation 0.36 — MORE saturated and with LESS blue than the 200 m trees in
+ * front of it, while the 8 km skyline stayed correctly hazed. Depth ordering
+ * inverted, and the horizon stopped reading as a horizon.
+ *
+ * So every vegetation material gets one extra haze term, and — this is the whole
+ * point — it is the SAME term with the SAME constant for the near, mid and far
+ * bands, the hedgerows and the tree canopies. Monotone in view depth by
+ * construction: nothing anyone tunes per band can invert the ordering again.
+ * `max()` against the scene fog guarantees it can never haze LESS than the
+ * ground the trees stand on.
+ *
+ * Ladder at K = 6.0e-4, ceiling 0.46 (haze fraction):
+ *   200 m 0.01 | 500 m 0.07 | 800 m 0.16 | 1.25 km 0.34 | 2 km 0.61 | 3 km 0.77
+ * against scene fog at 0.004 / 0.02 / 0.06 / 0.13 / 0.30 / 0.55 and the city
+ * band at 8 km on 1.00. Desaturation runs on the same curve, because scattered
+ * light is what removes chroma.
+ *
+ * IT RIDES ON TOP OF `sky.js`'s CHUNK, IT DOES NOT REPLACE IT. `installAerial-
+ * Perspective()` has already swapped three's stock `fog_fragment` for a real
+ * ray-integrated in-scattering term, and that term is the correct one — this
+ * block APPENDS a second, purely additive mix so the composite is
+ * 1-(1-skyHaze)(1-vegHaze): still monotone in depth, and never less haze than
+ * the terrain the trees stand on. Note that sky.js's `fog_pars_fragment`
+ * declares `vFogWorldPos` and NOT `vFogDepth`, so distance is reconstructed the
+ * same way the chunk itself does it.
+ *
+ * The haze COLOUR is the sky's own zenith/horizon probe — the same pair
+ * `apexScatter` is built from — so vegetation fades into exactly the sky behind
+ * it. Using `fogColor` here instead would tint the haze twice; see the note in
+ * sky.js.
+ *
+ * Guarded by USE_FOG: `?fog=0` compiles this out rather than referencing
+ * uniforms that no longer exist.
+ */
+const AP_K = 6.0e-4;
+function aerialPerspective(mat, { k = AP_K, max = 0.46, desat = 0.42, key }) {
+  const prev = mat.onBeforeCompile;
+  mat.onBeforeCompile = (shader, renderer) => {
+    if (prev) prev(shader, renderer);
+    shader.fragmentShader = shader.fragmentShader.replace('#include <fog_fragment>', /* glsl */`
+#include <fog_fragment>
+#ifdef USE_FOG
+  {
+    vec3 apRay = vFogWorldPos - cameraPosition;
+    float apD = max( length( apRay ), 1e-4 );
+    float apT = apD * ${k.toExponential(4)};
+    float ap = ( 1.0 - exp( - apT * apT ) ) * ${max.toFixed(4)};
+    float apUp = clamp( ( apRay.y / apD ) * 1.8 + 0.12, 0.0, 1.0 );
+    vec3 apHaze = mix( apexAerialHorizon, apexAerialZenith, apUp );
+    float apL = dot( gl_FragColor.rgb, vec3( 0.2126, 0.7152, 0.0722 ) );
+    gl_FragColor.rgb = mix( gl_FragColor.rgb, vec3( apL ), ap * ${desat.toFixed(4)} );
+    gl_FragColor.rgb = mix( gl_FragColor.rgb, apHaze, ap );
+  }
+#endif
+`);
+  };
+  mat.customProgramCacheKey = () => `apex-ap-${key}`;
+  return mat;
+}
+
+/**
  * A treeline — one card of *woodland mass*, not a tree.
  *
  * At 400 m a copse has no branches and no trunks: it is a lumpy dark silhouette
@@ -1202,6 +1273,44 @@ function treeMassTexture(key, o = {}) {
   const chew = o.chew ?? 190;
   const blobs = o.blobs ?? 900;
   const relief = o.relief ?? 1.0;
+  /**
+   * `form` = how hard each crown blob is modelled, 0..1.
+   *
+   * The radial gradient runs 1.22x at the hot spot to 0.62x at the rim — a full
+   * stop across a 10 px blob. On a 34 m near card that is a lit crown. Tiled
+   * across a 190 m card sitting on the horizon it is what the review called "a
+   * legible mass of identical high-contrast green pebble blobs": at that scale
+   * the eye reads the gradient itself, not the foliage, so the whole treeline
+   * cobbles. Distant bands turn `form` down and the blob collapses toward a flat
+   * tonal patch, which is what a wood at 2 km actually is.
+   */
+  const form = o.form ?? 1.0;
+  // Per-blob hue spread. A wood is oak next to ash next to a dead elm; one
+  // palette with a brightness jitter is a hedge, not a forest.
+  const hue = o.hue ?? 0.0;
+  const gHot = 1 + 0.22 * form, gRim = 1 - 0.38 * form;
+  /**
+   * `crown` — CROWN SIZE IS THE WHOLE DEFECT, AND IT WAS OFF BY FIVE TIMES.
+   *
+   * The blob radius was a hard-coded 5-15 px whatever the card was. Work the
+   * angles: the mid card is 78 m wide and typically 600 m away, so it lands on
+   * screen at very nearly 1 texel per pixel — those blobs rendered as 10-30 px
+   * circles. A real tree crown is about 8 m across, which at 600 m subtends
+   * 0.76 degrees, i.e. 36 screen pixels at this FOV. The blobs were therefore
+   * drawn at a third to a tenth of the angular size of the thing they depict —
+   * squarely in the range where the eye stops reading "canopy" and starts
+   * reading "aggregate". That is the review's "legible mass of identical
+   * high-contrast green pebble blobs" and no amount of contrast or haze
+   * tuning fixes it, because the problem is the SCALE, not the shading. (Round
+   * 5's first attempt flattened the shading instead and made it worse: flat
+   * ovals of uniform size read as pebbles even harder.)
+   *
+   * `crown` multiplies the radius, and the blob count comes down as its square
+   * so the coverage is unchanged. Crowns are ELLIPSES at a random aspect and
+   * tilt, not circles, because a field of identical circles is exactly what
+   * reads as tiling.
+   */
+  const crown = o.crown ?? 1.0;
   return canvasTexture(key, 512, 256, (ctx, w, h) => {
     ctx.clearRect(0, 0, w, h);
     const r = makeRng(hashSeed(key, 23));
@@ -1227,34 +1336,73 @@ function treeMassTexture(key, o = {}) {
       ctx.fillStyle = `rgb(${dark[0] * 0.72 | 0},${dark[1] * 0.72 | 0},${dark[2] * 0.72 | 0})`;
       ctx.fillRect(x, top, 1, h - top);
     }
-    // Crown blobs.
-    for (let i = 0; i < blobs; i++) {
+    /**
+     * CROWNS ARE BUILT IN THREE TIERS, LIKE `crownAtlas` — a single gradient
+     * ellipse per crown cannot work at any size.
+     *
+     * Small, it is a pebble (see the note on `crown`). Large — which is what the
+     * angular arithmetic actually demands, a 60-texel radius at the near band —
+     * it is a smooth billiard ball, and a slope of them reads as broccoli. What
+     * makes foliage read is structure at BRANCH scale inside a crown-scale
+     * envelope, so each crown is an envelope ellipse, then 5-9 branch lobes at
+     * a third of the radius, then 10-18 twig lobes at a tenth, each with its own
+     * value jitter and its own upper-left lit face. That is granular at every
+     * viewing distance and mips down to the right mean.
+     */
+    const nBlobs = Math.max(24, Math.round(blobs / (crown * crown)));
+    const tiers = [[5, 0.26, 0.44, 0.86], [11, 0.09, 0.19, 1.02]];
+    for (let i = 0; i < nBlobs; i++) {
       const cx = r() * w;
       const ceil = h * (1 - at(cx));
       const cy = ceil + Math.pow(r(), 0.7) * (h - ceil) * 1.05;
-      const rad = 5 + r() * 15;
+      const rad = (5 + r() * 15) * crown;
+      // A crown is wider than it is tall, and never twice the same.
+      const ecc = 0.62 + r() * 0.72;
+      const tilt = (r() - 0.5) * 0.9;
       // Lit toward the crown, shadowed toward the floor.
       const t = clamp(1 - (cy - ceil) / Math.max(1, h - ceil), 0, 1);
-      const j = 0.78 + r() * 0.44;
-      const cr = lerp(dark[0], litC[0], t * t) * j;
-      const cg = lerp(dark[1], litC[1], t * t) * j;
-      const cb = lerp(dark[2], litC[2], t * t) * j;
-      const g = ctx.createRadialGradient(cx - rad * 0.25, cy - rad * 0.3, rad * 0.1, cx, cy, rad);
-      g.addColorStop(0, `rgb(${cr * 1.22 | 0},${cg * 1.22 | 0},${cb * 1.18 | 0})`);
-      g.addColorStop(0.65, `rgb(${cr | 0},${cg | 0},${cb | 0})`);
-      g.addColorStop(1, `rgb(${cr * 0.62 | 0},${cg * 0.62 | 0},${cb * 0.66 | 0})`);
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-      ctx.fill();
+      const j = 1 + (0.78 + r() * 0.44 - 1) * (0.45 + 0.55 * form);
+      // Species jitter: warm-yellow through cool blue-green about the palette.
+      const hj = (r() - 0.5) * 2 * hue;
+      const cr = lerp(dark[0], litC[0], t * t) * j * (1 + hj * 0.55);
+      const cg = lerp(dark[1], litC[1], t * t) * j * (1 - hj * 0.06);
+      const cb = lerp(dark[2], litC[2], t * t) * j * (1 - hj * 0.62);
+      const blob = (bx, by, br, be, bt, v) => {
+        const g = ctx.createRadialGradient(bx - br * 0.30, by - br * 0.34, br * 0.08, bx, by, br);
+        g.addColorStop(0, `rgb(${cr * gHot * v | 0},${cg * gHot * v | 0},${cb * (1 + 0.18 * form) * v | 0})`);
+        g.addColorStop(0.62, `rgb(${cr * v | 0},${cg * v | 0},${cb * v | 0})`);
+        g.addColorStop(1, `rgb(${cr * gRim * v | 0},${cg * gRim * v | 0},${cb * (1 - 0.34 * form) * v | 0})`);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.ellipse(bx, by, br, br * be, bt, 0, Math.PI * 2);
+        ctx.fill();
+      };
+      blob(cx, cy, rad, ecc, tilt, 1);
+      for (const [count, sMin, sMax, reach] of tiers) {
+        const n2 = count + Math.floor(r() * count * 0.7);
+        for (let k = 0; k < n2; k++) {
+          const a = r() * Math.PI * 2;
+          const rr = Math.pow(r(), 0.5) * reach;
+          const bx = cx + Math.cos(a) * rad * rr;
+          const by = cy + Math.sin(a) * rad * ecc * rr;
+          // Upper lobes catch sky; the ones hanging under the crown do not.
+          const up = clamp(1 - (by - (cy - rad * ecc)) / (2 * rad * ecc), 0, 1);
+          const v = (0.74 + 0.46 * up * up) * (0.88 + r() * 0.26);
+          blob(bx, by, rad * lerp(sMin, sMax, r()), 0.6 + r() * 0.7, r() * 3.14,
+            1 + (v - 1) * (0.35 + 0.65 * form));
+        }
+      }
     }
-    // Chew a few gaps into the crown so the top edge is not a solid felt line.
+    // Chew gaps into the crown so the top edge is not a solid felt line. Scaled
+    // with the crown, or a 60 px crown swallows a 6 px bite whole.
     ctx.globalCompositeOperation = 'destination-out';
     for (let i = 0; i < chew; i++) {
       const cx = r() * w;
-      const cy = h * (1 - at(cx)) - 2 + (r() - 0.5) * 14;
+      const cs = 0.55 + 0.45 * crown;
+      const cy = h * (1 - at(cx)) - 2 + (r() - 0.5) * 14 * cs;
       ctx.beginPath();
-      ctx.arc(cx, cy, 3 + r() * 11, 0, Math.PI * 2);
+      ctx.ellipse(cx, cy, (3 + r() * 11) * cs, (3 + r() * 11) * cs * 0.8,
+        r() * 3.14, 0, Math.PI * 2);
       ctx.fill();
     }
     // Taper the ends to nothing. Without this every card is a hard-edged
@@ -1414,7 +1562,18 @@ varying float vShade;
 #include <fog_pars_fragment>
 void main() {
   vec4 t = texture2D( uMap, vUv );
-  if ( t.a < 0.4 ) discard;
+  /**
+   * COVERAGE-PRESERVING CUT-OUT.
+   *
+   * A fixed threshold against a MIPPED alpha is what makes a sprite crowd crawl:
+   * a spectator is ~5 px at 100 m, every mip below the top averages its alpha
+   * down, and the 0.4 test then erodes each one at a slightly different distance
+   * — so the stand fizzes as the camera moves, which is the review's 'noise
+   * storm'. Rescaling alpha by its own screen-space gradient before the test
+   * puts the cut back where the top mip had it, at every LOD, for one fwidth.
+   */
+  float a = ( t.a - 0.5 ) / max( fwidth( t.a ), 1e-5 ) + 0.5;
+  if ( a < 0.5 ) discard;
   vec3 c = t.rgb * mix( vec3( 1.0 ), vTint, 0.6 );
   gl_FragColor = vec4( c * uLight * vShade, 1.0 );
   #include <fog_fragment>
@@ -2185,6 +2344,30 @@ export class Environment {
     this._field = { x0, z0, step, nx, nz, y, d };
   }
 
+  /**
+   * Is (x, z) inside a built structure's footprint?
+   *
+   * Used by the vegetation scatters, which otherwise only ever test against the
+   * track corridor and are therefore free to plant a tree in the middle of a
+   * grandstand. Cheap on purpose: one circle per stand module, sized to cover a
+   * 30 x 24 m module plus a working margin, centred on the deck rather than on
+   * the module origin (which sits on the FRONT edge).
+   */
+  _inStructure(x, z) {
+    const list = this._stands;
+    if (!list) return false;
+    for (let i = 0; i < list.length; i++) {
+      const st = list[i];
+      // `st.p` sits on the FRONT edge; the deck runs 24 m further outboard,
+      // i.e. along +side*right. Centre it 13 m along that.
+      const cxp = st.p.x + st.sm.right.x * st.side * 13;
+      const czp = st.p.z + st.sm.right.z * st.side * 13;
+      const dx = x - cxp, dz = z - czp;
+      if (dx * dx + dz * dz < 26 * 26) return true;
+    }
+    return false;
+  }
+
   _sampleField(x, z) {
     const f = this._field;
     const fx = clamp((x - f.x0) / f.step, 0, f.nx - 1.001);
@@ -2334,7 +2517,7 @@ export class Environment {
     const n = c.samples.length;
     const hw = c.halfWidth;
     const COLS = 9;
-    const pos = [], uv = [], col = [], blend = [], idx = [];
+    const pos = [], uv = [], col = [], blend = [], edge = [], idx = [];
     let base = 0;
 
     for (const side of [-1, 1]) {
@@ -2346,6 +2529,11 @@ export class Environment {
         const w = this.corr.runoff[ix];
         const gAmt = this.corr.gravel[ix];
         const pAmt = this.corr.paint[ix];
+        // Astroturf follows the kerb, and a kerb follows curvature — the same
+        // severity term `_computeCorridor` uses to size the run-off itself.
+        const ak = Math.abs(sm.curvature);
+        const outside = Math.sign(sm.curvature) !== side && ak > 0.0016;
+        const cAstro = outside ? smoothstep(0.0020, 0.0060, ak) : 0.28 * smoothstep(0.0026, 0.0075, ak);
         const macro = fbm(((sm.position.x * 0.006) % 1 + 1) % 1, ((sm.position.z * 0.006) % 1 + 1) % 1, { freq: 6, octaves: 3, seed: 401 });
         for (let cix = 0; cix < COLS; cix++) {
           // Columns must run in order of increasing SIGNED lateral for the
@@ -2358,6 +2546,19 @@ export class Environment {
           pos.push(_v.x, _v.y, _v.z);
           uv.push(lat / 4, (r * c.step) / 4);
 
+          /**
+           * COMMIT TO ONE MATERIAL. `gAmt` is low-pass filtered ten times along
+           * the arc, so a gravel corner does not start — it *fades in* over a
+           * hundred metres, and every metre of that fade rendered as a 50/50 mix
+           * of blue-grey asphalt aggregate and warm beige gravel, two
+           * uncorrelated high-frequency noises interleaved at pixel scale. That
+           * is the "mottled purple-brown noise field that reads as neither
+           * gravel, asphalt nor dirt" — the mean is a perfectly reasonable warm
+           * grey (measured 96,91,84), the VARIANCE is what reads as pixel dirt.
+           * The remap below (0.42..0.58 on the shader side) turns the fade into
+           * a ~12 m transition at the trap's mouth and leaves everything else
+           * unambiguously one surface or the other.
+           */
           const gravelHere = gAmt * smoothstep(0.30, 0.52, tt);
           const paintHere = Math.abs(pAmt) * (1 - smoothstep(3.4, 6.2, tt * w)) * (1 - gravelHere);
           // SCUFF STRIP. The first metre outboard of the white line is where
@@ -2365,6 +2566,19 @@ export class Environment {
           // absence is why the apron edge read as a drawn boundary.
           const scuff = (1 - smoothstep(0.20, 1.30, tt * w)) * (0.55 + 0.45 * macro);
           blend.push(gravelHere, paintHere, pAmt < 0 ? 1 : 0, scuff);
+          /**
+           * ASTROTURF. Every modern circuit runs a 0.5-1 m synthetic green strip
+           * immediately outboard of the kerb, and its absence is why the tarmac
+           * met the run-off as a drawn line. It lives here rather than in
+           * `circuit.js` because this ribbon owns the first metre outboard of
+           * the kerb. Only where there is a kerb to sit behind, i.e. on corners:
+           * `sev` is carried in through the run-off width.
+           */
+          const edgeM = tt * w;
+          const astro = clamp(cAstro, 0, 1)
+            * (1 - smoothstep(0.55, 1.05, edgeM))
+            * (0.72 + 0.28 * macro);
+          edge.push(astro);
 
           const dust = clamp(1 - (tt * w) / 6, 0, 1);
           // The apron is dusty asphalt, not concrete: 1.16 x a 1.10 macro put it
@@ -2387,6 +2601,7 @@ export class Environment {
     g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
     g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
     g.setAttribute('aBlend', new THREE.Float32BufferAttribute(blend, 4));
+    g.setAttribute('aEdge', new THREE.Float32BufferAttribute(edge, 1));
     g.setIndex(idx);
     g.computeVertexNormals();
 
@@ -2412,19 +2627,24 @@ export class Environment {
         // why the apron read as a neon strip from a hundred metres.
         shader.uniforms.uPaintA = { value: new THREE.Color(0x4a6b40) };
         shader.uniforms.uPaintB = { value: new THREE.Color(0x2f5580) };
+        shader.uniforms.uAstro = { value: new THREE.Color(0x3f5c37) };
         shader.vertexShader = shader.vertexShader
-          .replace('#include <common>', '#include <common>\nattribute vec4 aBlend;\nvarying vec4 vBlend;')
-          .replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvBlend = aBlend;');
+          .replace('#include <common>', '#include <common>\nattribute vec4 aBlend;\nattribute float aEdge;\nvarying vec4 vBlend;\nvarying float vEdge;')
+          .replace('#include <begin_vertex>', '#include <begin_vertex>\n\tvBlend = aBlend;\n\tvEdge = aEdge;');
         shader.fragmentShader = shader.fragmentShader
           .replace('#include <common>', `#include <common>
 uniform sampler2D uGravelMap;
 uniform sampler2D uGravelNrm;
 uniform vec3 uPaintA;
 uniform vec3 uPaintB;
-varying vec4 vBlend;`)
+uniform vec3 uAstro;
+varying vec4 vBlend;
+varying float vEdge;`)
           .replace('#include <map_fragment>', `#include <map_fragment>
 {
-  float gv = smoothstep( 0.22, 0.72, vBlend.x );
+  // See the note by 'gravelHere': a wide crossfade between two uncorrelated
+  // high-frequency aggregates is what produced the purple-brown pixel dirt.
+  float gv = smoothstep( 0.42, 0.58, vBlend.x );
   vec3 gcol = texture2D( uGravelMap, vMapUv * ${K} ).rgb;
   gcol *= 0.90 + 0.34 * texture2D( uGravelMap, vMapUv * 0.29 ).g;
   /**
@@ -2448,6 +2668,11 @@ varying vec4 vBlend;`)
   // Ploughed ruts: where a car has been through, the rake has turned the wet
   // sub-layer up and it is a good two stops darker than the raked surface.
   gcol *= mix( 1.0, 0.58, smoothstep( 0.62, 0.90, gDrag ) );
+  // Washed river gravel, not builder's sand. The bake came back at sRGB
+  // 187/161/114 — saturation 0.39, which is a beach. A real trap is rounded
+  // grey-brown stone and photographs around 0.16-0.20.
+  gcol = mix( gcol, vec3( dot( gcol, vec3( 0.2126, 0.7152, 0.0722 ) ) ), 0.42 )
+       * vec3( 1.035, 1.000, 0.960 );
   diffuseColor.rgb = mix( diffuseColor.rgb, gcol, gv );
   float pv = vBlend.y * ( 1.0 - gv ) * 0.88;
   vec3 paint = mix( uPaintA, uPaintB, vBlend.z );
@@ -2458,6 +2683,16 @@ varying vec4 vBlend;`)
   diffuseColor.rgb = mix( diffuseColor.rgb,
     diffuseColor.rgb * vec3( 0.90, 0.82, 0.70 ) + vec3( 0.030, 0.024, 0.014 ),
     clamp( vBlend.w, 0.0, 1.0 ) * 0.85 );
+  // Astroturf strip against the kerb. It keeps the asphalt's own light/dark so
+  // it reads as a laid mat with dirt on it, not as a painted band, and it is
+  // deliberately DARKER than the grass beyond the verge — synthetic turf in
+  // full sun is a good stop under real grass.
+  {
+    float av = clamp( vEdge, 0.0, 1.0 ) * ( 1.0 - gv );
+    float pile = 0.70 + 0.60 * texture2D( uGravelMap, vMapUv * vec2( 8.0, 1.4 ) ).g;
+    float luma = dot( diffuseColor.rgb, vec3( 0.333 ) );
+    diffuseColor.rgb = mix( diffuseColor.rgb, uAstro * pile * ( 0.55 + 1.5 * luma ), av * 0.90 );
+  }
 }`)
           .replace(
             'vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;',
@@ -3551,8 +3786,16 @@ varying vec4 vBlend;`)
           });
         }
       }
-      for (const ax of [-W / 2 + 5.5, 0, W / 2 - 5.5]) {
-        k.box(1.4, 0.12, D + 0.6, {
+      /**
+       * THE GANGWAYS HAVE TO LAND ON THE AISLES.
+       *
+       * These three ramps sat at 0 and +-9.5 while the crowd scatter cuts its
+       * aisles at +-W/4 = +-7.5, so two of the three ran straight over the top of
+       * seated spectators and photographed as grey slabs laid across the
+       * terrace. They belong exactly where the stair treads already are.
+       */
+      for (const ax of [-W / 4, W / 4]) {
+        k.box(1.9, 0.12, D + 0.6, {
           x: ax, y: 2.35 + H * 0.5, z: -0.65 - D * 0.5,
           rx: -Math.atan2(RISE, TREAD), colour: 0xd9dce0,
         });
@@ -3564,6 +3807,39 @@ varying vec4 vBlend;`)
       for (let i = -3; i <= 3; i++) {
         k.box(0.24, 0.95, D + 3.6, { x: i * (W / 7), y: roofY + 0.6, z: -0.65 - D * 0.5 - 1.1, colour: 0x8a9096 });
       }
+      /**
+       * ROOF TRUSS AND PURLINS.
+       *
+       * A cantilevered stand roof is not a slab: it is a welded lattice, and its
+       * underside is the single largest surface a camera at track level looks
+       * up into. Without it the whole structure silhouettes as "extruded slab on
+       * plain columns" — the review's words — and, measured, the top-right cell
+       * of `grid` carries almost no edge energy at all.
+       *
+       * Cheap version: a leading-edge Warren truss (top chord, bottom chord, and
+       * diagonals alternating sign) plus purlins across the soffit. 60 boxes on
+       * a geometry that is instanced across every module in the circuit, so it
+       * costs one bake and no extra draw call.
+       */
+      const zFront = 1.1, zBack = -0.65 - D - 2.9;
+      const tY = roofY - 0.62;
+      for (const zc of [zFront - 0.2, -0.65 - D * 0.5 - 1.1, zBack + 0.4]) {
+        const dep = zc === zFront - 0.2 ? 0.30 : 0.24;
+        k.box(W, 0.16, dep, { y: tY, z: zc, colour: 0x878d93 });
+        k.box(W, 0.16, dep, { y: tY - 1.05, z: zc, colour: 0x7d838a });
+        for (let i = 0; i < 14; i++) {
+          const x = -W / 2 + (i + 0.5) * (W / 14);
+          k.box(0.115, 1.42, dep * 0.6, { x, y: tY - 0.52, z: zc, rz: i % 2 ? 0.62 : -0.62, colour: 0x9198a0 });
+        }
+      }
+      // Purlins under the deck of the roof, running across the cantilever.
+      for (let i = 0; i < 9; i++) {
+        const z = lerp(zFront - 0.6, zBack + 0.8, i / 8);
+        k.box(W, 0.13, 0.19, { y: roofY - 0.30, z, colour: 0x83898f });
+      }
+      // Front gutter and a fascia shadow gap, so the leading edge has a value
+      // break instead of ending in a single flat plane.
+      k.box(W, 0.22, 0.34, { y: roofY - 0.34, z: zFront + 0.28, colour: 0x6f757b });
       for (const cx of [-W / 2 + 1.5, 0, W / 2 - 1.5]) {
         k.box(0.55, roofY, 0.55, { x: cx, y: roofY / 2, z: 1.0, colour: 0xaeb4ba });
         k.box(0.32, 3.8, 0.32, { x: cx, y: roofY - 1.7, z: 0.1, rx: 0.72, colour: 0xaeb4ba });
@@ -3588,6 +3864,26 @@ varying vec4 vBlend;`)
    * shorter opposing run on the pit side past the end of the garages. `side` is
    * explicit where it matters: deriving it from curvature on a straight always
    * returned +1, which is why nothing ever landed opposite the pits.
+   *
+   * SETBACK IS A LIGHTING DECISION, NOT A DRESSING ONE.
+   *
+   * On the `grid` clock the sun sits at azimuth EXACTLY along the straight's
+   * `right` axis — measured, `sunDir . right = 1.00` — and 31 degrees up. The
+   * main stand's roof fascia tops out at 19.75 m, so it throws a 32.7 m bar of
+   * shadow straight across the racing surface. At the old `barrier + 9` setback
+   * its front edge sat at lateral +27.5, which put the shadow terminator at
+   * lateral -4: every one of the twenty cars, and 85 % of the tarmac, sat in a
+   * flat shaded slab (measured 0.042 linear against 0.135 on the lit apron)
+   * while the pit lane opposite was the brightest ground in frame. Hiding
+   * `StandModules` and re-capturing put raking sun on the whole field, which is
+   * the diagnosis, not a fix.
+   *
+   * `out` is therefore a per-run setback in metres and the main straight carries
+   * 16 of it: 27.5 + 16 - 32.7 = +10.8, i.e. the terminator lands 3 m OUTBOARD
+   * of the right-hand white line and the grid is lit. A 34 m gap between the
+   * track edge and the front row is not artistic licence either — Yas, Jeddah
+   * and COTA all run a run-off, a service road and a concourse through exactly
+   * that space. Anyone re-timing the `grid` shot must re-check this number.
    */
   _standPlacements() {
     const c = this.circuit;
@@ -3595,11 +3891,12 @@ varying vec4 vBlend;`)
     const spots = [
       // Main grandstand: 12 modules on the outside of the pit straight, centred
       // 30 m before the line so it fills frame from the back of the grid.
-      { s: -30, mods: 12, side: 1 },
+      { s: -30, mods: 12, side: 1, out: 16 },
       // Opposite the pits, past the garage row — the "paddock club" end.
-      { s: 300, mods: 4, side: 1 },
+      { s: 300, mods: 4, side: 1, out: 16 },
       // Pit-side stand ahead of the garages, so the left of frame is not just
-      // the pit building fading into a field.
+      // the pit building fading into a field. This one is DOWN-sun of the track
+      // and shadows nothing, so it keeps the tight setback.
       { s: 268, mods: 3, side: -1 },
       { f: 0.155, mods: 4 }, { f: 0.335, mods: 3 },
       { f: 0.505, mods: 4 }, { f: 0.665, mods: 3 }, { f: 0.845, mods: 4 },
@@ -3610,10 +3907,15 @@ varying vec4 vBlend;`)
       const sm0 = c.sampleAt(s0);
       const side = spot.side ?? (Math.abs(sm0.curvature) > 0.001 ? -Math.sign(sm0.curvature) : 1);
       for (let m = 0; m < spot.mods; m++) {
-        const s = c.wrapS(s0 + (m - (spot.mods - 1) / 2) * 30.4);
+        // 29.2, not 30.4: the module is exactly 30 m wide, and modules are
+        // spaced along ARC length while their walls are chords — on any curved
+        // run the old 40 cm surplus fanned open into a wedge and photographed as
+        // a bright vertical slot of sky straight through the crowd in `beauty`.
+        // A 0.8 m overlap is invisible and cannot open however tight the radius.
+        const s = c.wrapS(s0 + (m - (spot.mods - 1) / 2) * 29.2);
         const i = c.sampleIndex(s);
         const sm = c.samples[i];
-        const dist = this.corr.barrier[this._ci(i, side)] + 9.0;
+        const dist = this.corr.barrier[this._ci(i, side)] + 9.0 + (spot.out ?? 0);
         _v.copy(sm.position).addScaledVector(sm.right, side * dist);
         _v.y = this._vergeY(i, side, side * dist);
         out.push({ p: _v.clone(), sm, side, s });
@@ -3821,13 +4123,33 @@ varying vec4 vBlend;`)
           // modelling error.
           const seatX = (k - (perRow - 1) / 2) * (29 / perRow) + (rng() - 0.5) * 0.22;
           if (Math.abs(Math.abs(seatX) - 7.5) < 1.15) continue;
+          /**
+           * SEATED AND STANDING, AND A FRONT-TO-BACK LIGHT GRADIENT.
+           *
+           * Every card was the same height and every card carried the same flat
+           * 0.72 fill, so twenty rows read as one wall of identically-posed
+           * clones with no tonal gradation — the review's exact words. Two
+           * numbers per instance fix both. `stand` makes roughly a third of them
+           * a head and shoulders taller and pushes them a little forward over
+           * the row in front, which is what a terrace actually looks like.
+           * `lit` is the sky visibility of that row: the front row sees most of
+           * the hemisphere over the debris wall, the back row is under twenty
+           * metres of roof and sees a slot. That gradient is the only thing in
+           * the shot telling you the stand has depth.
+           */
+          const standing = rng() < 0.34;
+          const rowT = r / (ROWS - 1);
           const local = new THREE.Vector3(
             seatX,
             2.2 + r * RISE + 0.74,
-            -0.65 - r * TREAD - 0.14 + (rng() - 0.5) * 0.10
+            -0.65 - r * TREAD - 0.14 + (rng() - 0.5) * 0.10 + (standing ? 0.30 : 0)
           );
           local.applyMatrix4(basis).add(st.p);
-          seats.push({ p: local, q, flag: rng() < 0.03 });
+          seats.push({
+            p: local, q, flag: rng() < 0.03,
+            scale: standing ? 1.24 + rng() * 0.12 : 0.94 + rng() * 0.10,
+            lit: 1.14 - 0.48 * Math.pow(rowT, 0.72),
+          });
         }
       }
     }
@@ -3891,6 +4213,10 @@ varying vec4 vBlend;`)
         // is roughly what a photograph of a grandstand shows.
         if (rng() < 0.12) _col.setHSL(rng(), 0.42 + rng() * 0.2, 0.50 + rng() * 0.14);
         else _col.setHSL(0.07 + rng() * 0.07, 0.04 + rng() * 0.10, 0.58 + rng() * 0.28);
+        // `lit` is the row's sky visibility (see the note where it is set); on
+        // the open banking there is no roof, so it defaults to 1.
+        const lf = s.lit ?? 1;
+        _col.multiplyScalar(lf);
         tints[i * 3] = _col.r; tints[i * 3 + 1] = _col.g; tints[i * 3 + 2] = _col.b;
         phase[i] = rng();
       }
@@ -4023,7 +4349,12 @@ varying vec4 vBlend;`)
         _v.y = pitY(sm, lat);
         pos.push(_v.x, _v.y, _v.z);
         uv.push(lat / 4, (i / steps) * laneLength / 4);
-        const apron = k <= 1 ? 1.16 : 0.94;
+        // The garage apron was 1.16 on an 0xb0b4b8 base, which measured 0.205
+        // linear — the brightest ground anywhere in `grid`, brighter than the
+        // sunlit racing surface it sits beside. A pit apron is sealed concrete:
+        // lighter than tarmac, not luminous. Bringing it down also buys back the
+        // shadow contrast the crew figures need to make contact.
+        const apron = k <= 1 ? 1.00 : 0.88;
         col.push(apron, apron, apron * 1.01);
       }
     }
@@ -4263,6 +4594,35 @@ varying vec4 vBlend;`)
       k.box(GW, 3.00, ud, { y: GH + 1.85, z: uz, colour: 0xdadfe4 });
       k.box(GW - 1.0, 1.55, 0.22, { y: GH + 2.05, z: uz + ud / 2 + 0.10, colour: 0x39444d });
       k.box(GW, 0.30, ud + 0.6, { y: GH + 3.45, z: uz, colour: 0xc8ced4 });
+      /**
+       * GLAZING NEEDS MULLIONS OR IT IS A PAINTED STRIPE.
+       *
+       * The hospitality band above is one 1.55 m dark box the full width of the
+       * bay, and ten of them in a row read as a single unbroken charcoal line
+       * across the top of the building — which is a large part of why the whole
+       * facade photographs as "untextured flat mid-grey boxes with dark
+       * rectangular openings". A curtain wall is a frame: a head rail, a cill,
+       * and a mullion every 1.4 m, all of them a stop LIGHTER than the glass so
+       * the band reads as windows. 22 boxes, still one instanced draw.
+       */
+      const gz = uz + ud / 2 + 0.16;
+      k.box(GW - 1.0, 0.16, 0.30, { y: GH + 2.82, z: gz, colour: 0xe2e6ea });   // head
+      k.box(GW - 1.0, 0.20, 0.34, { y: GH + 1.26, z: gz, colour: 0xd0d5da });   // cill
+      for (let i = 0; i < 12; i++) {
+        const x = -(GW - 1.2) / 2 + i * ((GW - 1.2) / 11);
+        k.box(0.13, 1.55, 0.30, { x, y: GH + 2.05, z: gz, colour: 0xdbe0e5 });
+      }
+      // A transom and a strip of reflected sky along the head of the glass, so
+      // the band is not one flat value even where the mullions do not fall.
+      k.box(GW - 1.2, 0.09, 0.27, { y: GH + 2.52, z: gz, colour: 0xb9c1c8 });
+      k.box(GW - 1.2, 0.34, 0.26, { y: GH + 2.66, z: gz - 0.02, colour: 0x6d7d8c });
+      // Balustrade on the roof terrace in front of the glazing.
+      k.box(GW, 0.10, 0.10, { y: GH + 1.02, z: uz + ud / 2 + 1.5, colour: 0xc4cad0 });
+      for (let i = 0; i < 8; i++) {
+        k.box(0.09, 0.95, 0.09, {
+          x: -GW / 2 + 0.6 + i * ((GW - 1.2) / 7), y: GH + 0.55, z: uz + ud / 2 + 1.5, colour: 0xb0b7bd,
+        });
+      }
       return k.build();
     });
     const concreteMaps = assets.get('env/concreteMaps', () => setRepeat(cloneMaps(concrete({ stain: 0.55 })), 1, 1));
@@ -5576,7 +5936,10 @@ varying vec4 vBlend;`)
             #include <normal_fragment_begin>
             normal = normalize( mix( normal, normalize( vApexCrown ), 0.78 ) );`);
       };
-      m.customProgramCacheKey = () => 'apex-canopy-ball';
+      // Same haze law as the woodland masses, so a 200 m tree and the 1 km
+      // treeline behind it can never swap places in depth.
+      aerialPerspective(m, { key: 'canopy' });
+      m.customProgramCacheKey = () => 'apex-canopy-ball-ap';
       return m;
     });
 
@@ -5598,6 +5961,13 @@ varying vec4 vBlend;`)
           const side = near.lateral < 0 ? -1 : 1;
           if (Math.abs(near.lateral) < this.corr.carve[this._ci(c.sampleIndex(near.s), side)] + 16) continue;
         }
+        // A corridor test is not a building test: it passed every tree that
+        // landed BEYOND the barrier, including the one that grew through the
+        // main grandstand and photographed as a floating green blob inside the
+        // structure in both `grid` and `beauty`. Stands are 30 m wide and 24 m
+        // deep and they sit outboard of the corridor by construction, so they
+        // need their own rejection.
+        if (this._inStructure(x, z)) continue;
         const y = this.terrainHeightAt(x, z) - 0.3;
         // SPECIES SILHOUETTE. One lollipop profile repeated is what made every
         // canopy identical; the atlas already gives four crowns, and a
@@ -5831,13 +6201,15 @@ varying vec4 vBlend;`)
     // A hedge is a nearly solid wall of leaf with a slightly ragged top — a low
     // `relief` and a high `solid` keep the card filled, which is what turns a
     // line of these into a boundary instead of a chain of dark lumps.
-    const hedgeMat = assets.material('env/hedgeMat', () => new THREE.MeshStandardMaterial({
-      map: treeMassTexture('env/hedgeTex', {
-        dark: [40, 48, 30], lit: [88, 98, 56], solid: 0.94, relief: 0.30, chew: 55, blobs: 1400,
-      }),
-      alphaTest: 0.42, side: THREE.DoubleSide,
-      roughness: 0.95, metalness: 0, envMapIntensity: 0.5, color: 0xffffff,
-    }));
+    const hedgeMat = assets.material('env/hedgeMat', () => aerialPerspective(
+      new THREE.MeshStandardMaterial({
+        map: treeMassTexture('env/hedgeTex', {
+          dark: [40, 48, 30], lit: [88, 98, 56], solid: 0.94, relief: 0.30, chew: 55, blobs: 1400,
+          form: 0.62, hue: 0.16,
+        }),
+        alphaTest: 0.42, side: THREE.DoubleSide,
+        roughness: 0.95, metalness: 0, envMapIntensity: 0.5, color: 0xffffff,
+      }), { key: 'hedge' }));
 
     const P = 158;                                   // parcel pitch (matches turfGrade)
     const b = this.bounds;
@@ -5858,6 +6230,7 @@ varying vec4 vBlend;`)
         const z = lerp(az, bz, t) + (rng() - 0.5) * 2.4;
         const f = this._sampleField(x, z);
         if (f.d < 78) continue;                      // keep clear of the circuit
+        if (this._inStructure(x, z)) continue;
         const dc = Math.hypot(x - this.centre.x, z - this.centre.z);
         if (dc > this.radius + 1500) continue;
         _v.set(x, this.terrainHeightAt(x, z) - 0.35, z);
@@ -5889,13 +6262,21 @@ varying vec4 vBlend;`)
     // --- woodland masses ----------------------------------------------------
     /**
      * `variant` picks a different sub-window of the same canopy texture (and
-     * mirrors half of them), so four instanced draws give eight distinct
+     * mirrors half of them), so a handful of instanced draws give many distinct
      * silhouettes off one bake. Reusing one window is what made the old ridge
      * read as the same cauliflower stamped forty times.
+     *
+     * SIX windows, not four, and the aspect of each one differs: a card that is
+     * both a different slice AND a different width-to-height ratio cannot be
+     * recognised as the same stamp even when it is. The V half-angle varies with
+     * it so the wrap is not a constant either.
      */
+    const MASS_VARIANTS = 6;
     const massGeo = (w, h, key, variant) => assets.geometry(`env/mass-${key}-${variant}`, () => {
-      const u0 = [0.00, 0.26, 0.48, 0.14][variant];
-      const u1 = u0 + [0.52, 0.50, 0.52, 0.62][variant];
+      const u0 = [0.00, 0.26, 0.48, 0.14, 0.36, 0.05][variant];
+      const u1 = u0 + [0.44, 0.50, 0.52, 0.62, 0.38, 0.58][variant];
+      const hs = [1.00, 0.88, 1.12, 0.94, 1.22, 0.80][variant];
+      const bend = [0.28, 0.20, 0.36, 0.24, 0.15, 0.33][variant];
       const flip = variant & 1;
       const win = (g) => {
         const uv = g.attributes.uv;
@@ -5906,18 +6287,19 @@ varying vec4 vBlend;`)
         uv.needsUpdate = true;
         return g;
       };
-      const a = win(new THREE.PlaneGeometry(w, h)); a.translate(0, h / 2, 0);
+      const a = win(new THREE.PlaneGeometry(w, h * hs)); a.translate(0, h * hs / 2, 0);
       // A shallow V, not a flat card: gives the block a hint of wrap so the
       // silhouette changes as the camera tracks past it.
-      const l = a.clone(); l.rotateY(0.28); l.translate(-w * 0.42, 0, 0);
-      const r = a.clone(); r.rotateY(-0.28); r.translate(w * 0.42, 0, 0);
+      const l = a.clone(); l.rotateY(bend); l.translate(-w * 0.42, 0, 0);
+      const r = a.clone(); r.rotateY(-bend); r.translate(w * 0.42, 0, 0);
       return mergeGeometries([a, l, r]);
     });
-    const massMat = (key, o) => assets.material(`env/massMat-${key}`, () => new THREE.MeshStandardMaterial({
-      map: treeMassTexture(`env/massTex-${key}`, o),
-      alphaTest: 0.42, side: THREE.DoubleSide,
-      roughness: 0.94, metalness: 0, envMapIntensity: 0.62, color: 0xffffff,
-    }));
+    const massMat = (key, o) => assets.material(`env/massMat-${key}`, () => aerialPerspective(
+      new THREE.MeshStandardMaterial({
+        map: treeMassTexture(`env/massTex-${key}`, o),
+        alphaTest: 0.42, side: THREE.DoubleSide,
+        roughness: 0.94, metalness: 0, envMapIntensity: 0.62, color: 0xffffff,
+      }), { key: 'mass' }));
 
     // Two of the three bands are placed relative to the TRACK, not to a ring
     // around the circuit's centroid: a ring at `radius + 200 m` can sit a
@@ -5932,10 +6314,28 @@ varying vec4 vBlend;`)
      * ladder has to descend toward the camera: near 0.66, mid 0.84, far 1.00.
      * The texture palettes desaturate along the same ladder.
      */
+    /**
+     * `tone` is now a NARROW per-band spread with a wide per-instance jitter on
+     * top, not the other way round. The old ladder (near 0.55-0.79, far
+     * 0.92-1.10) was doing the aerial perspective's job by hand — badly, because
+     * a flat albedo multiplier cannot desaturate and cannot add blue, so lifting
+     * the far band only made it a BRIGHTER saturated green. Depth now comes from
+     * `aerialPerspective`, which is a function of the actual view distance; the
+     * bands only carry the species difference (upland conifer reads cooler and
+     * darker than lowland broadleaf) and `form` drops with distance so a
+     * horizon wood stops cobbling into pebbles.
+     */
+    /**
+     * `crown` is set so one blob subtends roughly what an 8 m tree crown does at
+     * that band's typical viewing distance — see the note on it in
+     * `treeMassTexture`. Card metres per texel: near 34/512 = 0.066, mid
+     * 78/512 = 0.152, far 132/512 = 0.258, so the same 8 m crown wants radius
+     * ~60, ~26 and ~15 texels respectively against a 5-20 base.
+     */
     const bands = [
-      { mode: 'track', r0: 90, r1: 480, n: 460, w: 34, h: 13, key: 'near', tex: { dark: [38, 47, 28], lit: [92, 104, 60], chew: 110 }, tone: [0.55, 0.79] },
-      { mode: 'track', r0: 380, r1: 1250, n: 300, w: 78, h: 21, key: 'mid', tex: { dark: [50, 60, 44], lit: [100, 112, 74], chew: 130 }, tone: [0.74, 0.96] },
-      { mode: 'ring', r0: 900, r1: 3400, n: 150, w: 190, h: 40, key: 'far', tex: { dark: [66, 76, 68], lit: [102, 112, 94], chew: 150 }, tone: [0.92, 1.10] },
+      { mode: 'track', r0: 190, r1: 520, n: 460, w: 34, h: 13, key: 'near', tex: { dark: [37, 47, 26], lit: [99, 111, 57], chew: 130, form: 1.00, hue: 0.13, crown: 2.30 }, tone: [0.60, 0.84] },
+      { mode: 'track', r0: 380, r1: 1250, n: 300, w: 78, h: 21, key: 'mid', tex: { dark: [46, 56, 40], lit: [92, 103, 70], chew: 150, form: 0.86, hue: 0.26, crown: 1.70, blobs: 1150 }, tone: [0.62, 0.86] },
+      { mode: 'ring', r0: 900, r1: 3400, n: 240, w: 132, h: 38, key: 'far', tex: { dark: [56, 66, 58], lit: [92, 101, 84], chew: 180, form: 0.64, hue: 0.20, crown: 1.35, blobs: 1500 }, tone: [0.68, 0.92] },
     ];
     const c = this.circuit;
     const n = c.samples.length;
@@ -5967,20 +6367,25 @@ varying vec4 vBlend;`)
         }
         // Clear of the circuit envelope, the paddock strip and the car parks.
         if (this._sampleField(x, z).d < 62) continue;
+        if (this._inStructure(x, z)) continue;
         _v.set(x, this.terrainHeightAt(x, z) - bd.h * 0.06, z);
         // Face the circuit centre — the camera always lives inside the ring.
         _q.setFromAxisAngle(UP, Math.atan2(this.centre.x - x, this.centre.z - z) + (rng() - 0.5) * 0.7);
         const s = 0.72 + rng() * 0.66;
         _m.compose(_v, _q, _v2.set(s, s * (0.70 + rng() * 0.55), s));
         mats.push(_m.clone());
-        const g = lerp(bd.tone[0], bd.tone[1], rng());
-        tints.push(g * (0.97 + rng() * 0.08), g, g * (0.94 + rng() * 0.10));
+        // Per-instance value AND hue. +-9 % on red against -+13 % on blue swings
+        // a stand between an autumnal beech and a cool spruce, which is what
+        // stops forty cards off one bake reading as forty copies.
+        const g = lerp(bd.tone[0], bd.tone[1], Math.pow(rng(), 0.8));
+        const hj = (rng() - 0.5) * 2;
+        tints.push(g * (1 + hj * 0.090), g * (1 - Math.abs(hj) * 0.020), g * (1 - hj * 0.130));
       }
       if (!mats.length) continue;
-      // Round-robin the instances across the four silhouette variants.
-      for (let vi = 0; vi < 4; vi++) {
+      // Round-robin the instances across the silhouette variants.
+      for (let vi = 0; vi < MASS_VARIANTS; vi++) {
         const sel = [];
-        for (let i = vi; i < mats.length; i += 4) sel.push(i);
+        for (let i = vi; i < mats.length; i += MASS_VARIANTS) sel.push(i);
         if (!sel.length) continue;
         const inst = new THREE.InstancedMesh(massGeo(bd.w, bd.h, bd.key, vi), mat, sel.length);
         const tc = new Float32Array(sel.length * 3);

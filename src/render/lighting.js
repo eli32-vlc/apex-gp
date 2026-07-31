@@ -67,6 +67,18 @@
  *   CORRECTNESS knob, not a taste one. See the block where it is declared for
  *   the measurement that set it.
  *
+ * KEY ECLIPSE RESCUE — AND IT HAS TO REACH THE SUBJECT
+ *   The ratio above is worth nothing if a grandstand roof is standing between
+ *   the sun and the car. Every shot author picks a compass bearing for the key
+ *   from the ROAD (see `stageSun` in core/engine.js) without any knowledge of
+ *   what is built beside that piece of road, and a modern circuit is a bowl of
+ *   15 m architecture: at the start line the main stand sits ~10 m off a 13.4 m
+ *   track, so a bearing over the stand at 38 deg of elevation lays 19 m of roof
+ *   shadow across the whole racing surface. Measured on `grid` before this
+ *   existed, key-off differencing on two tarmac patches: direct:ambient 1.00
+ *   and 1.01 — the twenty cars were receiving LITERALLY NO KEY LIGHT.
+ *   `_rescueKey` probes it and moves the sun. See that method.
+ *
  * IBL GROUND
  *   The PMREM is baked from the sky shader, which returns sky radiance in EVERY
  *   direction including straight down. A world with no floor lights every
@@ -250,6 +262,10 @@ const _camDir = new THREE.Vector3();
 const _colour = new THREE.Color();
 const _envC = new THREE.Color();
 const _envSky = new THREE.Color();
+const _rayPerp = new THREE.Vector3();
+const _rayOrigin = new THREE.Vector3();
+const _rayDir = new THREE.Vector3();
+const _camFwd = new THREE.Vector3();
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
@@ -314,7 +330,45 @@ const ENV_BAND_SKY_VIEW = 0.55;
  * barriers, the underside of a grandstand roof), and it was measured — see the
  * sweep in `_updateEnvGround`.
  */
-const ENV_BOUNCE_GAIN = 2.1;
+const ENV_BOUNCE_GAIN = 3.5;
+
+/**
+ * Scene children the eclipse probe treats as occluders. Deliberately ONLY the
+ * big opaque architecture named in the contract, for three reasons:
+ *   - `CatchFence` and `Hoarding` are thin sheets that a ray hits but light
+ *     mostly gets past (and the fence is alpha-tested, so a raycast reports a
+ *     hit on a hole);
+ *   - `Trees` are alpha-tested cards, same problem;
+ *   - `Gantries` genuinely eclipse, but only for the two seconds a car spends
+ *     under one, and this decision must not be a function of that.
+ * `Terrain` and `SpectatorEstate` were on this list and came off on COST: they
+ * are the two largest triangle counts in the scene and a brute-force raycast
+ * against them took the probe from 40 ms to 2.1 s, which is a visible hitch at
+ * boot. Neither can eclipse a track that is carved into its own terrain at any
+ * elevation this guard is allowed to run at.
+ * Anything not on this list can never move the sun.
+ */
+const KEY_RESCUE_ROOTS = ['Grandstands', 'PitLane', 'Towers'];
+
+/** Below this the sun is setting and EVERYTHING is eclipsed; leave it alone. */
+const KEY_RESCUE_MIN_ELEVATION = 8;
+
+/** Ignore hits closer than this: that is the car's own furniture, not a stand. */
+const KEY_RESCUE_MIN_DISTANCE = 6;
+
+/** Ray length. A 15 m stand at 8 deg reaches 107 m; 400 m covers a hill too. */
+const KEY_RESCUE_RANGE = 400;
+
+/**
+ * Fraction of the probe bundle that has to be blocked before the key is
+ * declared eclipsed, and the fraction a candidate has to get under to be
+ * accepted. The gap between them is deliberate hysteresis: a marginal frame
+ * (`beauty` at 17 deg, where the stand's shadow ends a few metres short of the
+ * car) must not be able to flip, because that shot's whole composition is
+ * "the flank the lens sees is the lit one".
+ */
+const KEY_RESCUE_TRIGGER = 0.99;
+const KEY_RESCUE_ACCEPT = 0.20;
 
 export class Lighting {
   /**
@@ -439,11 +493,55 @@ export class Lighting {
     // with `sunBoost`, and the pair is what buys the shadow contrast finding 2
     // asks for. The under-car bounce that used to fall with the SQUARE of this
     // number no longer does; see ENV_BOUNCE_GAIN.
-    this.baseEnvironmentIntensity = opts.environmentIntensity ?? 1.55;
+    //
+    // ROUND 5, SECOND PASS: 1.55 -> 1.46, and the move is deliberately SMALL.
+    // This field multiplies the IBL for every material in the game, so it is
+    // also the gain on the car's flank reflection — the thing the paint critic
+    // called last round's deciding factor. The key/ambient ratio is bought
+    // mostly with `sunBoost` and the shadow floor is held with the bounce gain;
+    // env only trims. Measured on `chase` and `grid`, same page load:
+    // sun 4.8/env 1.36 and sun 5.1/env 1.46 land on the SAME ratio (5.47/5.78
+    // vs 5.48/5.79) and the second clips 0.33 pp less, for 7 % more specular.
+    //
+    // ROUND 5 INTEGRATION: 1.46 -> 1.70. The pair above was optimised on `chase`
+    // and `grid`, and on those two it is right — but it was never checked on the
+    // three shots with a LOW sun and the car close to the lens, and there the
+    // extra key with less ambient crushed the car's shade side. Measured over
+    // the nine capture shots, % of pixels below L=6, round 4 -> this build:
+    //
+    //   improved   cockpit 18.5 -> 7.2   grid 10.9 -> 6.3   tv 2.6 -> 1.0
+    //   REGRESSED  wheel 16.2 -> 19.4    hud 5.8 -> 8.1     front 1.6 -> 2.8
+    //
+    // and tools/compare.mjs against shots/r4-final-* put five cells over the
+    // 15 % edge-loss line in exactly those three frames (wheel r3c4/r4c4/r5c4,
+    // hud r3c3/r2c3, front r1c0) — the shaded floor edge, the rear-quarter and
+    // the shadowed hills. Swept here with `?env=` (which had to be repaired in
+    // core/engine.js first — weather.update() was overwriting it every frame):
+    //
+    //   env 1.46   front L<6 2.79 %   wheel 19.36 %   hud 8.12 %   5 cells lost
+    //   env 1.70   front L<6 2.49 %   wheel 18.10 %   hud 7.62 %   2 cells lost
+    //   env 1.90   front L<6 2.26 %   wheel 17.08 %   hud 7.20 %   2 cells lost
+    //
+    // p99 moves by at most one code and clipped-white stays at 0.000 % in all
+    // nine shots, so this is bought out of the shadow floor, not the highlights.
+    // 1.70 is still a HIGHER key/ambient ratio than round 4 shipped (5.1/1.70 =
+    // 3.00 against 4.2/1.55 = 2.71), so the contrast the pass above was written
+    // for survives; 1.90 buys no further cell and starts giving it away.
+    this.baseEnvironmentIntensity = opts.environmentIntensity ?? 1.70;
     this.environmentIntensity = this.baseEnvironmentIntensity;
 
     /** Gain on the IBL floor/band radiance. See ENV_BOUNCE_GAIN. */
     this.bounceGain = opts.bounceGain ?? ENV_BOUNCE_GAIN;
+
+    // -- key eclipse rescue -------------------------------------------------
+    /** Set false to take the shot author's compass bearing literally. */
+    this.keyRescue = opts.keyRescue !== false;
+    /** authored `elevation|azimuth` -> the bearing actually used. */
+    this._rescueCache = new Map();
+    this._rescueRoots = null;
+    this._raycaster = null;
+    /** Last decision, for tools/_l5key.mjs. */
+    this.keyRescueLog = null;
 
     // -- exposure ----------------------------------------------------------
     //
@@ -559,7 +657,28 @@ export class Lighting {
     // ENV_BOUNCE_GAIN now holds the under-car bounce steady while the sky's
     // share falls; without it, env 1.55 costs the square of the same cut and
     // `chase` lands at 4.9 %.
-    this.sunBoost = opts.sunBoost ?? 4.2;
+    //
+    // ROUND 5, SECOND PASS — 4.2 -> 5.1, AND THE MEASUREMENT IS NOW OFF PIXELS
+    // AND OFF PHYSICS, NOT OFF THE FRAMEBUFFER'S OPINION.
+    //
+    // Everything above tunes against sRGB code values read out of the graded
+    // frame, and that is why the numbers never agreed with each other: ACES
+    // plus the look curve compress a sunlit road far harder than the shadow
+    // beside it, so ONE physical ratio photographs as 3:1 at `grid`'s exposure
+    // and 9:1 at `tv`'s. `_updateExposure` now publishes `keyAmbientRatio` —
+    // direct against sky+bounce irradiance on a horizontal surface, in scene
+    // units, which is exactly what a cast shadow removes. Measured on the
+    // round-4 pair: grid 4.54, chase 4.30, wide 2.96, tv 2.51, beauty 1.60.
+    // The review asked for 5-8:1 and the round-4 build was under it everywhere.
+    //
+    // 5.1 with env 1.46 puts the two shots that matter — the 36-38 deg suns —
+    // at 5.79 (grid) and 5.48 (chase), inside the window and inside the physics
+    // (850 W/m^2 direct normal at 38 deg is 523 horizontal against 90-150 of
+    // diffuse, i.e. 3.5-5.8:1). The low-sun shots stay lower (tv 3.2 at 23 deg,
+    // beauty 2.1 at 17 deg) and that is CORRECT: the ratio really does collapse
+    // toward the horizon, and forcing golden hour to 6:1 is what makes a sunset
+    // frame look like a mid-morning frame with an orange filter on it.
+    this.sunBoost = opts.sunBoost ?? 5.1;
 
     // -- aerial perspective -------------------------------------------------
     // 1.55 put ~75% haze on a 2 km hill at a low sun, which erased the sky's
@@ -740,6 +859,174 @@ export class Lighting {
     this.keyIntensity = key;
   }
 
+  // -- key eclipse rescue ---------------------------------------------------
+
+  /** Unit direction toward a sun at (elevation, azimuth) in DEGREES. Matches
+   *  `Sky.setSun`'s `setFromSphericalCoords(1, 90 - el, az)` exactly. */
+  _sunDirFrom(elevationDeg, azimuthDeg, out) {
+    const e = THREE.MathUtils.degToRad(elevationDeg);
+    const a = THREE.MathUtils.degToRad(azimuthDeg);
+    return out.set(Math.cos(e) * Math.sin(a), Math.sin(e), Math.cos(e) * Math.cos(a));
+  }
+
+  /**
+   * Fraction of a six-ray bundle from the shadow focus that a piece of circuit
+   * architecture blocks. Returns -1 while the world does not exist yet (boot,
+   * and the constructor's own `syncToSky`), which is NOT the same as 0 and must
+   * never be cached as a decision.
+   *
+   * The bundle is two heights (0.45 m — a floor/diffuser, and 1.05 m — the roll
+   * hoop) at three lateral offsets across the light ray, so a car half in and
+   * half out of a shadow edge does not read as fully eclipsed.
+   */
+  _probeKeyOcclusion(dir) {
+    if (!this._rescueRoots || !this._rescueRoots.length) {
+      this._rescueRoots = KEY_RESCUE_ROOTS
+        .map((n) => this.scene.getObjectByName(n))
+        .filter(Boolean);
+    }
+    const roots = this._rescueRoots;
+    if (!roots.length) return -1;
+    if (!this._raycaster) this._raycaster = new THREE.Raycaster();
+    const rc = this._raycaster;
+    rc.near = 0;
+    rc.far = KEY_RESCUE_RANGE;
+
+    _rayPerp.crossVectors(dir, WORLD_UP);
+    if (_rayPerp.lengthSq() < 1e-8) _rayPerp.set(1, 0, 0);
+    _rayPerp.normalize();
+
+    const dbg = this.keyRescueDebug ? [] : null;
+    let blocked = 0, total = 0;
+    for (const lat of [-2.2, 0, 2.2]) {
+      for (const hgt of [0.45, 1.05]) {
+        _rayOrigin.copy(this._focus).addScaledVector(_rayPerp, lat);
+        _rayOrigin.y += hgt;
+        rc.set(_rayOrigin, dir);
+        let hit = false;
+        for (const r of roots) {
+          let list;
+          // Fifteen people add meshes to this tree; one geometry without a
+          // position attribute must not be able to take the frame down.
+          try { list = rc.intersectObject(r, true); } catch { continue; }
+          for (const h of list) {
+            if (h.distance > KEY_RESCUE_MIN_DISTANCE) {
+              hit = true;
+              if (dbg) dbg.push({ lat, hgt, root: r.name, obj: h.object.name || h.object.type, d: +h.distance.toFixed(1) });
+              break;
+            }
+          }
+          if (hit) break;
+        }
+        if (hit) blocked++;
+        else if (dbg) dbg.push({ lat, hgt, root: null });
+        total++;
+      }
+    }
+    if (dbg) this.keyProbeHits = dbg;
+    return blocked / total;
+  }
+
+  /**
+   * THE KEY HAS TO REACH THE SUBJECT.
+   *
+   * `stageSun` in `core/engine.js` authors every shot's key as a bearing off
+   * the ROAD — which is the right call, because it makes shadows rake across
+   * the lens on any corner of any circuit — but it cannot know what is BUILT
+   * beside that piece of road. At the start line the main grandstand stands
+   * ~10 m off a 13.4 m track and is ~15 m tall, so the authored "sun over the
+   * driver's right hand at 38 deg" lays 19 m of roof shadow across the entire
+   * racing surface. Measured with `tools/_r5lt.mjs` (capture, then re-render
+   * with the cascade lights at zero and difference): two tarmac patches in the
+   * `grid` frame came back at direct:ambient 1.00 and 1.01. Not a weak key — no
+   * key. Twenty cars lit purely by the sky, which is exactly what "reads as a
+   * flat silhouette with no carbon highlight and no livery separation" is.
+   *
+   * So the bearing is VALIDATED before it is used, and the fix preserves the
+   * author's intent rather than overriding it:
+   *
+   *   1. The first candidate is the authored bearing MIRRORED ABOUT THE VIEW
+   *      AXIS. That keeps the elevation, keeps how frontal or backlit the key
+   *      is relative to the lens, keeps the rake angle across frame, and only
+   *      swaps which of the driver's hands the sun stands over — which is the
+   *      one degree of freedom the shot author had no information about.
+   *   2. Then the same two bearings with the sun lifted, for the case where
+   *      both sides are walled in (a stadium section).
+   *   3. If nothing is clear, the authored bearing is kept. A shot with no
+   *      answer must not be left oscillating.
+   *
+   * It moves the SKY, not just the light: `sky.setSun` re-derives the sun disc,
+   * the radiance probes, the aerial-perspective uniforms and the lens flare, so
+   * the frame stays internally consistent. A key that disagrees with the sun in
+   * the sky is the other way to fail this, and it photographs worse.
+   *
+   * STABILITY. The decision is cached against the AUTHORED (elevation,
+   * azimuth), never re-derived from where the car happens to be, so it is taken
+   * once per staged sun and cannot flip while driving — a sun that swings when
+   * you pass a grandstand would be far worse than the defect it fixes. Applying
+   * a rescue makes the sky report the rescued bearing, which is then probed
+   * once more, comes back clear, and caches as a no-op: two probe bundles per
+   * shot and nothing per frame after that.
+   */
+  _rescueKey() {
+    if (!this.keyRescue || !this._camera) return false;
+    const s = this.sky;
+    if ((s.uniforms?.uNight?.value ?? 0) > 0.3) return false;
+    const el = s.elevation, az = s.azimuth;
+    if (!(el > KEY_RESCUE_MIN_ELEVATION)) return false;
+
+    // A running time-of-day cycle would mint a new entry every frame; the cache
+    // exists for stability across a handful of staged suns, not as a history.
+    if (this._rescueCache.size > 64) this._rescueCache.clear();
+
+    const cacheKey = `${el.toFixed(2)}|${az.toFixed(2)}`;
+    const hit = this._rescueCache.get(cacheKey);
+    if (hit) {
+      if (Math.abs(hit.el - el) < 1e-6 && Math.abs(hit.az - az) < 1e-6) return false;
+      s.setSun(hit.el, hit.az);
+      this.syncToSky();
+      return true;
+    }
+
+    const f0 = this._probeKeyOcclusion(this._sunDirFrom(el, az, _rayDir));
+    this.keyRescueLog = {
+      authored: { el: +el.toFixed(2), az: +az.toFixed(2) }, authoredBlocked: f0,
+      focus: this._focus.toArray().map((v) => +v.toFixed(1)),
+      chosen: null, chosenBlocked: null,
+      hits: this.keyProbeHits ?? null,
+    };
+    if (f0 < 0) return false;                       // world not built yet
+    if (f0 < KEY_RESCUE_TRIGGER) {
+      this._rescueCache.set(cacheKey, { el, az });
+      return false;
+    }
+
+    // Mirror about the camera's horizontal forward axis.
+    this._camera.getWorldDirection(_camFwd);
+    const camAz = THREE.MathUtils.radToDeg(Math.atan2(_camFwd.x, _camFwd.z));
+    const mirrored = 2 * camAz - az;
+
+    const candidates = [
+      { el, az: mirrored },
+      { el: Math.min(el + 18, 78), az: mirrored },
+      { el: Math.min(el + 18, 78), az },
+      { el: Math.min(el + 32, 82), az },
+    ];
+    let chosen = null, chosenBlock = 1;
+    for (const c of candidates) {
+      const f = this._probeKeyOcclusion(this._sunDirFrom(c.el, c.az, _rayDir));
+      if (f >= 0 && f <= KEY_RESCUE_ACCEPT) { chosen = c; chosenBlock = f; break; }
+    }
+    this.keyRescueLog.chosen = chosen ? { el: +chosen.el.toFixed(2), az: +chosen.az.toFixed(2) } : null;
+    this.keyRescueLog.chosenBlocked = chosen ? chosenBlock : null;
+    if (!chosen) { this._rescueCache.set(cacheKey, { el, az }); return false; }
+
+    this._rescueCache.set(cacheKey, { el: chosen.el, az: chosen.az });
+    s.setSun(chosen.el, chosen.az);
+    this.syncToSky();
+    return true;
+  }
+
   /**
    * Metered exposure. `luminance` here is scene-referred (the same units the
    * sky shader emits), so EV100 is only meaningful up to the calibration in
@@ -760,6 +1047,16 @@ export class Lighting {
     const ambient = (s.averageLuminance() * this.environmentIntensity + this.fill.intensity) * Math.PI;
     // Reflected luminance off an 18% grey Lambertian ground.
     const sceneLuminance = 0.18 * (direct + ambient) / Math.PI;
+
+    /**
+     * THE NUMBER FINDING 2 IS ABOUT, in SCENE-REFERRED units — direct against
+     * sky+bounce irradiance on a horizontal surface, which is exactly what a
+     * cast shadow removes. Do not tune this off the framebuffer: the ACES
+     * shoulder compresses a sunlit road far harder than the shadow beside it,
+     * so the same physical 5:1 reads as 3:1 at `grid`'s exposure and 9:1 at
+     * `tv`'s. Clear sky with light cumulus is 3.5-6:1; overcast is 1:1.
+     */
+    this.keyAmbientRatio = direct / Math.max(ambient, 1e-6);
 
     const ev100 = Math.log2(Math.max(sceneLuminance, 1e-5) * 100 / 12.5);
     const target = this.referenceEV + (ev100 - this.referenceEV) * this.adaptation
@@ -848,9 +1145,24 @@ export class Lighting {
    * sky's share cut to buy the shadow contrast finding 2 asks for:
    *     gain 1.0   4.9 %   (under-wing, diffuser and beam wing one black slab)
    *     gain 1.6   3.4 %
-   *     gain 2.1   2.6 %   <- chosen; below the round-3 reference of ~1.9-2.8 %
-   *     gain 3.0   2.1 %   (the floor starts out-radiating the tarmac it stands
-   *                         in for, and the under-car goes milky)
+   *     gain 2.1   2.6 %
+   *     gain 3.0   2.1 %
+   *
+   * ROUND 5 — 2.1 -> 3.5, AND THE SWEEP ABOVE WAS RUN TOO FAR APART TO TRUST.
+   * Every row of it was measured minutes apart while fourteen other people were
+   * editing this tree, so it compares calibrations AND worlds. Re-run in
+   * `tools/_l5ab.mjs`, which stages and measures every variant inside ONE page
+   * load — the round-4 pair and two candidates, on `chase` and `grid`:
+   *   sun 4.2 env 1.55 bounce 2.1   ratio 4.30/4.54  chase L<6 5.30%  clip 4.25%
+   *   sun 4.8 env 1.36 bounce 3.6   ratio 5.47/5.78  chase L<6 4.89%  clip 3.91%
+   *   sun 5.1 env 1.46 bounce 3.5   ratio 5.48/5.79  chase L<6 4.86%  clip 3.58%
+   * The last one ships. Note what that says: round 4's belief that buying key
+   * contrast COSTS crushed blacks is false once the bounce term moves with the
+   * pair — more key, fewer crushed pixels AND less clipping, all three at once.
+   * 3.5 over 3.6 because extra bounce is the cheaper way to hold the under-car
+   * than another 0.10 off `environmentIntensity`, which is a straight multiplier
+   * on every car's flank reflection (see `car/materials.js` — that reflection is
+   * a shipped round-5 fix and must not be quietly undone from this file).
    *
    * THE HORIZON BAND IS NOT ONE COLOUR.
    *
@@ -947,6 +1259,11 @@ export class Lighting {
   update(dt, focus) {
     if (focus) this._focus.copy(focus);
     this._envAge += dt;
+
+    // Before anything reads `keyDirection`: the shot's authored bearing may put
+    // the sun behind a grandstand. Cached against the authored sun, so this is
+    // a cache lookup on all but the first two frames after a sun change.
+    this._rescueKey();
 
     // weather.js writes `sun.intensity` directly with its own copy of the
     // `0.35 + 3.6 * sunIntensity()` formula times a cloud-cover scale. Rather
@@ -1146,6 +1463,9 @@ export class Lighting {
     aerialUniforms.params[1] = this.aerialHeightScale;
     aerialUniforms.params[2] = this.aerialSunGlow * Math.max(0, d.y + 0.12);
     aerialUniforms.params[3] = 1;
+    // Read-back for the harness: proves the shared uniform array this file
+    // writes is the same one the materials are sampling.
+    this.aerialApplied = aerialUniforms.params[0];
   }
 
   setEnvironmentIntensity(v) {

@@ -106,10 +106,20 @@ const C = {
  *   PANEL_DIM   the brightness the backdrop is knocked down to. This, not the
  *               ink alpha, is what gives white numerals their contrast over a
  *               sunlit sky — which is the whole reason the ink can be light.
+ *
+ * HOW MUCH WORLD ACTUALLY GETS THROUGH is the number to tune, and it is the
+ * PRODUCT of the two — `PANEL_DIM * (1 - bodyAlpha)` — not either one alone.
+ * At 0.52 x (1 - 0.72) the glass passed 14.6 % of the scene: measured on `hud`,
+ * a panel over 130-luma hillside sat at 19 L, which is a black rectangle with a
+ * blur nobody can see. A broadcast overlay runs 75-85 % opaque, so the target is
+ * 15-25 % transmission WITHOUT the second knockdown eating most of it. 0.62 x
+ * (1 - 0.63) = 23 %, i.e. a 77 %-opaque plate: the hoardings and the horizon
+ * read through the tower, and white numerals still hold >8:1 over the brightest
+ * sky this shot has. Raise one of the pair and you must lower the other.
  */
 const PANEL_R = 3;
 const PANEL_BLUR = 6;
-const PANEL_DIM = 0.52;
+const PANEL_DIM = 0.62;
 
 /** 8 px base unit, one safe-area inset, one chamfer. Everything derives here. */
 const LAYOUT = {
@@ -190,10 +200,31 @@ export class HUD {
     this.resize(container.clientWidth || 1600, container.clientHeight || 900, 1);
   }
 
+  /**
+   * COMING BACK FROM HIDDEN, THE TOWER SNAPS.
+   *
+   * `this.time` only advances inside `render()`, so the "this row has just
+   * scrolled into the window, put it straight into its slot" guard
+   * (`time - seen > 0.5`) can never fire across a stretch when nothing was
+   * drawn: as far as the animation is concerned no time passed, while the field
+   * behind it re-ordered itself completely. Every row then flies in from a slot
+   * it last held minutes ago, through the rows it is passing. `capture()` hides
+   * the overlay for every shot and re-arms it only for `hud`, so this sits on
+   * the screenshot path as well as on the pause menu.
+   *
+   * Queued toasts go with it: a personal-best card the driver earned while the
+   * overlay was down is not news by the time it comes back up.
+   */
   setVisible(v) {
+    const was = this.visible;
     this.visible = v;
     this.canvas.style.display = v ? 'block' : 'none';
     this.glassRoot.style.display = v ? 'block' : 'none';
+    if (v && !was) {
+      this._rows.clear();
+      this._toasts.length = 0;
+      this._slotOpen = 0;
+    }
   }
 
   /** Frosted backdrop panels. Cheap on desktop GPUs; switchable for low-end. */
@@ -353,11 +384,11 @@ export class HUD {
 
     // ── body
     if (o.flat) {
-      c.fillStyle = o.fill ?? 'rgba(13,17,24,0.72)';
+      c.fillStyle = o.fill ?? 'rgba(13,17,24,0.66)';
     } else {
       const g = c.createLinearGradient(0, y, 0, y + h);
-      g.addColorStop(0, o.top ?? 'rgba(14,19,28,0.60)');
-      g.addColorStop(1, o.bottom ?? 'rgba(4,7,12,0.76)');
+      g.addColorStop(0, o.top ?? 'rgba(14,19,28,0.55)');
+      g.addColorStop(1, o.bottom ?? 'rgba(4,7,12,0.71)');
       c.fillStyle = g;
     }
     c.fill(body);
@@ -480,7 +511,7 @@ export class HUD {
     const bodyH = rows.length * rowH + 5;
     const cut = { br: LAYOUT.cut };
 
-    this._panel('tower', x, y, w, headH + colH + bodyH, { cut, top: 'rgba(15,20,28,0.60)', bottom: 'rgba(5,8,13,0.78)' });
+    this._panel('tower', x, y, w, headH + colH + bodyH, { cut, top: 'rgba(15,20,28,0.55)', bottom: 'rgba(5,8,13,0.72)' });
 
     // Header — the lap counter lives HERE and nowhere else on the HUD.
     // Clipped to a region that runs PAST the header's bottom edge, so the panel
@@ -684,7 +715,7 @@ export class HUD {
 
     this._panel('bar', barX, barY, barW, barH, {
       cut: { tl: LAYOUT.cut, tr: LAYOUT.cut },
-      top: 'rgba(14,19,27,0.64)', bottom: 'rgba(5,8,13,0.84)',
+      top: 'rgba(14,19,27,0.58)', bottom: 'rgba(5,8,13,0.76)',
     });
 
     const rule = (rx) => this._hair(rx, barY + LAYOUT.U * 2, this._dev(1), barH - LAYOUT.U * 4);
@@ -948,16 +979,35 @@ export class HUD {
       c.fillRect(x, y, fw, h);
       c.restore();
     }
-    // Quarter ticks, so a partial pedal is readable as a fraction.
-    for (let i = 1; i < 4; i++) this._hair(x + (w * i) / 4, y + 1, this._dev(1), h - 2, 'rgba(5,8,13,0.45)');
+    // Quarter ticks, so a partial pedal is readable as a fraction — but never
+    // through the word. The 25 % tick lands 19.5 px in and `THR` is 20 px wide,
+    // so the first tick drew a dark rule straight down the R. A tick the label
+    // reaches is simply not drawn: the other three still carry the scale.
+    const lw = this._labelW(label, { size: 11 });
+    const labelEnd = 5 + lw + 2;
+    for (let i = 1; i < 4; i++) {
+      const tx = (w * i) / 4;
+      if (tx < labelEnd) continue;
+      this._hair(x + tx, y + 1, this._dev(1), h - 2, 'rgba(5,8,13,0.45)');
+    }
     c.strokeStyle = 'rgba(255,255,255,0.16)'; c.lineWidth = this._dev(1);
     c.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-    const lw = this._labelW(label, { size: 11 });
-    const covered = fw > lw + 8;
-    this._text(label, x + 5, y + h / 2 + 0.5, {
-      size: 11, weight: 700, spacing: 0.5,
-      colour: covered ? C.ink : hexA(colour, 0.95),
-    });
+
+    // THE WORD IS DRAWN TWICE AND SPLIT AT THE FILL EDGE. One colour for the
+    // whole label is right at 0 % and at 100 % and wrong at every value in
+    // between, which is where a throttle trace spends its life: at 22 % the
+    // fill had swallowed `TH` and the label was being painted in the fill's own
+    // green on top of it, so the bar read `R`. Dark ink inside the fill, the
+    // pedal's colour outside it, clipped at exactly `fw`.
+    const half = (colr, cx, cw) => {
+      if (cw <= 0.25) return;
+      c.save();
+      c.beginPath(); c.rect(cx, y, cw, h); c.clip();
+      this._text(label, x + 5, y + h / 2 + 0.5, { size: 11, weight: 700, spacing: 0.5, colour: colr });
+      c.restore();
+    };
+    half(C.ink, x, fw);
+    half(hexA(colour, 0.95), x + fw, w - fw);
   }
 
   // ── timing block (lap / sectors / delta) ──────────────────────────────────
@@ -966,7 +1016,7 @@ export class HUD {
     const c = this.ctx;
     const w = LAYOUT.timingW, h = LAYOUT.timingH;
     const U = LAYOUT.U;
-    this._panel('timing', x, y, w, h, { cut: { bl: LAYOUT.cut }, top: 'rgba(16,21,30,0.62)' });
+    this._panel('timing', x, y, w, h, { cut: { bl: LAYOUT.cut }, top: 'rgba(16,21,30,0.56)' });
 
     // Header: the label, and the conditions (the only place they appear).
     this._label('LAP TIME', x + 12, y + 15);
@@ -1037,7 +1087,16 @@ export class HUD {
       });
 
       // Numeral. Slate for the stopwatch, status colour for a banked split.
-      this._text(t > 0 ? t.toFixed(3) : '--.---', sx + cell - 2, y + 66, {
+      //
+      // AND THE STOPWATCH IS QUOTED TO A TENTH, NOT A THOUSANDTH. Colour,
+      // weight and a caret all survive a glance badly; PRECISION does not. A
+      // timing screen prints a split to the millisecond because the split is
+      // final — three decimals ARE the claim "this sector is over". So the live
+      // cell now reads `15.6` beside a banked `28.237`, and the two can no
+      // longer be mistaken for entries in the same column, which is the whole
+      // of what made a 15.594 next to a 28.237 read as an impossible timesheet
+      // rather than as an ordinary clock a third of the way through S2.
+      this._text(t <= 0 ? '--.---' : running ? t.toFixed(1) : t.toFixed(3), sx + cell - 2, y + 66, {
         size: 14, weight: 700, align: 'right', font: F_NUM, baseline: 'alphabetic',
         colour: banked ? sectorColour(st[i]) : running ? hexA(C.slate, 0.78) : C.faint,
       });
@@ -1577,7 +1636,7 @@ export class HUD {
     // instead of a glossy top rule, and the label is full white so it is not the
     // lowest-contrast type in the frame.
     this._panel('slot', x, y, w, h, {
-      cut: { tl: LAYOUT.cut }, flat: true, fill: 'rgba(16,20,26,0.86)',
+      cut: { tl: LAYOUT.cut }, flat: true, fill: 'rgba(16,20,26,0.80)',
       accent: item.colour, accentH: ACC, accentSide: 'left',
       edge: hexA(item.colour, 0.34),
     });
