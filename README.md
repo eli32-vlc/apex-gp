@@ -1,5 +1,19 @@
 # APEX GP
 
+> **This repository is a test of the Gauntlet Loop** —
+> <https://somethingbig.ai/gauntlet-loop>
+>
+> The game was built by fanned-out sub-agents writing the code, with separate
+> harsh critic agents scoring every frame in a blind comparison against the real
+> F1 games and feeding measured defects back in, looping until the score stopped
+> moving. It took **137 agents, 22.0M tokens and 19.3 hours** of agent
+> wall-clock over 10 rounds, and finished at **67.3/100** where 90 means a
+> neutral viewer might pick either frame.
+>
+> [`PROCESS.md`](PROCESS.md) is the full account: every harness built, the agent
+> topology, the round-by-round scores, the eight root causes the loop found, and
+> the six times the process was confidently wrong.
+
 A Formula 1 racing game built in [three.js](https://threejs.org/), where **every
 byte of content is generated in code**. There are no model files, no textures on
 disk, no audio samples and no network requests. The circuit, the cars, the sky,
@@ -10,12 +24,14 @@ You race a 20-car field over 24 laps of a 5.66 km circuit, with lap and sector
 timing to the millisecond, DRS zones, ERS deployment, tyre wear and a broadcast
 timing tower.
 
-![APEX GP — broadcast HUD](shots/ship-hud.png)
+![APEX GP — broadcast HUD](docs/img/ship-hud.jpg)
 
-More frames: [`shots/ship-grid.png`](shots/ship-grid.png) (the standing grid),
-[`shots/ship-beauty.png`](shots/ship-beauty.png) (hero car),
-[`shots/ship-cockpit.png`](shots/ship-cockpit.png) (onboard),
-[`shots/ship-wide.png`](shots/ship-wide.png) (establishing).
+| | |
+|---|---|
+| ![Standing grid](docs/img/ship-grid.jpg) | ![Hero car](docs/img/ship-beauty.jpg) |
+| The standing grid — 20 cars, five-light start | Hero car — procedural livery and carbon |
+| ![Onboard](docs/img/ship-cockpit.jpg) | ![Establishing](docs/img/ship-wide.jpg) |
+| Onboard, with halo and live mirrors | Establishing shot over the circuit |
 
 ---
 

@@ -1,5 +1,7 @@
 # APEX GP — Build Process
 
+> **A test of the Gauntlet Loop** — <https://somethingbig.ai/gauntlet-loop>
+
 A complete account of how this game was built: the harnesses, the agent topology, the
 rounds, the failures, and the cost.
 
